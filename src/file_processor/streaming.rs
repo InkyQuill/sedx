@@ -340,7 +340,9 @@ impl StreamProcessor {
                         if should_apply {
                             let first_line =
                                 processed_line.lines().next().unwrap_or("").to_string();
-                            println!("{}", first_line);
+                            if self.print_line_to_stdout {
+                                println!("{}", first_line);
+                            }
                             printed_lines.push(first_line);
                         }
                     }
@@ -350,7 +352,9 @@ impl StreamProcessor {
                         });
                         if should_apply {
                             let line_number = self.current_line.to_string();
-                            println!("{}", line_number);
+                            if self.print_line_to_stdout {
+                                println!("{}", line_number);
+                            }
                             printed_lines.push(line_number);
                         }
                     }
@@ -360,7 +364,9 @@ impl StreamProcessor {
                         });
                         if should_apply {
                             let filename = source_name.to_string();
-                            println!("{}", filename);
+                            if self.print_line_to_stdout {
+                                println!("{}", filename);
+                            }
                             printed_lines.push(filename);
                         }
                     }
@@ -611,7 +617,9 @@ impl StreamProcessor {
                                                 .next()
                                                 .unwrap_or("")
                                                 .to_string();
-                                            println!("{}", first_line);
+                                            if self.print_line_to_stdout {
+                                                println!("{}", first_line);
+                                            }
                                             printed_lines.push(first_line);
                                         }
                                     }
@@ -621,7 +629,9 @@ impl StreamProcessor {
                                         });
                                         if should_apply {
                                             let line_number = self.current_line.to_string();
-                                            println!("{}", line_number);
+                                            if self.print_line_to_stdout {
+                                                println!("{}", line_number);
+                                            }
                                             printed_lines.push(line_number);
                                         }
                                     }
@@ -631,7 +641,9 @@ impl StreamProcessor {
                                         });
                                         if should_apply {
                                             let filename = source_name.to_string();
-                                            println!("{}", filename);
+                                            if self.print_line_to_stdout {
+                                                println!("{}", filename);
+                                            }
                                             printed_lines.push(filename);
                                         }
                                     }
