@@ -224,6 +224,10 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
         ),
         ("s/b/B/;/B/p", "Bz\n", &["Bz"][..]),
         ("2{p;s/b/B/;p;}", "bz\nBz\n", &["bz", "Bz"][..]),
+        ("1d;p", "bz\n", &["bz"][..]),
+        ("p;1q;p", "éz\n", &["éz"][..]),
+        ("p;1{d;p;};p", "éz\nbz\nbz\n", &["éz", "bz", "bz"][..]),
+        ("1{p;q;p;};p", "éz\n", &["éz"][..]),
     ] {
         let file = write_file(dir, "input.txt", "éz\nbz\n");
         let result = sedx_isolated(dir)

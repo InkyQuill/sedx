@@ -174,7 +174,7 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement_emitted = false;
 
-            for (cmd_index, cmd) in commands.iter().enumerate() {
+            'commands: for (cmd_index, cmd) in commands.iter().enumerate() {
                 match cmd {
                     Command::Substitution {
                         pattern,
@@ -219,6 +219,9 @@ impl StreamProcessor {
 
                         if should_delete {
                             skip_line = true;
+                            if self.no_default_output {
+                                break 'commands;
+                            }
                         }
                     }
                     Command::Print {
@@ -289,6 +292,9 @@ impl StreamProcessor {
                         }) =>
                     {
                         should_quit_after_line = true;
+                        if self.no_default_output {
+                            break 'commands;
+                        }
                     }
                     Command::Next { range } => {
                         let should_apply = match &range {
@@ -535,8 +541,23 @@ impl StreamProcessor {
                                         )?;
                                         if should_delete {
                                             skip_line = true;
+                                            if self.no_default_output {
+                                                break 'commands;
+                                            }
                                             break;
                                         }
+                                    }
+                                    Command::Quit { address }
+                                        if self.no_default_output
+                                            && address.as_ref().is_none_or(|address| {
+                                                self.address_matches_current(
+                                                    address,
+                                                    &processed_line,
+                                                )
+                                            }) =>
+                                    {
+                                        should_quit_after_line = true;
+                                        break 'commands;
                                     }
                                     Command::Print {
                                         range: (start, end),
