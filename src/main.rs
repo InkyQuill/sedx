@@ -138,7 +138,7 @@ fn execute_stdin(expression: &str, regex_flavor: RegexFlavor, quiet: bool) -> Re
     let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
     processor.set_no_default_output(quiet);
 
-    let result_lines = processor.apply_cycle_based(lines)?;
+    let result_lines = processor.apply_cycle_based(lines, "(stdin)")?;
     for line in result_lines {
         println!("{}", line);
     }

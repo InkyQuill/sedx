@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{sedx_isolated, write_file};
+use common::{read_file, sedx_isolated, write_file};
 use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -186,4 +186,53 @@ fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
             .stdout(predicate::str::contains("éz\n"))
             .stdout(predicate::str::contains("bz\n").not());
     }
+}
+
+#[test]
+fn json_filename_print_reports_each_input_path_in_memory_mode() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let content = "a\nb\n";
+    let first = write_file(dir, "input.txt", content);
+    let second = write_file(dir, "other.txt", content);
+
+    for (args, paths) in [
+        (&["input.txt"][..], &[&first][..]),
+        (&["input.txt", "other.txt"][..], &[&first, &second][..]),
+    ] {
+        let result = sedx_isolated(dir)
+            .current_dir(dir)
+            .args(["--no-streaming", "--json", "F"])
+            .args(args)
+            .assert()
+            .success();
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let files = json["files"].as_array().unwrap();
+        assert_eq!(files.len(), paths.len());
+        for (file, path) in files.iter().zip(paths) {
+            assert_eq!(
+                file["path"],
+                path.canonicalize().unwrap().to_string_lossy().as_ref()
+            );
+            assert_eq!(file["is_streaming"], false);
+            assert_eq!(
+                file["printed_lines"],
+                serde_json::json!([file["path"], file["path"]])
+            );
+            assert_eq!(read_file(path), content);
+        }
+    }
+}
+
+#[test]
+fn filename_print_reports_stdin_for_piped_input() {
+    let home = TempDir::new().unwrap();
+
+    sedx_isolated(home.path())
+        .args(["-n", "F"])
+        .write_stdin("a\nb\n")
+        .assert()
+        .success()
+        .stdout("(stdin)\n(stdin)\n");
 }
