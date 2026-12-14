@@ -1,6 +1,5 @@
 use crate::cli::RegexFlavor;
-use crate::command::Address;
-use crate::command::SubstitutionFlags;
+use crate::command::{Address, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::Result;
 use regex::Regex;
@@ -161,6 +160,20 @@ pub struct SubstitutionEngine {
 impl SubstitutionEngine {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
         Self { regex_flavor }
+    }
+
+    /// Validate substitutions before reading lines, including on empty input.
+    pub fn validate_patterns(&self, commands: &[Command]) -> Result<()> {
+        for command in commands {
+            match command {
+                Command::Substitution { pattern, flags, .. } => {
+                    compile_regex_with_context(pattern, self.regex_flavor, flags.case_insensitive)?;
+                }
+                Command::Group { commands, .. } => self.validate_patterns(commands)?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Apply substitution to a single line

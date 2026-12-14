@@ -96,6 +96,7 @@ impl StreamProcessor {
 
         let input_file = File::open(file_path)
             .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
+        self.sub_engine.validate_patterns(&self.commands)?;
 
         let reader = BufReader::new(input_file);
         let diff = {

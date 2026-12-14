@@ -2,9 +2,7 @@
 
 mod common;
 
-#[cfg(unix)]
-use common::write_file;
-use common::{sedx, sedx_isolated};
+use common::{sedx, sedx_isolated, write_file};
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -17,6 +15,43 @@ fn unparseable_expression_exits_nonzero_with_hint() {
         .failure()
         .stderr(predicate::str::contains("Failed to parse expression"))
         .stderr(predicate::str::contains("missing closing delimiter"));
+}
+
+#[test]
+fn invalid_regex_in_streaming_file_exits_nonzero() {
+    assert_invalid_file_regex("--streaming", "éz\nbz\n");
+}
+
+#[test]
+fn invalid_regex_in_in_memory_file_exits_nonzero() {
+    assert_invalid_file_regex("--no-streaming", "éz\nbz\n");
+}
+
+#[test]
+fn invalid_regex_in_empty_streaming_file_exits_nonzero() {
+    assert_invalid_file_regex("--streaming", "");
+}
+
+#[test]
+fn invalid_regex_in_empty_in_memory_file_exits_nonzero() {
+    assert_invalid_file_regex("--no-streaming", "");
+}
+
+fn assert_invalid_file_regex(mode: &str, original: &str) {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input.txt", original);
+
+    let result = sedx_isolated(home.path())
+        .args([mode, "--json", "s/[é/X/"])
+        .arg(&file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Regex Error"))
+        .stderr(predicate::str::contains("[é"));
+
+    let json: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(json["files"], serde_json::json!([]));
+    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
 }
 
 #[test]
