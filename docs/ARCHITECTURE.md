@@ -230,25 +230,24 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ~/.sedx/backups/
 ├── 20250125-120000-abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
-│   └── files/
-│       ├── file1.txt     # Original file contents
-│       └── file2.txt
+│   ├── file1.txt.gz      # Gzip stream of original contents
+│   └── file2.txt.gz
 ├── 20250125-130000-def456/
 │   └── ...
 ```
 
 **Backup Lifecycle:**
 1. User runs `sedx 's/foo/bar/g' file.txt`
-2. Files are copied to `~/.sedx/backups/<timestamp-id>/files/`
+2. Files are streamed into gzip payloads in `~/.sedx/backups/<timestamp-id>/`
 3. Metadata written to `operation.json`
-4. Changes applied to original files
-5. Backup ID shown to user
-6. Old backups cleaned up (keeps last 50)
+4. Old backups cleaned up (keeps last 50)
+5. Changes applied to original files
+6. Backup ID shown to user
 
 **Rollback Process:**
 1. User runs `sedx rollback <id>`
 2. `operation.json` read to get file list
-3. Files copied from backup to original locations
+3. Gzip payloads are decoded to the original locations. Legacy raw files are copied.
 4. Backup directory removed
 5. Success confirmation displayed
 
@@ -256,7 +255,7 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ```rust
 pub struct BackupMetadata {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: jiff::Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
 }
@@ -268,9 +267,8 @@ pub struct FileBackup {
 ```
 
 **Disk Space Checks:**
-- Warn if backup > 2GB
-- Error if backup would use > 60% of free disk space
-- Configurable via `~/.sedx/config.toml`
+- Warn when total source size exceeds 2 GiB.
+- Reject when total source size exceeds 60% of available space in the backup directory.
 
 ### config.rs - Configuration Management
 
@@ -357,14 +355,14 @@ streaming = true                 # Enable auto-detection
 3. Create Backup Directory
    ~/.sedx/backups/20250125-143022-a1b2c3d4/
 
-4. Copy Files
-   fs::copy("file.txt", "backups/.../files/file.txt")
+4. Compress Files
+   Stream file.txt into backups/.../file.txt.gz
 
 5. Write Metadata
    operation.json: { id: "...", timestamp: "...", expression: "...", files: [...] }
 
-6. Apply Changes
-   Execute commands on original files
+6. Prune Old Backups and Apply Changes
+   Keep the most recent 50 backups before executing commands on original files
 
 7. Display Result
    "Backup created: 20250125-143022-a1b2c3d4"
@@ -518,9 +516,8 @@ For each input line:
 ## Future Directions
 
 1. **Parallel Processing**: Process multiple files concurrently
-2. **Incremental Backups**: Use hard links for unchanged files
-3. **Compression**: Compress large backups
-4. **Plugin System**: Custom commands via dynamic loading
+2. **Backup Performance and Retention**: See the [backup evaluation](backup-evaluation/README.md) for measurements and design options.
+3. **Plugin System**: Custom commands via dynamic loading
 
 ## References
 
