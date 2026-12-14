@@ -284,6 +284,13 @@ fn streaming_quiet_print_keeps_command_ranges_independent() {
 
     for (expression, expected_file, expected_prints) in [
         ("1,/b/p", "a\nb\n", &["a", "b"][..]),
+        ("0,/b/p", "a\nb\n", &["a", "b"][..]),
+        ("0,/a/p", "a\n", &["a"][..]),
+        ("0,/z/p", "a\nb\nc\nd\ne\n", &["a", "b", "c", "d", "e"][..]),
+        ("1,/a/p", "a\nb\nc\nd\ne\n", &["a", "b", "c", "d", "e"][..]),
+        ("/b/,2p", "b\n", &["b"][..]),
+        ("/b/,1p", "b\n", &["b"][..]),
+        ("/b|c/,2p", "b\nc\n", &["b", "c"][..]),
         (
             "{1,/b/p;2,/d/p;}",
             "a\nb\nb\nc\nd\n",

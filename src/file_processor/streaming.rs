@@ -1111,9 +1111,11 @@ impl StreamProcessor {
 
         let in_range = match state {
             MixedRangeState::LookingForPattern if start_re.is_match(line) => {
-                *state = MixedRangeState::InRangeUntilLine {
-                    target_line: end_line,
-                };
+                if self.current_line < end_line {
+                    *state = MixedRangeState::InRangeUntilLine {
+                        target_line: end_line,
+                    };
+                }
                 true
             }
             MixedRangeState::LookingForPattern => false,
@@ -1136,10 +1138,16 @@ impl StreamProcessor {
         end_pat: &str,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let state = self
-            .mixed_range_states
-            .entry(range_key)
-            .or_insert(MixedRangeState::LookingForPattern);
+        let state = self.mixed_range_states.entry(range_key).or_insert_with(|| {
+            if start_line == 0 {
+                // A zero-start range is already open when the first line is read.
+                MixedRangeState::InRangeUntilPattern {
+                    end_pattern: end_pat.to_owned(),
+                }
+            } else {
+                MixedRangeState::LookingForPattern
+            }
+        });
 
         let in_range = match state {
             MixedRangeState::LookingForPattern if self.current_line >= start_line => {
@@ -1243,6 +1251,9 @@ impl StreamProcessor {
             }
             (LineNumber(start_line), Pattern(end_pat)) => {
                 self.check_mixed_line_to_pattern(line, *start_line, end_pat, range_key)
+            }
+            (FirstLine, Pattern(end_pat)) => {
+                self.check_mixed_line_to_pattern(line, 0, end_pat, range_key)
             }
             (Pattern(start_pat), Relative { base: _, offset }) => {
                 self.check_relative_range(line, start_pat, *offset, range_key)
