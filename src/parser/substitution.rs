@@ -1,5 +1,5 @@
 use crate::command::{Command, SubstitutionFlags};
-use crate::parser::address::{parse_optional_range, scan_address_prefix};
+use crate::parser::address::parse_optional_range;
 use crate::parser::commands::find_command_char;
 use anyhow::{Result, anyhow, bail};
 
@@ -40,24 +40,12 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
     // Trailing digits can begin either a match number or an address.
     let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
     let next = &tail[numeric_start..];
-    let Ok((pos, _)) = scan_address_prefix(next) else {
-        return Ok(());
-    };
-    let (address, command) = next.split_at(pos);
-    let address = address.trim();
-    let missing_separator = if let Some(fields) = command.strip_prefix('s') {
-        // Preserve a match number followed by an ignored 's' flag when the
-        // next character could be a structural separator.
-        let ambiguous_flag = !address.is_empty()
-            && address.bytes().all(|byte| byte.is_ascii_digit())
-            && fields.starts_with([';', '}']);
-        !ambiguous_flag && substitution_fields(fields).is_ok()
-    } else {
-        !address.is_empty()
-            && command.starts_with([
-                'd', 'p', 'q', 'Q', 'h', 'H', 'g', 'G', 'x', 'n', 'N', 'P', 'D', '=', 'F', 'z',
-                'i', 'a', 'c', 'r', 'R', 'w', 'W', 'b', 't', 'T', '{',
-            ])
+    let missing_separator = match find_command_char(next) {
+        // A complete second substitution takes precedence over an ignored
+        // 's' flag, even after a number or with a structural delimiter.
+        Some((pos, 's')) => substitution_fields(&next[pos + 1..]).is_ok(),
+        Some((_, '}')) | None => false,
+        Some(_) => true,
     };
     if missing_separator {
         bail!("unexpected content after substitution command (expected ';')");
