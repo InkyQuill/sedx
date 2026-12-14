@@ -45,6 +45,7 @@ pub struct StreamProcessor {
     // Suppress automatic output (-n flag)
     no_default_output: bool,
     print_line_to_stdout: bool,
+    collect_changes: bool,
 }
 
 impl StreamProcessor {
@@ -63,6 +64,7 @@ impl StreamProcessor {
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
             print_line_to_stdout: true,
+            collect_changes: true,
         }
     }
 
@@ -103,20 +105,40 @@ impl StreamProcessor {
         }
     }
 
+    pub fn without_changes(mut self) -> Self {
+        self.collect_changes = false;
+        self
+    }
+
     pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
-        let (diff, _) = self.process_streaming_internal(file_path, false)?;
-        Ok(diff)
+        self.process_streaming_internal(file_path, None)
+            .map(|(diff, _)| diff)
     }
 
     /// Preview the script and report whether its output differs from the original file.
     pub fn preview_file_rewrite(&mut self, file_path: &Path) -> Result<(FileDiff, bool)> {
-        self.process_streaming_internal(file_path, true)
+        let mut changes = Vec::new();
+        let (mut diff, changed) = self.visit_file_rewrite(file_path, |change| {
+            changes.push(change);
+            Ok(())
+        })?;
+        diff.changes = changes;
+        Ok((diff, changed))
+    }
+
+    /// Preview the script and pass each change to the caller as it is found.
+    pub fn visit_file_rewrite(
+        &mut self,
+        file_path: &Path,
+        mut on_change: impl FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, bool)> {
+        self.process_streaming_internal(file_path, Some(&mut on_change))
     }
 
     fn process_streaming_internal(
         &mut self,
         file_path: &Path,
-        compare_output: bool,
+        on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         let temp_file = NamedTempFile::new_in(parent_dir)
@@ -127,21 +149,20 @@ impl StreamProcessor {
         self.sub_engine.validate_patterns(&self.commands)?;
 
         let mut reader = BufReader::new(input_file);
-        let mut diff = {
-            let writer = BufWriter::new(temp_file.as_file());
-            self.process_reader_to_writer(&mut reader, writer, &file_path.to_string_lossy())?
-        };
-
-        let output_changed = if compare_output {
-            diff.changes.clear();
+        let writer = BufWriter::new(temp_file.as_file());
+        let source_name = file_path.to_string_lossy();
+        if let Some(on_change) = on_change {
+            // The rewrite comparison supplies the diff for this preview.
+            let diff = self.process_stream(&mut reader, writer, &source_name, false)?;
             reader.rewind()?;
-            diff.changes = compare_rewrite_lines(reader, BufReader::new(temp_file.reopen()?))?;
-            !diff.changes.is_empty()
-        } else {
-            false
-        };
+            let changed =
+                compare_rewrite_lines(reader, BufReader::new(temp_file.reopen()?), on_change)?;
+            return Ok((diff, changed));
+        }
 
-        if !self.dry_run && !compare_output {
+        let diff = self.process_reader_to_writer(&mut reader, writer, &source_name)?;
+
+        if !self.dry_run {
             preserve_perms_after(file_path, || {
                 temp_file.persist(file_path).with_context(|| {
                     format!("Failed to persist temp file to {}", file_path.display())
@@ -150,14 +171,24 @@ impl StreamProcessor {
             })?;
         }
 
-        Ok((diff, output_changed))
+        Ok((diff, false))
     }
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
         &mut self,
         reader: R,
+        writer: W,
+        source_name: &str,
+    ) -> Result<FileDiff> {
+        self.process_stream(reader, writer, source_name, self.collect_changes)
+    }
+
+    fn process_stream<R: BufRead, W: Write>(
+        &mut self,
+        reader: R,
         mut writer: W,
         source_name: &str,
+        collect_changes: bool,
     ) -> Result<FileDiff> {
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
@@ -276,12 +307,14 @@ impl StreamProcessor {
                     {
                         writeln!(writer, "{}", text)
                             .with_context(|| "Failed to write inserted line")?;
-                        changes.push(LineChange {
-                            line_number: line_num,
-                            change_type: ChangeType::Added,
-                            content: text.clone(),
-                            old_content: None,
-                        });
+                        if collect_changes {
+                            changes.push(LineChange {
+                                line_number: line_num,
+                                change_type: ChangeType::Added,
+                                content: text.clone(),
+                                old_content: None,
+                            });
+                        }
                     }
                     Command::Append { text, address }
                         if self.address_matches_current(address, &processed_line) =>
@@ -301,12 +334,14 @@ impl StreamProcessor {
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
-                                changes.push(LineChange {
-                                    line_number: line_num,
-                                    change_type: ChangeType::Modified,
-                                    content: text.clone(),
-                                    old_content: Some(current_original_line.clone()),
-                                });
+                                if collect_changes {
+                                    changes.push(LineChange {
+                                        line_number: line_num,
+                                        change_type: ChangeType::Modified,
+                                        content: text.clone(),
+                                        old_content: Some(current_original_line.clone()),
+                                    });
+                                }
                             }
                             skip_line = true;
                             if self.no_default_output {
@@ -760,12 +795,14 @@ impl StreamProcessor {
                                     {
                                         writeln!(writer, "{}", text)
                                             .with_context(|| "Failed to write inserted line")?;
-                                        changes.push(LineChange {
-                                            line_number: line_num,
-                                            change_type: ChangeType::Added,
-                                            content: text.clone(),
-                                            old_content: None,
-                                        });
+                                        if collect_changes {
+                                            changes.push(LineChange {
+                                                line_number: line_num,
+                                                change_type: ChangeType::Added,
+                                                content: text.clone(),
+                                                old_content: None,
+                                            });
+                                        }
                                     }
                                     Command::Append { text, address }
                                         if self
@@ -787,14 +824,16 @@ impl StreamProcessor {
                                                     || "Failed to write changed line",
                                                 )?;
                                                 change_replacement_emitted = true;
-                                                changes.push(LineChange {
-                                                    line_number: line_num,
-                                                    change_type: ChangeType::Modified,
-                                                    content: text.clone(),
-                                                    old_content: Some(
-                                                        current_original_line.clone(),
-                                                    ),
-                                                });
+                                                if collect_changes {
+                                                    changes.push(LineChange {
+                                                        line_number: line_num,
+                                                        change_type: ChangeType::Modified,
+                                                        content: text.clone(),
+                                                        old_content: Some(
+                                                            current_original_line.clone(),
+                                                        ),
+                                                    });
+                                                }
                                             }
                                             skip_line = true;
                                             if self.no_default_output {
@@ -904,7 +943,7 @@ impl StreamProcessor {
             }
 
             if skip_line {
-                if !change_replacement_emitted {
+                if collect_changes && !change_replacement_emitted {
                     changes.push(LineChange {
                         line_number: line_num,
                         change_type: ChangeType::Deleted,
@@ -920,41 +959,43 @@ impl StreamProcessor {
                     .with_context(|| "Failed to write to writer")?;
             }
 
-            let change_type = if line_changed {
-                ChangeType::Modified
-            } else {
-                ChangeType::Unchanged
-            };
+            if collect_changes {
+                let change_type = if line_changed {
+                    ChangeType::Modified
+                } else {
+                    ChangeType::Unchanged
+                };
 
-            let is_changed = line_changed || skip_line || append_text.is_some();
+                let is_changed = line_changed || skip_line || append_text.is_some();
 
-            if is_changed {
-                self.flush_buffer_to_changes(&mut changes);
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type,
-                    content: processed_line,
-                    old_content: if line_changed {
-                        Some(current_original_line)
-                    } else {
-                        None
-                    },
-                });
-                self.context_lines_to_read = self.context_size;
-            } else if self.context_lines_to_read > 0 {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type,
-                    content: processed_line,
-                    old_content: None,
-                });
-                self.context_lines_to_read -= 1;
-            } else {
-                self.context_buffer
-                    .push_back((line_num, processed_line, change_type));
+                if is_changed {
+                    self.flush_buffer_to_changes(&mut changes);
+                    changes.push(LineChange {
+                        line_number: line_num,
+                        change_type,
+                        content: processed_line,
+                        old_content: if line_changed {
+                            Some(current_original_line)
+                        } else {
+                            None
+                        },
+                    });
+                    self.context_lines_to_read = self.context_size;
+                } else if self.context_lines_to_read > 0 {
+                    changes.push(LineChange {
+                        line_number: line_num,
+                        change_type,
+                        content: processed_line,
+                        old_content: None,
+                    });
+                    self.context_lines_to_read -= 1;
+                } else {
+                    self.context_buffer
+                        .push_back((line_num, processed_line, change_type));
 
-                while self.context_buffer.len() > self.context_size {
-                    self.context_buffer.pop_front();
+                    while self.context_buffer.len() > self.context_size {
+                        self.context_buffer.pop_front();
+                    }
                 }
             }
 
@@ -963,12 +1004,14 @@ impl StreamProcessor {
                     writeln!(writer, "{}", text)
                         .with_context(|| "Failed to write appended line")?;
                 }
-                changes.push(LineChange {
-                    line_number: line_num + 1,
-                    change_type: ChangeType::Added,
-                    content: text.clone(),
-                    old_content: None,
-                });
+                if collect_changes {
+                    changes.push(LineChange {
+                        line_number: line_num + 1,
+                        change_type: ChangeType::Added,
+                        content: text.clone(),
+                        old_content: None,
+                    });
+                }
             }
 
             if should_quit_after_line {
@@ -1177,6 +1220,9 @@ impl StreamProcessor {
         use Address::*;
 
         match (&range.0, &range.1) {
+            (start @ Negated(_), end) if start == end => {
+                Ok(self.address_matches_current(start, line))
+            }
             (Pattern(start_pat), Pattern(end_pat)) if start_pat == end_pat => {
                 let re = Regex::new(start_pat)
                     .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
@@ -1213,8 +1259,9 @@ impl StreamProcessor {
 fn compare_rewrite_lines(
     mut input: impl BufRead,
     mut output: impl BufRead,
-) -> Result<Vec<LineChange>> {
-    let mut changes = Vec::new();
+    on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+) -> Result<bool> {
+    let mut changed = false;
     let mut original = Vec::new();
     let mut rewritten = Vec::new();
 
@@ -1237,14 +1284,15 @@ fn compare_rewrite_lines(
                 Some(rewrite_line_text(&original)),
             ),
         };
-        changes.push(LineChange {
+        on_change(LineChange {
             line_number,
             change_type,
             content: rewrite_line_text(content),
             old_content,
-        });
+        })?;
+        changed = true;
     }
-    Ok(changes)
+    Ok(changed)
 }
 
 fn rewrite_line_text(line: &[u8]) -> String {

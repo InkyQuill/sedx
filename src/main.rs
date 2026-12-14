@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use cli::{Args, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
+use diff_formatter::{DiffFormatter, JsonChanges};
 use logger::init_debug_logging;
 use parser::Parser;
 use regex_error::EnhancedRegexError;
@@ -216,34 +217,46 @@ fn execute_command(
                     .with_print_line_to_stdout(!json)
                     .with_dry_run(true);
             if quiet_print {
-                sp.preview_file_rewrite(file_path).map(|(diff, changed)| {
+                let preview = if json {
+                    let mut changes =
+                        JsonChanges::new().context("Failed to buffer JSON changes")?;
+                    sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))
+                        .and_then(|(diff, changed)| {
+                            changes.finish()?;
+                            Ok((diff, changed, Some(changes)))
+                        })
+                } else {
+                    sp.preview_file_rewrite(file_path)
+                        .map(|(diff, changed)| (diff, changed, None))
+                };
+                preview.map(|(diff, changed, changes)| {
                     if changed {
                         streaming_rewrites.insert(file_path);
                     }
-                    diff
+                    (diff, changes)
                 })
             } else {
                 sp.process_streaming_forced(file_path)
+                    .map(|diff| (diff, None))
             }
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
             fp.process_file_with_context(file_path)
+                .map(|diff| (diff, None))
         };
 
         match diff {
             Ok(diff) => diffs.push(diff),
             Err(error) => {
                 eprintln!("{}", format_processing_error(file_path, &error));
-                if error.is::<EnhancedRegexError>()
+                if quiet_print && use_streaming
+                    || error.is::<EnhancedRegexError>()
                     || error.chain().any(|cause| cause.is::<regex::Error>())
                 {
                     if json {
-                        print!(
-                            "{}",
-                            diff_formatter::DiffFormatter::format_json(&[], expression)?
-                        );
+                        DiffFormatter::write_json(io::stdout().lock(), &mut [], expression)?;
                     }
                     return Ok(ExitCode::FAILURE);
                 }
@@ -254,17 +267,11 @@ fn execute_command(
     let has_changes = !streaming_rewrites.is_empty()
         || diffs
             .iter()
-            .any(|diff| !(diff.changes.is_empty() || quiet_print && diff.is_streaming));
+            .any(|(diff, _)| !(diff.changes.is_empty() || quiet_print && diff.is_streaming));
 
     if dry_run || !has_changes || interactive {
         if json {
-            print!(
-                "{}",
-                diff_formatter::DiffFormatter::format_json(&diffs, expression)?
-            );
-            if !diffs.is_empty() {
-                println!();
-            }
+            DiffFormatter::write_json(io::stdout().lock(), &mut diffs, expression)?;
         } else {
             if dry_run || interactive {
                 println!(
@@ -272,7 +279,7 @@ fn execute_command(
                     diff_formatter::DiffFormatter::format_dry_run_header(expression)
                 );
             }
-            for diff in &diffs {
+            for (diff, _) in &diffs {
                 let formatted = if quiet_print && diff.is_streaming && (dry_run || interactive) {
                     diff_formatter::DiffFormatter::format_file_changes(diff, context)
                 } else {
@@ -344,13 +351,13 @@ fn execute_command(
 
     for file_path in &files_to_apply {
         if streaming_files.contains(file_path) {
-            let mut sp =
+            let sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(!json && !quiet_print)
                     .with_dry_run(false);
-            sp.process_streaming_forced(file_path)?;
+            sp.without_changes().process_streaming_forced(file_path)?;
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
@@ -361,13 +368,9 @@ fn execute_command(
 
     if !interactive {
         if json {
-            print!(
-                "{}",
-                diff_formatter::DiffFormatter::format_json(&diffs, expression)?
-            );
-            println!();
+            DiffFormatter::write_json(io::stdout().lock(), &mut diffs, expression)?;
         } else {
-            for diff in &diffs {
+            for (diff, _) in &diffs {
                 print!(
                     "{}",
                     diff_formatter::DiffFormatter::format_diff_with_context(

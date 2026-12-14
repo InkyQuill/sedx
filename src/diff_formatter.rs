@@ -1,75 +1,129 @@
-use crate::file_processor::{ChangeType, FileDiff};
+use crate::file_processor::{ChangeType, FileDiff, LineChange};
 use colored::*;
-use std::io::IsTerminal;
+use serde::Serialize;
+use std::fs::File;
+use std::io::{self, BufWriter, IsTerminal, Seek, Write};
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct ChangeSummary {
+    total: usize,
+    modified: usize,
+    added: usize,
+    deleted: usize,
+}
+
+impl ChangeSummary {
+    fn record(&mut self, change: &LineChange) {
+        match change.change_type {
+            ChangeType::Unchanged => return,
+            ChangeType::Modified => self.modified += 1,
+            ChangeType::Added => self.added += 1,
+            ChangeType::Deleted => self.deleted += 1,
+        }
+        self.total += 1;
+    }
+}
+
+/// Buffer change records on disk until the command can emit its JSON report.
+pub struct JsonChanges {
+    records: BufWriter<File>,
+    summary: ChangeSummary,
+}
+
+impl JsonChanges {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            records: BufWriter::new(tempfile::tempfile()?),
+            summary: ChangeSummary::default(),
+        })
+    }
+
+    pub fn push(&mut self, change: &LineChange) -> io::Result<()> {
+        if self.summary.total > 0 {
+            self.records.write_all(b",")?;
+        }
+        write_json_change(&mut self.records, change)?;
+        self.summary.record(change);
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.records.rewind()
+    }
+}
+
+fn write_json_change(writer: &mut impl Write, change: &LineChange) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct JsonChange<'a> {
+        line_number: usize,
+        change_type: &'static str,
+        content: &'a str,
+        old_content: Option<&'a str>,
+    }
+
+    let change_type = match change.change_type {
+        ChangeType::Unchanged => "unchanged",
+        ChangeType::Modified => "modified",
+        ChangeType::Added => "added",
+        ChangeType::Deleted => "deleted",
+    };
+    serde_json::to_writer(
+        writer,
+        &JsonChange {
+            line_number: change.line_number,
+            change_type,
+            content: &change.content,
+            old_content: change.old_content.as_deref(),
+        },
+    )?;
+    Ok(())
+}
 
 pub struct DiffFormatter;
 
 impl DiffFormatter {
-    pub fn format_json(diffs: &[FileDiff], expression: &str) -> serde_json::Result<String> {
-        let files: Vec<_> = diffs
-            .iter()
-            .map(|diff| {
-                let changes: Vec<_> = diff
-                    .changes
-                    .iter()
-                    .map(|change| {
-                        serde_json::json!({
-                            "line_number": change.line_number,
-                            "change_type": Self::change_type_json(&change.change_type),
-                            "content": change.content,
-                            "old_content": change.old_content,
-                        })
-                    })
-                    .collect();
-
-                serde_json::json!({
-                    "path": diff.file_path,
-                    "is_streaming": diff.is_streaming,
-                    "printed_lines": diff.printed_lines,
-                    "changes": changes,
-                    "summary": Self::summary_json(diff),
-                })
-            })
-            .collect();
-
-        serde_json::to_string_pretty(&serde_json::json!({
-            "expression": expression,
-            "files": files,
-        }))
-    }
-
-    fn change_type_json(change_type: &ChangeType) -> &'static str {
-        match change_type {
-            ChangeType::Unchanged => "unchanged",
-            ChangeType::Modified => "modified",
-            ChangeType::Added => "added",
-            ChangeType::Deleted => "deleted",
+    pub fn write_json(
+        mut writer: impl Write,
+        diffs: &mut [(FileDiff, Option<JsonChanges>)],
+        expression: &str,
+    ) -> io::Result<()> {
+        writer.write_all(br#"{"expression":"#)?;
+        serde_json::to_writer(&mut writer, expression)?;
+        writer.write_all(br#","files":["#)?;
+        for (index, (diff, changes)) in diffs.iter_mut().enumerate() {
+            if index > 0 {
+                writer.write_all(b",")?;
+            }
+            writer.write_all(br#"{"path":"#)?;
+            serde_json::to_writer(&mut writer, &diff.file_path)?;
+            writer.write_all(br#","is_streaming":"#)?;
+            serde_json::to_writer(&mut writer, &diff.is_streaming)?;
+            writer.write_all(br#","printed_lines":"#)?;
+            serde_json::to_writer(&mut writer, &diff.printed_lines)?;
+            writer.write_all(br#","changes":["#)?;
+            let summary = if let Some(changes) = changes {
+                io::copy(changes.records.get_mut(), &mut writer)?;
+                changes.summary
+            } else {
+                let mut summary = ChangeSummary::default();
+                for (index, change) in diff.changes.iter().enumerate() {
+                    if index > 0 {
+                        writer.write_all(b",")?;
+                    }
+                    write_json_change(&mut writer, change)?;
+                    summary.record(change);
+                }
+                summary
+            };
+            writer.write_all(br#"],"summary":"#)?;
+            serde_json::to_writer(&mut writer, &summary)?;
+            writer.write_all(b"}")?;
         }
-    }
-
-    fn summary_json(diff: &FileDiff) -> serde_json::Value {
-        let modified = diff
-            .changes
-            .iter()
-            .filter(|change| change.change_type == ChangeType::Modified)
-            .count();
-        let added = diff
-            .changes
-            .iter()
-            .filter(|change| change.change_type == ChangeType::Added)
-            .count();
-        let deleted = diff
-            .changes
-            .iter()
-            .filter(|change| change.change_type == ChangeType::Deleted)
-            .count();
-
-        serde_json::json!({
-            "total": modified + added + deleted,
-            "modified": modified,
-            "added": added,
-            "deleted": deleted,
-        })
+        writer.write_all(b"]}")?;
+        if !diffs.is_empty() {
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()
     }
 
     /// Auto-detect if we should use colors
