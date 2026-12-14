@@ -1178,29 +1178,29 @@ impl StreamProcessor {
         offset: isize,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let pat_re =
-            Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))?;
-
-        if pat_re.is_match(line) {
-            self.mixed_range_states.insert(
-                range_key,
-                MixedRangeState::InRangeUntilLine {
-                    target_line: self.current_line + offset as usize,
-                },
-            );
-            Ok(true)
-        } else if let Some(MixedRangeState::InRangeUntilLine { target_line }) =
+        if let Some(&MixedRangeState::InRangeUntilLine { target_line }) =
             self.mixed_range_states.get(&range_key)
         {
-            if self.current_line <= *target_line {
-                Ok(true)
-            } else {
+            if self.current_line >= target_line {
                 self.mixed_range_states.remove(&range_key);
-                Ok(false)
             }
-        } else {
-            Ok(false)
+            if self.current_line <= target_line {
+                return Ok(true);
+            }
         }
+
+        let pat_re =
+            Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))?;
+        if !pat_re.is_match(line) {
+            return Ok(false);
+        }
+
+        let target_line = self.current_line.saturating_add_signed(offset);
+        if target_line > self.current_line {
+            self.mixed_range_states
+                .insert(range_key, MixedRangeState::InRangeUntilLine { target_line });
+        }
+        Ok(true)
     }
 
     fn check_stepping(&self, start: usize, step: usize) -> bool {

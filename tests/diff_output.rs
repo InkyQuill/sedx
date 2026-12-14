@@ -357,6 +357,39 @@ fn streaming_quiet_print_keeps_command_ranges_independent() {
 }
 
 #[test]
+fn streaming_quiet_print_keeps_relative_range_end_fixed() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+
+    for (input, expression, expected_file, expected_prints) in [
+        ("b\nb\nc\nd\n", "/b/,+1p", "b\nb\n", &["b", "b"][..]),
+        (
+            "b\nb\nb\nc\nd\nb\n",
+            "/b/,+1p",
+            "b\nb\nb\nc\nb\n",
+            &["b", "b", "b", "c", "b"][..],
+        ),
+        ("b\nb\nc\nd\n", "/b/,+0p", "b\nb\n", &["b", "b"][..]),
+    ] {
+        let file = write_file(dir, "input.txt", input);
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--json", expression])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(json["files"][0]["is_streaming"], true);
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(expected_prints)
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), expected_file.as_bytes());
+    }
+}
+
+#[test]
 fn streaming_quiet_print_preview_reports_the_file_rewrite() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
