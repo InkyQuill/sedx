@@ -509,7 +509,7 @@ proptest! {
         prop_assert_eq!(result.all_lines.len(), 0);
     }
 
-    /// Line numbers are preserved in substitutions
+    /// A substitution rewrites each line in place, preserving line order and count.
     #[test]
     fn prop_line_numbers_preserved_in_substitution(
         lines in prop::collection::vec("[a-z]{1,20}", 1..30)
@@ -518,16 +518,15 @@ proptest! {
         let file_path = temp_dir.path().join("test.txt");
         fs::write(&file_path, lines.join("\n")).unwrap();
 
-        let original_count = lines.len();
-
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("s/a/z/g").unwrap();
 
         let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
-        let result = processor.process_file_with_context(&file_path).unwrap();
+        processor.apply_to_file(&file_path).unwrap();
 
-        // Line count should stay the same for simple substitutions
-        prop_assert_eq!(result.all_lines.len(), original_count);
+        let rewritten = fs::read_to_string(&file_path).unwrap();
+        let expected: Vec<_> = lines.iter().map(|line| line.replace('a', "z")).collect();
+        prop_assert_eq!(rewritten.lines().collect::<Vec<_>>(), expected);
     }
 
     /// Parser produces valid commands for common patterns
