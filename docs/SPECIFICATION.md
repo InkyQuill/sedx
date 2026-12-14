@@ -59,7 +59,7 @@ Before replacing any files, restore checks the metadata, the archive layout, and
 
 Each new gzip payload records the operation ID, entry name, and absolute destination. This detects a disagreement between the payload and metadata. Coordinated replacement of both can evade the check. Keep the backup store and destination directories under your control during restore.
 
-Older gzip and uncompressed archives remain usable when every payload has a unique, matching entry and the saved paths pass validation. Older metadata is trusted for the recorded destination because its payloads lack an independent destination record.
+Older gzip and uncompressed archives remain usable when each payload maps to a single destination and the saved paths pass validation. Identical records for the same payload and destination are restored once. Older metadata is trusted for the recorded destination because its payloads lack an independent destination record.
 
 | Command | Behavior |
 | --- | --- |

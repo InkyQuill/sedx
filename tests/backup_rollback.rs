@@ -439,6 +439,15 @@ fn same_basename_backups_restore_exact_bytes_from_a_different_directory() {
 
 #[test]
 fn restores_a_real_pre_port_main_archive() {
+    restore_pre_port_main_archive(false);
+}
+
+#[test]
+fn restores_a_pre_port_main_archive_with_repeated_input() {
+    restore_pre_port_main_archive(true);
+}
+
+fn restore_pre_port_main_archive(repeated_input: bool) {
     let home = TempDir::new().unwrap();
     let root = home.path().canonicalize().unwrap();
     let mut metadata: Value =
@@ -470,6 +479,11 @@ fn restores_a_real_pre_port_main_archive() {
         std::fs::write(&source, gzip).unwrap();
         entry["original_path"] = serde_json::to_value(destination).unwrap();
         entry["backup_path"] = serde_json::to_value(source).unwrap();
+    }
+    if repeated_input {
+        // Pre-port main recorded identical entries for a file passed as t and ./t.
+        let files = metadata["files"].as_array_mut().unwrap();
+        files.insert(1, files[0].clone());
     }
     std::fs::write(
         archive.join("operation.json"),

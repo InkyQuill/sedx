@@ -7,7 +7,7 @@ use flate2::{Compression, GzBuilder};
 use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write, copy as io_copy};
@@ -456,35 +456,43 @@ impl BackupManager {
         } else {
             backup_dir.to_path_buf()
         };
-        let mut destinations = HashSet::new();
+        let mut destinations: HashMap<&PathBuf, &PathBuf> = HashMap::new();
         let mut entries = Vec::with_capacity(metadata.files.len());
 
-        for (index, entry) in metadata.files.into_iter().enumerate() {
-            let destination = entry.original_path;
-            validate_destination(&destination, store)?;
-            ensure!(
-                destinations.insert(destination.clone()),
-                "Duplicate restore destination: {}",
-                destination.display()
-            );
-
-            let source = entry.backup_path;
-            reject_parent_traversal(&source)?;
+        for (index, entry) in metadata.files.iter().enumerate() {
+            let destination = &entry.original_path;
+            let source = &entry.backup_path;
+            if let Some((previous_destination, previous_source)) =
+                destinations.get_key_value(destination)
+            {
+                // Older releases recorded the same pair for inputs like t and ./t.
+                ensure!(
+                    !bound
+                        && destination.as_os_str() == (*previous_destination).as_os_str()
+                        && source.as_os_str() == (*previous_source).as_os_str(),
+                    "Duplicate restore destination: {}",
+                    destination.display()
+                );
+                continue;
+            }
+            destinations.insert(destination, source);
+            validate_destination(destination, store)?;
+            reject_parent_traversal(source)?;
             let name = source
                 .file_name()
                 .with_context(|| format!("Invalid backup source: {}", source.display()))?;
             let (compressed, expected_binding) = if bound {
                 ensure!(
-                    source == entry_name(index),
+                    *source == entry_name(index),
                     "Unexpected backup source: {}",
                     source.display()
                 );
-                (true, Some(binding(&metadata.id, &source, &destination)?))
+                (true, Some(binding(&metadata.id, source, destination)?))
             } else {
                 ensure!(
                     source == Path::new(name)
-                        || absolute(&source)? == backup_dir.join(name)
-                        || absolute(&source)?
+                        || absolute(source)? == backup_dir.join(name)
+                        || absolute(source)?
                             == self.legacy_backups_dir.join(&metadata.id).join(name),
                     "Backup source is outside the operation directory: {}",
                     source.display()
@@ -515,7 +523,7 @@ impl BackupManager {
                 source.display()
             );
             entries.push(RestoreEntry {
-                destination,
+                destination: destination.clone(),
                 source,
                 compressed,
                 binding: expected_binding,
