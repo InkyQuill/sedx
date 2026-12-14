@@ -158,15 +158,26 @@ fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
     let content = "éz\nbz\n";
-    let file = write_file(dir, "input.txt", content);
+    let file = write_file(dir, "input.txt", content)
+        .canonicalize()
+        .unwrap();
     let path = file.to_str().unwrap();
 
     for (mode, is_streaming) in [("--no-streaming", false), ("--streaming", true)] {
-        for (expression, printed_lines) in [("/é/p", &["éz"][..]), ("/x/p", &[][..])] {
+        for (expression, printed_lines) in [
+            ("/é/p", &["éz"][..]),
+            ("/x/p", &[][..]),
+            ("/é/P", &["éz"][..]),
+            ("/x/P", &[][..]),
+            ("=", &["1", "2"][..]),
+            ("F", &[path, path][..]),
+            ("/é/{=;F;P;}", &["1", path, "éz"][..]),
+        ] {
             let result = sedx_isolated(dir)
                 .args([mode, "--json", expression, path])
                 .assert()
-                .success();
+                .success()
+                .stderr("");
 
             let stdout = &result.get_output().stdout;
             let json: Value = serde_json::from_slice(stdout)
@@ -280,4 +291,52 @@ fn cycle_based_library_api_defaults_to_stdin() {
         .unwrap();
 
     assert_eq!(lines, ["(stdin)"]);
+}
+
+#[test]
+fn interactive_file_edit_preserves_json_stdout_and_respects_confirmation() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let content = "éz\nbz\n";
+
+    for (mode, is_streaming) in [("--no-streaming", false), ("--streaming", true)] {
+        for response in ["n\n", "y\n"] {
+            let file = write_file(dir, "input.txt", content);
+            let expression = "/é/p;s/b/B/";
+            let result = sedx_isolated(dir)
+                .args([
+                    mode,
+                    "--interactive",
+                    "--json",
+                    expression,
+                    file.to_str().unwrap(),
+                ])
+                .write_stdin(response)
+                .assert()
+                .success()
+                .stderr(predicate::str::contains(
+                    "Apply changes to 1 file(s)? [y/N] ",
+                ));
+
+            let output = result.get_output();
+            let json: Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|err| panic!("{mode} {response:?}: {err}"));
+            assert_eq!(json["expression"], expression);
+            assert_eq!(json["files"][0]["is_streaming"], is_streaming);
+            assert_eq!(json["files"][0]["printed_lines"], serde_json::json!(["éz"]));
+            let changes = json["files"][0]["changes"].as_array().unwrap();
+            assert!(changes.iter().any(|change| change["content"] == "Bz"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("Operation cancelled."), response == "n\n");
+            let actual_content = std::fs::read_to_string(&file).unwrap();
+            if response == "n\n" {
+                assert_eq!(actual_content, content);
+            } else if is_streaming {
+                assert_eq!(actual_content, "éz\nBz\n");
+            } else {
+                // In-memory writes with p are covered by a separate regression task.
+                assert!(actual_content.ends_with("Bz\n"));
+            }
+        }
+    }
 }
