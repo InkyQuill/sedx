@@ -1055,7 +1055,7 @@ impl StreamProcessor {
         &mut self,
         line: &str,
         start_pat: &str,
-        end_pat: &str,
+        end_pat: Option<&str>,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
         let state = self
@@ -1065,8 +1065,11 @@ impl StreamProcessor {
 
         let start_re = Regex::new(start_pat)
             .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
-        let end_re =
-            Regex::new(end_pat).with_context(|| format!("Invalid regex pattern: {}", end_pat))?;
+        let end_re = end_pat
+            .map(|pattern| {
+                Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))
+            })
+            .transpose()?;
 
         let in_range = match state {
             PatternRangeState::LookingForStart => {
@@ -1078,12 +1081,13 @@ impl StreamProcessor {
                 }
             }
             PatternRangeState::InRange => {
-                if end_re.is_match(line) {
+                if end_re
+                    .as_ref()
+                    .map_or(self.current_is_last_line, |regex| regex.is_match(line))
+                {
                     *state = PatternRangeState::LookingForStart;
-                    true
-                } else {
-                    true
                 }
+                true
             }
         };
 
@@ -1229,7 +1233,10 @@ impl StreamProcessor {
                 Ok(re.is_match(line))
             }
             (Pattern(start_pat), Pattern(end_pat)) => {
-                self.check_pattern_range(line, start_pat, end_pat, range_key)
+                self.check_pattern_range(line, start_pat, Some(end_pat), range_key)
+            }
+            (Pattern(start_pat), LastLine) => {
+                self.check_pattern_range(line, start_pat, None, range_key)
             }
             (Pattern(start_pat), LineNumber(end_line)) => {
                 self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)
@@ -1242,6 +1249,10 @@ impl StreamProcessor {
             }
             (LineNumber(start), LineNumber(end)) => {
                 Ok(self.current_line >= *start && self.current_line <= *end)
+            }
+            (LineNumber(start), Relative { offset, .. }) => {
+                let end = start.saturating_add_signed(*offset);
+                Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
             }
             (LastLine, LastLine) => Ok(self.current_is_last_line),
             (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
