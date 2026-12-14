@@ -51,6 +51,8 @@ Addresses include one-based line numbers, the last-line address `$`, regular exp
 
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
+Write consecutive substitutions as `s/foo/bar/;s/bar/baz/`. Omitting the semicolon in `s/foo/bar/s/bar/baz/` causes a parse error before any edit.
+
 In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
 
 For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.

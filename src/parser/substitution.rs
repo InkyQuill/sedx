@@ -33,7 +33,14 @@ pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let (pattern, replacement, flags) = substitution_fields(fields)?;
     let flags = flags.trim_end();
-    if flags.contains(char::is_whitespace) {
+    // Unknown flags are still ignored, but a second set of substitution fields
+    // after any recognized flags requires a command separator.
+    let next_substitution = flags
+        .trim_start_matches(|ch| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'))
+        .strip_prefix('s');
+    if flags.contains(char::is_whitespace)
+        || next_substitution.is_some_and(|fields| substitution_fields(fields).is_ok())
+    {
         bail!("unexpected content after substitution command (expected ';')");
     }
     Ok(Command::Substitution {

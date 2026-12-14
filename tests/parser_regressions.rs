@@ -492,7 +492,19 @@ fn closing_brace_ends_a_group_after_a_text_command() {
 #[test]
 fn substitution_requires_a_separator_before_the_next_command() {
     let home = TempDir::new().unwrap();
-    for script in ["s/foo/bar/ d", "{s/foo/bar/ d}", "{s@foo@bar@g d}"] {
+    for script in [
+        "s/foo/bar/ d",
+        "{s/foo/bar/ d}",
+        "{s@foo@bar@g d}",
+        "s/foo/bar/s/bar/baz/",
+        "{s/foo/bar/s/bar/baz/}",
+        "{{s@foo@bar@gis🦀bar🦀baz🦀}}",
+    ] {
+        let error = parse_sed_expression(script).unwrap_err();
+        assert!(
+            error.to_string().contains("expected ';'"),
+            "{script}: {error}"
+        );
         common::sedx_isolated(home.path())
             .arg(script)
             .write_stdin("foo\n")
@@ -513,12 +525,18 @@ fn substitution_requires_a_separator_before_the_next_command() {
         }
     }
 
-    common::sedx_isolated(home.path())
-        .arg("{s/foo/bar/g  ;p}")
-        .write_stdin("foo\n")
-        .assert()
-        .success()
-        .stdout("bar\nbar\n");
+    for (script, output) in [
+        ("{s/foo/bar/g  ;p}", "bar\nbar\n"),
+        ("{s/foo/bar/;s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/sg}", "bar\n"),
+    ] {
+        common::sedx_isolated(home.path())
+            .arg(script)
+            .write_stdin("foo\n")
+            .assert()
+            .success()
+            .stdout(output);
+    }
 }
 
 #[test]
