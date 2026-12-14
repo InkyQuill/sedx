@@ -8,7 +8,7 @@ pub mod substitution;
 
 use crate::cli::RegexFlavor;
 use crate::command::Command;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
 
 /// Unified parser that supports sed syntax with configurable regex flavor.
@@ -72,67 +72,101 @@ impl Parser {
     }
 }
 
-pub fn parse_sed_expression(expr: &str) -> Result<Vec<Command>> {
-    let mut commands = Vec::new();
-    let mut current_expr = String::new();
-    let mut in_braces = 0;
+// Parsing and processing both recurse through groups and nested addresses.
+const MAX_NESTING: usize = 128;
 
-    for c in expr.chars() {
-        match c {
-            '{' => {
-                in_braces += 1;
-                current_expr.push(c);
-            }
-            '}' => {
-                if in_braces > 0 {
-                    in_braces -= 1;
-                }
-                current_expr.push(c);
-            }
-            ';' if in_braces == 0 => {
-                let part = current_expr.trim();
-                if !part.is_empty() {
-                    commands.push(parse_single_command(part)?);
-                }
-                current_expr.clear();
-            }
-            _ => {
-                current_expr.push(c);
-            }
+fn find_unescaped(input: &str, matches: impl Fn(char) -> bool) -> Option<usize> {
+    let mut chars = input.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        if matches(ch) {
+            return Some(pos);
+        }
+        if ch == '\\' {
+            chars.next();
         }
     }
+    None
+}
 
-    let part = current_expr.trim();
-    if !part.is_empty() {
-        commands.push(parse_single_command(part)?);
-    }
+fn split_at_command(input: &str, pos: usize, expected: char) -> Result<(&str, &str)> {
+    input
+        .split_at_checked(pos)
+        .and_then(|(address, rest)| Some((address, rest.strip_prefix(expected)?)))
+        .ok_or_else(|| anyhow!("expected command '{expected}' at byte {pos}"))
+}
 
+pub fn parse_sed_expression(expr: &str) -> Result<Vec<Command>> {
+    let (commands, _) = parse_commands(expr, 0)?;
     Ok(commands)
 }
 
-pub fn parse_single_command(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
+// A group consumes its own closing brace and returns the remainder to its caller.
+fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)> {
+    let mut commands = Vec::new();
+    loop {
+        input = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        if input.is_empty() {
+            if depth != 0 {
+                bail!("group command is missing closing '}}'");
+            }
+            return Ok((commands, input));
+        }
+        if let Some(rest) = input.strip_prefix('}') {
+            if depth == 0 {
+                bail!("unexpected closing '}}'");
+            }
+            return Ok((commands, rest));
+        }
 
-    if cmd.is_empty() {
-        return Err(anyhow!("Empty command"));
+        let (pos, _) = address::scan_address_prefix(input)?;
+        let ch = input[pos..]
+            .chars()
+            .next()
+            .ok_or_else(|| anyhow!("missing command after address"))?;
+        if ch == '{' {
+            let (command, rest) = group::parse_group_at(input, pos, depth)?;
+            input = rest.trim_start();
+            if !input.is_empty() && !input.starts_with([';', '}']) {
+                bail!("unexpected trailing content after group command: {input} (expected ';')");
+            }
+            commands.push(command);
+        } else {
+            let args_start = pos + ch.len_utf8();
+            let args = &input[args_start..];
+            let trailing = match ch {
+                's' => substitution::substitution_fields(args)?.2,
+                'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
+                _ => args,
+            };
+            let end = input.len() - trailing.len()
+                + find_unescaped(trailing, |ch| ch == ';' || ch == '}').unwrap_or(trailing.len());
+            commands.push(parse_command_at(&input[..end], pos, ch)?);
+            input = &input[end..];
+        }
     }
+}
 
-    // Identify the command character and its position
-    let (pos, char_at_pos) = commands::find_command_char(cmd).ok_or_else(|| {
-        anyhow!(
-            "{}",
-            format_parse_error(
-                cmd,
-                None,
-                "unknown or missing command character",
-                Some("Valid commands include: s, d, p, q, i, a, c, h, g, x, n, b, t, etc.")
-            )
-        )
-    })?;
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
+pub fn parse_single_command(cmd: &str) -> Result<Command> {
+    let mut commands = parse_sed_expression(cmd)?;
+    if commands.len() > 1 {
+        bail!("expected a single command");
+    }
+    commands.pop().ok_or_else(|| anyhow!("Empty command"))
+}
 
+fn parse_command_at(cmd: &str, pos: usize, char_at_pos: char) -> Result<Command> {
+    if "dpqQhHgGxnNPD=Fz".contains(char_at_pos) && !cmd[pos + 1..].trim().is_empty() {
+        bail!("unexpected content after '{char_at_pos}' command (expected ';')");
+    }
+    // A substitution delimiter may be whitespace, including at the end of the command.
+    let cmd = if char_at_pos == 's' {
+        cmd
+    } else {
+        cmd.trim_end()
+    };
     match char_at_pos {
-        '{' => group::parse_group(cmd),
-        's' => substitution::parse_substitution(cmd),
+        's' => substitution::parse_substitution_at(cmd, pos),
         'i' => commands::parse_insert(cmd),
         'a' => commands::parse_append(cmd),
         'c' => commands::parse_change(cmd),
@@ -149,10 +183,8 @@ pub fn parse_single_command(cmd: &str) -> Result<Command> {
         'N' => commands::parse_next_append(cmd),
         'P' => commands::parse_print_first_line(cmd),
         'D' => commands::parse_delete_first_line(cmd),
-        ':' => flow::parse_label(cmd),
-        'b' => flow::parse_branch(cmd),
-        't' => flow::parse_test(cmd),
-        'T' => flow::parse_test_false(cmd),
+        ':' if pos == 0 => flow::parse_label(cmd),
+        'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos),
         '=' => commands::parse_print_line_number(cmd),
         'F' => commands::parse_print_filename(cmd),
         'z' => commands::parse_clear_pattern_space(cmd),

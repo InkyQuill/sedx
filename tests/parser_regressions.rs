@@ -1,0 +1,441 @@
+mod common;
+
+use predicates::prelude::*;
+use sedx::{Address, Command, parser::parse_sed_expression};
+use tempfile::TempDir;
+
+#[test]
+fn pattern_address_with_b_before_branch_does_not_panic() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg("/bar/b skip; :skip")
+        .write_stdin("AAA\nbar\nCCC\n")
+        .assert()
+        .success()
+        .stdout("AAA\nbar\nCCC\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn pattern_address_with_t_before_test_branch_does_not_panic() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg("/test/t done")
+        .write_stdin("test\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn pattern_address_with_uppercase_t_before_test_false_does_not_panic() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg("/TEST/T done; :done")
+        .write_stdin("TEST\n")
+        .assert()
+        .success();
+}
+
+#[test]
+fn custom_delimiter_address_prints_matching_line_under_quiet_mode() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#alpha#p"])
+        .write_stdin("alpha\nbeta\n")
+        .assert()
+        .success()
+        .stdout("alpha\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn custom_delimiter_address_with_comma_prints_matching_line_under_quiet_mode() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#a,b#p"])
+        .write_stdin("a,b\nother\n")
+        .assert()
+        .success()
+        .stdout("a,b\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn custom_delimiter_range_with_comma_in_start_pattern_prints_range() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#a,b#,\#c#p"])
+        .write_stdin("before\na,b\nc\nafter\n")
+        .assert()
+        .success()
+        .stdout("a,b\nc\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn slash_delimited_pattern_range_can_gate_slash_delimited_substitution() {
+    let script = "/A/,/B/s/^/x:/";
+    assert_eq!(
+        parse_sed_expression(script).unwrap(),
+        [Command::Substitution {
+            pattern: "^".into(),
+            replacement: "x:".into(),
+            flags: Default::default(),
+            range: Some((
+                Address::Pattern("A".into()),
+                Address::RangeEndPattern("B".into()),
+            )),
+        }]
+    );
+
+    let home = TempDir::new().unwrap();
+    let path = common::write_file(home.path(), "input.txt", "before\nA\nmid\nB\nafter\n");
+    common::sedx_isolated(home.path())
+        .args(["--streaming", script])
+        .arg(&path)
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    assert_eq!(common::read_file(&path), "before\nx:A\nx:mid\nx:B\nafter\n");
+}
+
+#[test]
+fn custom_delimiter_address_with_semicolon_can_gate_substitution() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"\#a;b#s/foo/c;d/")
+        .write_stdin("a;b foo\n")
+        .assert()
+        .success()
+        .stdout("a;b c;d\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn grouped_custom_delimiter_address_with_brace_can_gate_substitution() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"{\#addr\{x#s/foo/a;b/}")
+        .write_stdin("addr{x foo\n")
+        .assert()
+        .success()
+        .stdout("addr{x a;b\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn grouped_custom_delimiter_range_with_comma_in_start_pattern_prints_range() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#a,b#,\#c#{p}"])
+        .write_stdin("before\na,b\nc\nafter\n")
+        .assert()
+        .success()
+        .stdout("a,b\nc\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn grouped_custom_delimiter_range_with_brace_in_start_pattern_prints_range() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#a\{b#,\#c#{p}"])
+        .write_stdin("before\na{b\nc\nafter\n")
+        .assert()
+        .success()
+        .stdout("a{b\nc\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn top_level_splitter_ignores_escaped_brace_in_custom_delimiter_address() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\#a\{b#,\#c#{p};p"])
+        .write_stdin("before\na{b\nc\nafter\n")
+        .assert()
+        .success()
+        .stdout("before\na{b\na{b\nc\nc\nafter\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn group_parser_rejects_trailing_command_without_semicolon_separator() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg("{p}p")
+        .write_stdin("line\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "unexpected trailing content after group command: p",
+        ));
+}
+
+#[test]
+fn group_parser_ignores_literal_closing_brace_in_custom_delimiter_address() {
+    let script = r"{\#a}b#p};p";
+    let commands = parse_sed_expression(script).unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Group { range: None, commands }, Command::Print { .. }]
+            if commands == &[Command::Print {
+                range: (Address::Pattern("a}b".into()), Address::Pattern("a}b".into())),
+            }]
+    ));
+
+    let home = TempDir::new().unwrap();
+    let path = common::write_file(home.path(), "input.txt", "x\na}b\n");
+    common::sedx_isolated(home.path())
+        .args(["--streaming", "-n", script])
+        .arg(&path)
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty())
+        .stdout(predicate::str::starts_with("x\na}b\na}b\n"));
+    assert_eq!(common::read_file(&path), "x\na}b\na}b\n");
+}
+
+#[test]
+fn group_parser_ignores_literal_closing_brace_in_substitution_replacement() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"{s/foo/}/;p}")
+        .write_stdin("foo\n")
+        .assert()
+        .success()
+        .stdout("}\n}\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn group_parser_ignores_literal_closing_brace_in_arbitrary_delimiter_substitution_replacement() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"{s@foo@}@;p}")
+        .write_stdin("foo\n")
+        .assert()
+        .success()
+        .stdout("}\n}\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn group_parser_ignores_literal_closing_brace_in_substitution_pattern() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"{s/foo}bar/X/;p}"])
+        .write_stdin("foo}bar\nfoo\n")
+        .assert()
+        .success()
+        .stdout("X\nfoo\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn malformed_substitution_inside_group_reports_substitution_error() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"{s/foo/bar};p}")
+        .write_stdin("foo\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "missing closing delimiter: missing third '/' delimiter after replacement",
+        ));
+}
+
+#[test]
+fn custom_delimiter_address_can_gate_branch_command() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .arg(r"\#alpha#b done; :done")
+        .write_stdin("alpha\n")
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn custom_delimiter_address_does_not_confuse_write_command_detection() {
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .current_dir(home.path())
+        .arg(r"\#aw# w out.txt")
+        .write_stdin("aw\nother\n")
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    assert_eq!(common::read_file(&home.path().join("out.txt")), "aw\n");
+}
+
+#[test]
+fn nested_groups_keep_command_order_and_semicolon_delimiters() {
+    let print = Command::Print {
+        range: (Address::LineNumber(1), Address::LastLine),
+    };
+    assert_eq!(
+        parse_sed_expression("{p;{s;foo;bar;;p};p};p").unwrap(),
+        [
+            Command::Group {
+                range: None,
+                commands: vec![
+                    print.clone(),
+                    Command::Group {
+                        range: None,
+                        commands: vec![
+                            Command::Substitution {
+                                pattern: "foo".into(),
+                                replacement: "bar".into(),
+                                flags: Default::default(),
+                                range: None,
+                            },
+                            print.clone(),
+                        ],
+                    },
+                    print.clone(),
+                ],
+            },
+            print,
+        ]
+    );
+}
+
+#[test]
+fn utf8_and_escaped_delimiters_keep_fields_intact() {
+    let script = r"\🦀é\🦀,;}🦀,/終/s§x\§;§y\§}§;p";
+    let commands = parse_sed_expression(script).unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Substitution { range: Some((Address::Pattern(start), Address::RangeEndPattern(end))),
+            pattern, replacement, .. }, Command::Print { .. }]
+            if start == r"é\🦀,;}" && end == "終" && pattern == r"x\§;" && replacement == r"y\§}"
+    ));
+}
+
+#[test]
+fn structural_characters_can_be_address_delimiters() {
+    for script in [
+        r"\,alpha,p",
+        r"\;alpha;p",
+        r"\{alpha{p",
+        r"\}alpha}p",
+        r"\!alpha!p",
+    ] {
+        let home = TempDir::new().unwrap();
+        common::sedx_isolated(home.path())
+            .args(["-n", script])
+            .write_stdin("alpha\nbeta\n")
+            .assert()
+            .success()
+            .stdout("alpha\n")
+            .stderr(predicate::str::is_empty());
+    }
+}
+
+#[test]
+fn custom_delimiter_with_command_letter_can_gate_read() {
+    let home = TempDir::new().unwrap();
+    common::write_file(home.path(), "data.txt", "extra\n");
+    common::sedx_isolated(home.path())
+        .current_dir(home.path())
+        .arg(r"\#ar#r data.txt")
+        .write_stdin("ar\nother\n")
+        .assert()
+        .success()
+        .stdout("ar\nextra\nother\n")
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn malformed_scripts_return_diagnostics() {
+    let home = TempDir::new().unwrap();
+    for (script, message) in [
+        ("/", "pattern address is missing closing '/'"),
+        (r"\🦀é", "pattern address is missing closing '🦀'"),
+        ("{p", "group command is missing closing '}'"),
+        ("p}", "unexpected closing '}'"),
+        ("{p p}", "expected ';'"),
+        ("{{p}p}", "expected ';'"),
+    ] {
+        common::sedx_isolated(home.path())
+            .arg(script)
+            .write_stdin("input\n")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(message));
+    }
+}
+
+#[test]
+fn grouped_substitution_with_literal_separator_works_in_both_file_modes() {
+    for mode in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        let path = common::write_file(home.path(), "input.txt", "foo\nother\n");
+        common::sedx_isolated(home.path())
+            .args([mode, r"{s@foo@};@;s@^}@x@}"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        assert_eq!(common::read_file(&path), "x;\nother\n");
+    }
+}
+
+#[test]
+fn flow_parsers_keep_pattern_addresses_and_labels() {
+    for (script, expected) in [
+        (
+            r"\#bar#b skip",
+            Command::Branch {
+                range: Some((
+                    Address::Pattern("bar".into()),
+                    Address::Pattern("bar".into()),
+                )),
+                label: Some("skip".into()),
+            },
+        ),
+        (
+            "/test/t done",
+            Command::Test {
+                range: Some((
+                    Address::Pattern("test".into()),
+                    Address::Pattern("test".into()),
+                )),
+                label: Some("done".into()),
+            },
+        ),
+        (
+            "/TEST/T done",
+            Command::TestFalse {
+                range: Some((
+                    Address::Pattern("TEST".into()),
+                    Address::Pattern("TEST".into()),
+                )),
+                label: Some("done".into()),
+            },
+        ),
+    ] {
+        assert_eq!(parse_sed_expression(script).unwrap(), [expected]);
+    }
+}
+
+#[test]
+fn public_parser_entry_points_share_delimiter_rules() {
+    use sedx::parser::{flow, group, io, substitution};
+
+    let branch = r"\#ar;b#b done";
+    let test = r"\,t,t done";
+    let test_false = "/TEST/T done";
+    for (script, parsed) in [
+        (branch, flow::parse_branch(branch)),
+        (test, flow::parse_test(test)),
+        (test_false, flow::parse_test_false(test_false)),
+        ("{p;{p}}", group::parse_group("{p;{p}}")),
+        ("/a/s§a§b§", substitution::parse_substitution("/a/s§a§b§")),
+    ] {
+        assert_eq!(parse_sed_expression(script).unwrap(), [parsed.unwrap()]);
+    }
+    assert!(io::is_inside_pattern_address(branch, 4));
+    assert!(!io::is_inside_pattern_address(branch, 7));
+}
