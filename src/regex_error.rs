@@ -243,12 +243,12 @@ impl EnhancedRegexError {
                 }
             }
 
-            RegexErrorType::LookaroundError { message: _, .. } => Some("Rust's regex crate (used by SedX) has limited lookaround support. \
+            RegexErrorType::LookaroundError { .. } => Some("Rust's regex crate (used by SedX) has limited lookaround support. \
                     Fixed-width lookbehinds are supported: (?<=pattern), (?<!pattern). \
                     Lookaheads are supported: (?=pattern), (?!pattern). \
                     Variable-width lookbehinds are NOT supported.".to_string()),
 
-            RegexErrorType::InvalidBackreference { message: _, .. } => match flavor {
+            RegexErrorType::InvalidBackreference { .. } => match flavor {
                 RegexFlavor::BRE => Some("In BRE mode, backreferences use \\1, \\2, etc. in patterns. \
                             Make sure you have capturing groups \\(...\\) before referencing them. \
                             Note: SedX converts BRE to PCRE internally, so \\1 becomes $1.".to_string()),
@@ -259,7 +259,7 @@ impl EnhancedRegexError {
                             Make sure you have capturing groups (...) before referencing them.".to_string()),
             },
 
-            RegexErrorType::Syntax { message: _, .. } => {
+            RegexErrorType::Syntax { .. } => {
                 // Try to provide a more helpful message based on the pattern
                 if pattern.contains('[') && !pattern.contains(']') {
                     Some("Unclosed character class '[...]'. Add a closing ']'.".to_string())

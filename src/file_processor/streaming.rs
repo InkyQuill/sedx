@@ -208,22 +208,22 @@ impl StreamProcessor {
                             print_line = true;
                         }
                     }
-                    Command::Insert { text, address } => {
-                        if self.address_matches_current(address, &processed_line) {
-                            writeln!(writer, "{}", text)
-                                .with_context(|| "Failed to write inserted line")?;
-                            changes.push(LineChange {
-                                line_number: line_num,
-                                change_type: ChangeType::Added,
-                                content: text.clone(),
-                                old_content: None,
-                            });
-                        }
+                    Command::Insert { text, address }
+                        if self.address_matches_current(address, &processed_line) =>
+                    {
+                        writeln!(writer, "{}", text)
+                            .with_context(|| "Failed to write inserted line")?;
+                        changes.push(LineChange {
+                            line_number: line_num,
+                            change_type: ChangeType::Added,
+                            content: text.clone(),
+                            old_content: None,
+                        });
                     }
-                    Command::Append { text, address } => {
-                        if self.address_matches_current(address, &processed_line) {
-                            append_text = Some(text.clone());
-                        }
+                    Command::Append { text, address }
+                        if self.address_matches_current(address, &processed_line) =>
+                    {
+                        append_text = Some(text.clone());
                     }
                     Command::Change { text, range } => {
                         let should_apply = self.should_apply_command_with_range(
@@ -248,12 +248,12 @@ impl StreamProcessor {
                             skip_line = true;
                         }
                     }
-                    Command::Quit { address } => {
+                    Command::Quit { address }
                         if address.as_ref().is_none_or(|address| {
                             self.address_matches_current(address, &processed_line)
-                        }) {
-                            should_quit_after_line = true;
-                        }
+                        }) =>
+                    {
+                        should_quit_after_line = true;
                     }
                     Command::Next { range } => {
                         let should_apply = match &range {
@@ -627,22 +627,24 @@ impl StreamProcessor {
                                             printed_lines.push(filename);
                                         }
                                     }
-                                    Command::Insert { text, address } => {
-                                        if self.address_matches_current(address, &processed_line) {
-                                            writeln!(writer, "{}", text)
-                                                .with_context(|| "Failed to write inserted line")?;
-                                            changes.push(LineChange {
-                                                line_number: line_num,
-                                                change_type: ChangeType::Added,
-                                                content: text.clone(),
-                                                old_content: None,
-                                            });
-                                        }
+                                    Command::Insert { text, address }
+                                        if self
+                                            .address_matches_current(address, &processed_line) =>
+                                    {
+                                        writeln!(writer, "{}", text)
+                                            .with_context(|| "Failed to write inserted line")?;
+                                        changes.push(LineChange {
+                                            line_number: line_num,
+                                            change_type: ChangeType::Added,
+                                            content: text.clone(),
+                                            old_content: None,
+                                        });
                                     }
-                                    Command::Append { text, address } => {
-                                        if self.address_matches_current(address, &processed_line) {
-                                            append_text = Some(text.clone());
-                                        }
+                                    Command::Append { text, address }
+                                        if self
+                                            .address_matches_current(address, &processed_line) =>
+                                    {
+                                        append_text = Some(text.clone());
                                     }
                                     Command::Change { text, range } => {
                                         let should_apply = self.should_apply_command_with_range(
