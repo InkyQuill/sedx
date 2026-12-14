@@ -23,8 +23,8 @@ pub struct StreamProcessor {
     context_size: usize,
     // State for reading context after a change
     context_lines_to_read: usize,
-    // Pattern range states: (start_pattern, end_pattern) -> state
-    pattern_range_states: HashMap<(String, String), PatternRangeState>,
+    // Each command owns its range state, even when its addresses repeat.
+    pattern_range_states: HashMap<MixedRangeKey, PatternRangeState>,
     // Mixed range states for tracking complex ranges
     mixed_range_states: HashMap<MixedRangeKey, MixedRangeState>,
     // Dry run mode: if true, don't persist changes to disk
@@ -976,11 +976,16 @@ impl StreamProcessor {
         Ok(())
     }
 
-    fn check_pattern_range(&mut self, line: &str, start_pat: &str, end_pat: &str) -> Result<bool> {
-        let key = (start_pat.to_string(), end_pat.to_string());
+    fn check_pattern_range(
+        &mut self,
+        line: &str,
+        start_pat: &str,
+        end_pat: &str,
+        range_key: MixedRangeKey,
+    ) -> Result<bool> {
         let state = self
             .pattern_range_states
-            .entry(key.clone())
+            .entry(range_key)
             .or_insert(PatternRangeState::LookingForStart);
 
         let start_re = Regex::new(start_pat)
@@ -1146,7 +1151,7 @@ impl StreamProcessor {
                 Ok(re.is_match(line))
             }
             (Pattern(start_pat), Pattern(end_pat)) => {
-                self.check_pattern_range(line, start_pat, end_pat)
+                self.check_pattern_range(line, start_pat, end_pat, range_key)
             }
             (Pattern(start_pat), LineNumber(end_line)) => {
                 self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)

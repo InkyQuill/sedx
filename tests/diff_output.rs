@@ -264,7 +264,7 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
 }
 
 #[test]
-fn streaming_quiet_print_keeps_grouped_mixed_ranges_independent() {
+fn streaming_quiet_print_keeps_command_ranges_independent() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
 
@@ -280,6 +280,17 @@ fn streaming_quiet_print_keeps_grouped_mixed_ranges_independent() {
             "a\nb\nb\nc\nc\nd\n",
             &["a", "b", "b", "c", "c", "d"][..],
         ),
+        (
+            "{/a/,/c/p;/a/,/c/p;}",
+            "a\na\nb\nb\nc\nc\n",
+            &["a", "a", "b", "b", "c", "c"][..],
+        ),
+        (
+            "/a/,/c/p;/a/,/c/p",
+            "a\na\nb\nb\nc\nc\n",
+            &["a", "a", "b", "b", "c", "c"][..],
+        ),
+        ("/a/,/c/{/a/,/c/p;}", "a\nb\nc\n", &["a", "b", "c"][..]),
     ] {
         let file = write_file(dir, "input.txt", "a\nb\nc\nd\ne\n");
         let result = sedx_isolated(dir)
