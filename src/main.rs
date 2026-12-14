@@ -19,6 +19,7 @@ use config::{config_file_path, load_config};
 use logger::init_debug_logging;
 use parser::Parser;
 use regex_error::EnhancedRegexError;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -183,8 +184,8 @@ fn execute_command(
     }
 
     let mut diffs = Vec::new();
-    let mut streaming_files = Vec::new();
-    let mut streaming_rewrites = Vec::new();
+    let mut streaming_files = HashSet::new();
+    let mut streaming_rewrites = HashSet::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
@@ -205,7 +206,9 @@ fn execute_command(
             && (streaming || config_streaming || metadata.len() >= max_mem_bytes);
 
         let diff = if use_streaming {
-            streaming_files.push(file_path.clone());
+            if !streaming_files.insert(file_path) && quiet_print {
+                continue;
+            }
             let mut sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
@@ -215,7 +218,7 @@ fn execute_command(
             if quiet_print {
                 sp.preview_file_rewrite(file_path).map(|(diff, changed)| {
                     if changed {
-                        streaming_rewrites.push(file_path.clone());
+                        streaming_rewrites.insert(file_path);
                     }
                     diff
                 })
@@ -293,7 +296,7 @@ fn execute_command(
         .iter()
         .filter(|path| {
             if quiet_print && streaming_files.contains(path) {
-                streaming_rewrites.contains(path)
+                streaming_rewrites.remove(path)
             } else {
                 can_modify_files
             }

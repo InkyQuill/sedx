@@ -320,6 +320,35 @@ fn streaming_quiet_print_preview_reports_the_file_rewrite() {
 }
 
 #[test]
+fn streaming_quiet_print_applies_once_for_aliases_of_the_same_path() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let file = write_file(dir, "input.txt", "éz\nbz\n");
+
+    let result = sedx_isolated(dir)
+        .current_dir(dir)
+        .args([
+            "--streaming",
+            "-n",
+            "--interactive",
+            "--json",
+            "2p",
+            "input.txt",
+            "./input.txt",
+        ])
+        .write_stdin("y\n")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Apply changes to 1 file(s)?"));
+
+    let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let files = json["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["printed_lines"], serde_json::json!(["bz"]));
+    assert_eq!(std::fs::read(&file).unwrap(), b"bz\n");
+}
+
+#[test]
 fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
