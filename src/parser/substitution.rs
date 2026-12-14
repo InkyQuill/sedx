@@ -49,14 +49,22 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
             // non-structural symbol delimiters identify a second command even
             // when its fields are incomplete.
             let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
-            let has_symbol_delimiter = fields.chars().next().is_some_and(|delimiter| {
-                !delimiter.is_alphanumeric()
-                    && !delimiter.is_whitespace()
-                    && !matches!(delimiter, ';' | '}')
+            let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
+                if matches!(delimiter, ';' | '}') {
+                    return false;
+                }
+                if !delimiter.is_alphanumeric() && !delimiter.is_whitespace() {
+                    return true;
+                }
+                // A repeated delimiter before the next command boundary
+                // identifies a pattern field even if the replacement is open.
+                let pattern = &fields[delimiter.len_utf8()..];
+                super::find_unescaped(pattern, |ch| ch == delimiter || matches!(ch, ';' | '}'))
+                    .is_some_and(|end| pattern[end..].starts_with(delimiter))
             });
-            // Ambiguous suffixes such as "sg" and "2s;:a" retain the legacy
-            // flag interpretation unless a full second substitution follows.
-            has_explicit_address || has_symbol_delimiter || substitution_fields(fields).is_ok()
+            // A complete second substitution can contain command boundaries
+            // within its fields or use one as its delimiter.
+            has_explicit_address || starts_substitution || substitution_fields(fields).is_ok()
         }
         Some((_, '}')) | None => false,
         Some(_) => true,

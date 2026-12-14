@@ -499,6 +499,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar/d",
         "s/foo/bar/1s;p;p;",
         "s/foo/bar/s/bar/baz",
+        "s/foo/bar/sXbarXbaz",
         "s/foo/bar/gs@bar",
         r"s/foo/bar/i\hello",
     ] {
@@ -521,6 +522,11 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar/s/bar/baz/",
         "{s/foo/bar/s/bar/baz/}",
         "{s/foo/bar/s/bar/baz}",
+        "{s/foo/bar/sXbarXbaz}",
+        "{s/foo/bar/sXbarXbazX}",
+        "{{s/foo/bar/gi1sяbarяbaz}}",
+        "{s/foo/bar/s2bar2baz}",
+        "{s/foo/bar/s bar baz}",
         "{s/foo/bar/gs@bar}",
         "{{s/foo/bar/1s🦀bar🦀baz}}",
         "{s/foo/bar//bar/s/bar/baz}",
@@ -581,6 +587,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         (r"{s/foo/bar/;\#bar[;{}]*#s/bar/baz/}", "baz\n"),
         ("{s/foo/bar/2s;:a}", "foo\n"),
         ("{s/foo/bar/sg}", "bar\n"),
+        ("{s/foo/bar/sg;:g}", "bar\n"),
         ("{s/FOO/bar/i}", "bar\n"),
         (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n"),
     ] {
@@ -594,6 +601,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
 
     for (script, streaming_output, in_memory_output) in [
         ("{s/foo/bar/;s/bar/baz/}", "baz\n", "baz\n"),
+        ("{s/foo/bar/;sXbarXbazX}", "baz\n", "baz\n"),
         ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n", "baz\n"),
         ("{s/foo/bar/;s;p;p;}", "bar\n", "bar\n"),
         ("{s/foo/bar/;1s;p;p;}", "bar\n", "bar\n"),
