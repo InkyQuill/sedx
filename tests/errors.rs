@@ -19,17 +19,26 @@ fn unparseable_expression_exits_nonzero_with_hint() {
 
 #[test]
 fn invalid_regex_in_streaming_file_exits_nonzero() {
-    assert_invalid_file_regex("--streaming");
+    assert_invalid_file_regex("--streaming", "éz\nbz\n");
 }
 
 #[test]
 fn invalid_regex_in_in_memory_file_exits_nonzero() {
-    assert_invalid_file_regex("--no-streaming");
+    assert_invalid_file_regex("--no-streaming", "éz\nbz\n");
 }
 
-fn assert_invalid_file_regex(mode: &str) {
+#[test]
+fn invalid_regex_in_empty_streaming_file_exits_nonzero() {
+    assert_invalid_file_regex("--streaming", "");
+}
+
+#[test]
+fn invalid_regex_in_empty_in_memory_file_exits_nonzero() {
+    assert_invalid_file_regex("--no-streaming", "");
+}
+
+fn assert_invalid_file_regex(mode: &str, original: &str) {
     let home = TempDir::new().unwrap();
-    let original = "éz\nbz\n";
     let file = write_file(home.path(), "input.txt", original);
 
     let result = sedx_isolated(home.path())

@@ -180,6 +180,7 @@ impl FileProcessor {
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
         let content = fs::read_to_string(file_path)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
+        self.sub_engine.validate_patterns(&self.commands)?;
 
         let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let modified_lines = self.apply_cycle_based(original_lines.clone())?;
@@ -352,6 +353,7 @@ impl FileProcessor {
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
         let content = fs::read_to_string(file_path)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
+        self.sub_engine.validate_patterns(&self.commands)?;
 
         let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let result_lines = self.apply_cycle_based(lines)?;
