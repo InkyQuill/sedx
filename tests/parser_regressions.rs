@@ -492,9 +492,17 @@ fn closing_brace_ends_a_group_after_a_text_command() {
 #[test]
 fn substitution_requires_a_separator_before_the_next_command() {
     let home = TempDir::new().unwrap();
-    let error =
-        sedx::parser::substitution::parse_substitution("s/foo/bar//bar/s/bar/baz/").unwrap_err();
-    assert!(error.to_string().contains("expected ';'"));
+    for script in [
+        "s/foo/bar//bar/s/bar/baz/",
+        "s/foo/bar/s;p;p;",
+        "s/foo/bar//bar/d",
+    ] {
+        let error = sedx::parser::substitution::parse_substitution(script).unwrap_err();
+        assert!(
+            error.to_string().contains("expected ';'"),
+            "{script}: {error}"
+        );
+    }
     for script in [
         "s/foo/bar/ d",
         "{s/foo/bar/ d}",
@@ -509,6 +517,12 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "{s/foo/bar/1s/bar/baz/}",
         "{s/foo/bar/1,2s/bar/baz/}",
         "{s/foo/bar/$s/bar/baz/}",
+        "{s/foo/bar/s;p;p;}",
+        "{{s/foo/bar/gis;p;p;}}",
+        "{s/foo/bar//bar/d}",
+        r"{{s/foo/bar/g\#b;{a}r#p}}",
+        "{s/foo/bar/1,2d}",
+        "{s/foo/bar/$p}",
     ] {
         let error = parse_sed_expression(script).unwrap_err();
         assert!(
@@ -539,6 +553,9 @@ fn substitution_requires_a_separator_before_the_next_command() {
         ("{s/foo/bar/g  ;p}", "bar\nbar\n"),
         ("{s/foo/bar/;s/bar/baz/}", "baz\n"),
         ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/;s;p;p;}", "bar\n"),
+        ("{s/foo/bar/;/bar/d}", ""),
+        ("{s/foo/bar/1p}", "bar\nbar\n"),
         (r"{s/foo/bar/;\#bar[;{}]*#s/bar/baz/}", "baz\n"),
         ("{s/foo/bar/2s;:a;:b;}", "foo\n"),
         ("{s/foo/bar/sg}", "bar\n"),
@@ -551,15 +568,25 @@ fn substitution_requires_a_separator_before_the_next_command() {
             .stdout(output);
     }
 
-    for mode in ["--streaming", "--no-streaming"] {
-        let path = common::write_file(home.path(), "input.txt", "foo\n");
-        common::sedx_isolated(home.path())
-            .args([mode, "{s/foo/bar/;/bar/s/bar/baz/}"])
-            .arg(&path)
-            .assert()
-            .success()
-            .stderr(predicate::str::is_empty());
-        assert_eq!(common::read_file(&path), "baz\n");
+    for (script, streaming_output, in_memory_output) in [
+        ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n", "baz\n"),
+        ("{s/foo/bar/;s;p;p;}", "bar\n", "bar\n"),
+        // The in-memory writer terminates even empty output with a newline.
+        ("{s/foo/bar/;/bar/d}", "", "\n"),
+    ] {
+        for (mode, output) in [
+            ("--streaming", streaming_output),
+            ("--no-streaming", in_memory_output),
+        ] {
+            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            common::sedx_isolated(home.path())
+                .args([mode, script])
+                .arg(&path)
+                .assert()
+                .success()
+                .stderr(predicate::str::is_empty());
+            assert_eq!(common::read_file(&path), output, "{mode}: {script}");
+        }
     }
 }
 

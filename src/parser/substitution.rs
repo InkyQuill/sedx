@@ -27,27 +27,39 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
         .filter(|&(_, ch)| ch == 's')
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
     let (_, fields) = super::split_at_command(cmd, pos, 's')?;
-    check_addressed_substitution(substitution_fields(fields)?.2)?;
+    check_substitution_tail(substitution_fields(fields)?.2)?;
     parse_substitution_at(cmd, pos)
 }
 
-// Inspect the whole tail before splitting: an adjacent address can itself contain
-// a semicolon or closing brace. Digits can begin either a flag or an address.
-pub(super) fn check_addressed_substitution(tail: &str) -> Result<()> {
+// Inspect the whole tail before splitting. An adjacent address or substitution
+// can use a semicolon or closing brace within its fields.
+pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
     let after_flags =
         tail.trim_start_matches(|ch: char| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'));
     let flags = &tail[..tail.len() - after_flags.len()];
+    // Trailing digits can begin either a match number or an address.
     let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
     let next = &tail[numeric_start..];
-    if let Ok((pos, _)) = scan_address_prefix(next)
-        && !next[..pos].trim().is_empty()
-        && let Some(fields) = next[pos..].strip_prefix('s')
-        // A numeric-only prefix may be a match number followed by an ignored
-        // flag. Keep the existing meaning of a command separator in that case.
-        && !(next[..pos].bytes().all(|byte| byte.is_ascii_digit())
-            && fields.starts_with([';', '}']))
-        && substitution_fields(fields).is_ok()
-    {
+    let Ok((pos, _)) = scan_address_prefix(next) else {
+        return Ok(());
+    };
+    let (address, command) = next.split_at(pos);
+    let address = address.trim();
+    let missing_separator = if let Some(fields) = command.strip_prefix('s') {
+        // Preserve a match number followed by an ignored 's' flag when the
+        // next character could be a structural separator.
+        let ambiguous_flag = !address.is_empty()
+            && address.bytes().all(|byte| byte.is_ascii_digit())
+            && fields.starts_with([';', '}']);
+        !ambiguous_flag && substitution_fields(fields).is_ok()
+    } else {
+        !address.is_empty()
+            && command.starts_with([
+                'd', 'p', 'q', 'Q', 'h', 'H', 'g', 'G', 'x', 'n', 'N', 'P', 'D', '=', 'F', 'z',
+                'i', 'a', 'c', 'r', 'R', 'w', 'W', 'b', 't', 'T', '{',
+            ])
+    };
+    if missing_separator {
         bail!("unexpected content after substitution command (expected ';')");
     }
     Ok(())
@@ -57,14 +69,7 @@ pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let (pattern, replacement, flags) = substitution_fields(fields)?;
     let flags = flags.trim_end();
-    // Unknown flags are still ignored, but a second set of substitution fields
-    // after any recognized flags requires a command separator.
-    let next_substitution = flags
-        .trim_start_matches(|ch| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'))
-        .strip_prefix('s');
-    if flags.contains(char::is_whitespace)
-        || next_substitution.is_some_and(|fields| substitution_fields(fields).is_ok())
-    {
+    if flags.contains(char::is_whitespace) {
         bail!("unexpected content after substitution command (expected ';')");
     }
     Ok(Command::Substitution {
