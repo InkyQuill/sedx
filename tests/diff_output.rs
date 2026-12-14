@@ -224,6 +224,14 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
         ),
         ("s/b/B/;/B/p", "Bz\n", &["Bz"][..]),
         ("2{p;s/b/B/;p;}", "bz\nBz\n", &["bz", "Bz"][..]),
+        ("1{1{p}}", "éz\n", &["éz"][..]),
+        (
+            "2{p;s/b/B/;2{2{p}};p}",
+            "bz\nBz\nBz\n",
+            &["bz", "Bz", "Bz"][..],
+        ),
+        ("1{2{p};p}", "éz\n", &["éz"][..]),
+        ("1{p;1{d};p};p", "éz\nbz\n", &["éz", "bz"][..]),
         ("1d;p", "bz\n", &["bz"][..]),
         ("p;1q;p", "éz\n", &["éz"][..]),
         ("p;1{d;p;};p", "éz\nbz\nbz\n", &["éz", "bz", "bz"][..]),
@@ -291,6 +299,11 @@ fn streaming_quiet_print_keeps_command_ranges_independent() {
             &["a", "a", "b", "b", "c", "c"][..],
         ),
         ("/a/,/c/{/a/,/c/p;}", "a\nb\nc\n", &["a", "b", "c"][..]),
+        (
+            "{{/a/,/c/p};{/a/,/c/p}}",
+            "a\na\nb\nb\nc\nc\n",
+            &["a", "a", "b", "b", "c", "c"][..],
+        ),
     ] {
         let file = write_file(dir, "input.txt", "a\nb\nc\nd\ne\n");
         let result = sedx_isolated(dir)

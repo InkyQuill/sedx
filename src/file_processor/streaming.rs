@@ -12,6 +12,17 @@ use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
+fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
+    for command in commands {
+        let index = entries.len();
+        entries.push((command, 0));
+        if let Command::Group { commands, .. } = command {
+            flatten_group(commands, entries);
+        }
+        entries[index].1 = entries.len();
+    }
+}
+
 /// Processor for streaming large files with constant memory usage
 pub struct StreamProcessor {
     commands: Vec<Command>,
@@ -152,6 +163,16 @@ impl StreamProcessor {
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines: Vec<String> = Vec::new();
         let commands = self.commands.clone(); // Clone once per stream
+        let groups: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                let mut entries = Vec::new();
+                if let Command::Group { commands, .. } = command {
+                    flatten_group(commands, &mut entries);
+                }
+                entries
+            })
+            .collect();
 
         let mut lines = reader.lines().peekable();
 
@@ -491,10 +512,7 @@ impl StreamProcessor {
                             processed_line.clear();
                         }
                     }
-                    Command::Group {
-                        range,
-                        commands: group_commands,
-                    } => {
+                    Command::Group { range, .. } => {
                         let should_apply = match &range {
                             None => true,
                             Some((start, end)) => self.should_apply_command_with_range(
@@ -505,14 +523,28 @@ impl StreamProcessor {
                         };
 
                         if should_apply {
-                            for (group_command_index, group_cmd) in
-                                group_commands.iter().enumerate()
+                            let group_commands = &groups[command_index];
+                            let mut next_index = 0;
+                            while let Some(&(group_cmd, end_index)) = group_commands.get(next_index)
                             {
                                 let range_key = MixedRangeKey {
                                     command_index,
-                                    group_command_index: Some(group_command_index),
+                                    group_command_index: Some(next_index),
                                 };
+                                next_index += 1;
                                 match group_cmd {
+                                    Command::Group { range, .. } => {
+                                        if let Some(range) = range
+                                            && !self.should_apply_command_with_range(
+                                                &processed_line,
+                                                range,
+                                                range_key,
+                                            )?
+                                        {
+                                            // Descendants occupy consecutive slots.
+                                            next_index = end_index;
+                                        }
+                                    }
                                     Command::Substitution {
                                         pattern,
                                         replacement,
