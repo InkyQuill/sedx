@@ -38,7 +38,7 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 | --- | --- |
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
-| Insert, append, change | `i text`, `a text`, `c text` |
+| Insert, append, change | `i\text`, `a\text`, `c\text` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
 | Multiline pattern space | `n`, `N`, `P`, `D` |
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
