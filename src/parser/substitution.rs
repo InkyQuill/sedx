@@ -37,6 +37,8 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
     let after_flags =
         tail.trim_start_matches(|ch: char| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'));
     let flags = &tail[..tail.len() - after_flags.len()];
+    // The backslash makes a trailing lowercase 'i' the start of an insert command.
+    let joined_insert = flags.ends_with('i') && after_flags.starts_with('\\');
     // Trailing digits can begin either a match number or an address.
     let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
     let next = &tail[numeric_start..];
@@ -47,7 +49,7 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
         Some((_, '}')) | None => false,
         Some(_) => true,
     };
-    if missing_separator {
+    if joined_insert || missing_separator {
         bail!("unexpected content after substitution command (expected ';')");
     }
     Ok(())

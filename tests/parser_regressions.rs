@@ -498,6 +498,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar//bar/d",
         "s/foo/bar/d",
         "s/foo/bar/1s;p;p;",
+        r"s/foo/bar/i\hello",
     ] {
         let error = sedx::parser::substitution::parse_substitution(script).unwrap_err();
         assert!(
@@ -531,6 +532,9 @@ fn substitution_requires_a_separator_before_the_next_command() {
         r"{{s/foo/bar/g\#b;{a}r#p}}",
         "{s/foo/bar/1,2d}",
         "{s/foo/bar/$p}",
+        r"s/foo/bar/i\hello",
+        r"{s/foo/bar/i\hello}",
+        r"{{s/foo/bar/gi1i\{привет;мир}}}",
     ] {
         let error = parse_sed_expression(script).unwrap_err();
         assert!(
@@ -569,6 +573,8 @@ fn substitution_requires_a_separator_before_the_next_command() {
         (r"{s/foo/bar/;\#bar[;{}]*#s/bar/baz/}", "baz\n"),
         ("{s/foo/bar/2s;:a}", "foo\n"),
         ("{s/foo/bar/sg}", "bar\n"),
+        ("{s/FOO/bar/i}", "bar\n"),
+        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n"),
     ] {
         common::sedx_isolated(home.path())
             .arg(script)
@@ -585,6 +591,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         // The in-memory writer terminates even empty output with a newline.
         ("{s/foo/bar/;d}", "", "\n"),
         ("{s/foo/bar/;/bar/d}", "", "\n"),
+        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n", "hello\nbar\n"),
     ] {
         for (mode, output) in [
             ("--streaming", streaming_output),
