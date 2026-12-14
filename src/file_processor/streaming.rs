@@ -284,6 +284,9 @@ impl StreamProcessor {
                                 });
                             }
                             skip_line = true;
+                            if self.no_default_output {
+                                break 'commands;
+                            }
                         }
                     }
                     Command::Quit { address }
@@ -746,6 +749,9 @@ impl StreamProcessor {
                                                 });
                                             }
                                             skip_line = true;
+                                            if self.no_default_output {
+                                                break 'commands;
+                                            }
                                         }
                                     }
                                     Command::Hold { range } => {
