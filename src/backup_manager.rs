@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
@@ -71,7 +71,7 @@ fn restore_file(src: &Path, dst: &Path) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
 }
@@ -184,7 +184,7 @@ impl BackupManager {
         // Generate unique backup ID with millisecond precision for deterministic sorting
         let id = format!(
             "{}-{}",
-            Utc::now().format("%Y%m%d-%H%M%S%3f"),
+            Timestamp::now().strftime("%Y%m%d-%H%M%S%3f"),
             Uuid::new_v4().to_string().split_at(8).0
         );
         let backup_dir = self.backups_dir.join(&id);
@@ -221,7 +221,7 @@ impl BackupManager {
         // Save metadata
         let metadata = BackupMetadata {
             id: id.clone(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             expression: expression.to_string(),
             files: file_backups,
         };
@@ -377,7 +377,16 @@ impl BackupManager {
     /// Prune backups older than the specified number of days
     #[allow(dead_code)] // Part of the public BackupManager API — lets library consumers enforce time-based retention.
     pub fn prune_backups_older_than(&self, days: i64) -> Result<usize> {
-        let cutoff = Utc::now() - chrono::Duration::days(days);
+        self.prune_backups_older_than_at(days, Timestamp::now())
+    }
+
+    fn prune_backups_older_than_at(&self, days: i64, now: Timestamp) -> Result<usize> {
+        let seconds = days
+            .checked_mul(86_400)
+            .context("Backup retention in days is out of range")?;
+        let cutoff = now
+            .checked_sub(SignedDuration::from_secs(seconds))
+            .context("Backup retention cutoff is out of range")?;
         let mut removed = 0;
 
         for backup in self.list_backups()? {
@@ -960,6 +969,43 @@ mod tests {
     }
 
     #[test]
+    fn test_prune_keeps_backups_at_exact_cutoff() {
+        let (manager, _temp_dir) = create_test_manager();
+        let legacy = include_str!("../tests/fixtures/backup-v1.2.0/operation.json");
+        let mut metadata: serde_json::Value = serde_json::from_str(legacy).unwrap();
+        let cutoff: Timestamp = metadata["timestamp"].as_str().unwrap().parse().unwrap();
+        let one_nanosecond = SignedDuration::from_nanos(1);
+        for (id, timestamp) in [
+            ("a-new", cutoff + one_nanosecond),
+            ("c-boundary", cutoff),
+            ("b-boundary", cutoff),
+            ("d-old", cutoff - one_nanosecond),
+        ] {
+            let dir = manager.backups_dir().join(id);
+            fs::create_dir(&dir).unwrap();
+            metadata["id"] = id.into();
+            metadata["timestamp"] = serde_json::to_value(timestamp).unwrap();
+            fs::write(dir.join("operation.json"), metadata.to_string()).unwrap();
+        }
+
+        assert_eq!(
+            manager
+                .list_backups()
+                .unwrap()
+                .into_iter()
+                .map(|backup| backup.id)
+                .collect::<Vec<_>>(),
+            ["d-old", "b-boundary", "c-boundary", "a-new"]
+        );
+        let now = cutoff + SignedDuration::from_hours(7 * 24);
+        assert_eq!(manager.prune_backups_older_than_at(7, now).unwrap(), 1);
+        assert!(!manager.backups_dir().join("d-old").exists());
+        for id in ["b-boundary", "c-boundary", "a-new"] {
+            assert!(manager.backups_dir().join(id).exists());
+        }
+    }
+
+    #[test]
     fn test_prune_backups_older_than_removes_old() {
         let (mut manager, temp_dir) = create_test_manager();
         let test_file = create_test_file(temp_dir.path(), "test.txt", "content");
@@ -979,7 +1025,7 @@ mod tests {
         // Read, modify, and write back with old timestamp
         let metadata_json = fs::read_to_string(&metadata_path).unwrap();
         let mut metadata: BackupMetadata = serde_json::from_str(&metadata_json).unwrap();
-        metadata.timestamp = Utc::now() - chrono::Duration::days(10);
+        metadata.timestamp = Timestamp::now() - SignedDuration::from_hours(10 * 24);
         let new_json = serde_json::to_string_pretty(&metadata).unwrap();
         fs::write(&metadata_path, new_json).unwrap();
 

@@ -462,7 +462,11 @@ fn show_status() -> Result<()> {
     let backups = bm.list_backups()?;
     println!("Total backups: {}", backups.len());
     if let Some(last) = backups.last() {
-        println!("Last backup: {} ({})", last.id, last.timestamp);
+        println!(
+            "Last backup: {} ({})",
+            last.id,
+            last.timestamp.strftime("%Y-%m-%d %H:%M:%S%.f UTC")
+        );
     }
     Ok(())
 }
@@ -522,7 +526,8 @@ fn backup_remove(id: &str, force: bool) -> Result<()> {
 fn backup_prune(keep: Option<usize>, keep_days: Option<usize>, _force: bool) -> Result<()> {
     let bm = backup_manager::BackupManager::new()?;
     let count = if let Some(days) = keep_days {
-        bm.prune_backups_older_than(days as i64)?
+        let days = i64::try_from(days).context("Backup retention in days is out of range")?;
+        bm.prune_backups_older_than(days)?
     } else {
         bm.prune_backups(keep.unwrap_or(10))?
     };

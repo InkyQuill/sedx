@@ -1,0 +1,11 @@
+{
+  "id": "20261214-154543055-794aa506",
+  "timestamp": "2026-12-14T15:45:43.055575798Z",
+  "expression": "s/foo/bar/",
+  "files": [
+    {
+      "original_path": "/dev/shm/sedx-chrono.BAgbwD/fixture/input.txt",
+      "backup_path": "/dev/shm/sedx-chrono.BAgbwD/fixture/.sedx/backups/20261214-154543055-794aa506/input.txt.gz"
+    }
+  ]
+}

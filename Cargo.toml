@@ -32,7 +32,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2"
 tempfile = "3.17"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
 colored = "3.0"
 similar = "3.3"
 uuid = { version = "1.12", features = ["v4", "serde"] }

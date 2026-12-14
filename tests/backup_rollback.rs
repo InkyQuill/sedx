@@ -3,6 +3,7 @@
 mod common;
 
 use common::{read_file, sedx_isolated, write_file};
+use jiff::{SignedDuration, Timestamp};
 use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -134,7 +135,7 @@ fn backup_prune_keep_days_removes_old_backups() {
         .join("operation.json");
     let mut metadata: Value = serde_json::from_str(&read_file(&old_metadata_path)).unwrap();
     metadata["timestamp"] =
-        Value::String((chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339());
+        Value::String((Timestamp::now() - SignedDuration::from_hours(30 * 24)).to_string());
     std::fs::write(
         &old_metadata_path,
         serde_json::to_string_pretty(&metadata).unwrap(),
@@ -149,4 +150,86 @@ fn backup_prune_keep_days_removes_old_backups() {
 
     assert!(!backups_dir(home.path()).join(old_id).exists());
     assert!(backups_dir(home.path()).join(recent_id).exists());
+}
+
+#[test]
+fn legacy_backup_works_alongside_new_backup() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input.txt", "legacy bar\n");
+    let legacy_json = include_str!("fixtures/backup-v1.2.0/operation.json");
+    let mut legacy: Value = serde_json::from_str(legacy_json).unwrap();
+    let legacy_id = legacy["id"].as_str().unwrap().to_owned();
+    let legacy_time: Timestamp = legacy["timestamp"].as_str().unwrap().parse().unwrap();
+    let legacy_dir = backups_dir(home.path()).join(&legacy_id);
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let payload = legacy_dir.join("input.txt.gz");
+    std::fs::write(
+        &payload,
+        include_bytes!("fixtures/backup-v1.2.0/input.txt.gz"),
+    )
+    .unwrap();
+    legacy["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+    legacy["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
+    std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
+
+    sedx_isolated(home.path())
+        .args(["s/bar/baz/", file.to_str().unwrap()])
+        .assert()
+        .success();
+    let new_dir = std::fs::read_dir(backups_dir(home.path()))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| *path != legacy_dir)
+        .unwrap();
+    let new_id = new_dir.file_name().unwrap().to_str().unwrap();
+    let new_path = new_dir.join("operation.json");
+    let mut new: Value = serde_json::from_str(&read_file(&new_path)).unwrap();
+    let timestamp = new["timestamp"].as_str().unwrap();
+    assert!(timestamp.ends_with('Z'));
+    assert_eq!(
+        timestamp.parse::<Timestamp>().unwrap().to_string(),
+        timestamp
+    );
+
+    // Exercise ordering inside a single second independently of the system clock.
+    new["timestamp"] = serde_json::to_value(legacy_time + SignedDuration::from_nanos(1)).unwrap();
+    std::fs::write(new_path, new.to_string()).unwrap();
+
+    sedx_isolated(home.path())
+        .args(["backup", "list"])
+        .assert()
+        .success()
+        .stdout(format!("{legacy_id}\n{new_id}\n"));
+    sedx_isolated(home.path())
+        .args(["backup", "show", &legacy_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            legacy["timestamp"].as_str().unwrap(),
+        ));
+    sedx_isolated(home.path())
+        .arg("history")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "ID: {legacy_id}\n  Time: {}",
+            legacy_time.strftime("%Y-%m-%d %H:%M:%S")
+        )))
+        .stdout(predicate::str::contains(new_id));
+    sedx_isolated(home.path())
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("Last backup: {new_id} (")));
+
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), b"legacy bar\n");
+    sedx_isolated(home.path())
+        .args(["backup", "restore", &legacy_id])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
 }
