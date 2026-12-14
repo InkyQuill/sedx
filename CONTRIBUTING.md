@@ -4,7 +4,7 @@ Search existing [issues](https://github.com/InkyQuill/sedx/issues) before openin
 
 ## Build and test
 
-Use Rust 1.87 or later for the project. From the repository root, run these commands to build the debug binary, check formatting, run the tests, and build the API documentation.
+Use Rust 1.88 or later for the project. From the repository root, run these commands to build the debug binary, check formatting, run the tests, and build the API documentation.
 
 ```bash
 cargo build --locked

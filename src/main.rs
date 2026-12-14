@@ -321,11 +321,11 @@ fn execute_command(
         }
     }
 
-    if let Some(id) = backup_id {
-        if !json {
-            println!("\nBackup ID: {}", id);
-            println!("Rollback with: sedx rollback {}", id);
-        }
+    if let Some(id) = backup_id
+        && !json
+    {
+        println!("\nBackup ID: {}", id);
+        println!("Rollback with: sedx rollback {}", id);
     }
 
     Ok(())

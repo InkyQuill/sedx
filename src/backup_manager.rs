@@ -94,10 +94,10 @@ pub struct BackupManager {
 /// is the only portable way to redirect it). Falls back to
 /// `dirs::home_dir()` for normal use.
 pub fn sedx_home() -> Result<PathBuf> {
-    if let Ok(custom) = std::env::var("SEDX_HOME") {
-        if !custom.is_empty() {
-            return Ok(PathBuf::from(custom));
-        }
+    if let Ok(custom) = std::env::var("SEDX_HOME")
+        && !custom.is_empty()
+    {
+        return Ok(PathBuf::from(custom));
     }
     dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))
 }

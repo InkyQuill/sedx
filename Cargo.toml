@@ -6,7 +6,6 @@ description = "A safe, modern replacement for GNU sed with automatic backups, pr
 authors = ["Pavel Obruchnikov <me@inkyquill.net>"]
 license = "MIT"
 repository = "https://github.com/InkyQuill/sedx"
-homepage = "https://github.com/InkyQuill/sedx"
 documentation = "https://docs.rs/sedx"
 readme = "README.md"
 keywords = ["sed", "stream", "text-processing", "cli", "replacement"]
@@ -19,7 +18,7 @@ include = [
     "man/sedx.1",
     "completions/**/*",
 ]
-rust-version = "1.87"
+rust-version = "1.88"
 
 [[bin]]
 name = "sedx"
@@ -28,17 +27,16 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 regex = "1.11"
-anyhow = "1.0"
+anyhow = "1.0.105"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
+serde_json = "1.0.157"
+toml = "1.2"
 tempfile = "3.17"
 chrono = { version = "0.4", features = ["serde"] }
 colored = "3.0"
-similar = "2.7"
+similar = "3.3"
 uuid = { version = "1.12", features = ["v4", "serde"] }
 dirs = "6.0"
-which = "7.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 flate2 = "1.0"
@@ -47,7 +45,7 @@ flate2 = "1.0"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = "1.6"
@@ -78,9 +76,8 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program.
 install-updater = false
-# Allow manual edits to the generated CI workflow — release.yml is
-# hand-edited to append a crates.io publish job (cargo-dist 0.22 doesn't
-# generate one natively).
+# The maintained workflow uses cargo-dist for planning and packaging.
+# Release Please owns the tag and GitHub Release.
 allow-dirty = ["ci"]
 
 # Override cargo-dist 0.22.1's hard-coded matrix runners. The upstream
@@ -96,8 +93,8 @@ allow-dirty = ["ci"]
 # with "incompatible with elf64-x86-64". Building natively sidesteps
 # the whole class of toolchain mismatch.
 [workspace.metadata.dist.github-custom-runners]
-aarch64-apple-darwin = "macos-14"
-x86_64-apple-darwin = "macos-14"
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15-intel"
 aarch64-unknown-linux-gnu = "ubuntu-24.04-arm"
 x86_64-unknown-linux-gnu = "ubuntu-24.04"
 x86_64-pc-windows-msvc = "windows-2022"

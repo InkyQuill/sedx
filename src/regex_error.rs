@@ -77,41 +77,40 @@ impl EnhancedRegexError {
 
         // Check for unclosed delimiters
         if lower_msg.contains("unclosed") || lower_msg.contains("unterminated") {
-            if lower_msg.contains("parenthesis") || lower_msg.contains("group") {
-                // Find the unclosed parenthesis
-                if let Some(pos) = find_unclosed_delimiter(pattern, '(', ')') {
-                    return RegexErrorType::UnclosedDelimiter {
-                        delimiter: '(',
-                        position: pos,
-                    };
-                }
+            if (lower_msg.contains("parenthesis") || lower_msg.contains("group"))
+                && let Some(pos) = find_unclosed_delimiter(pattern, '(', ')')
+            {
+                return RegexErrorType::UnclosedDelimiter {
+                    delimiter: '(',
+                    position: pos,
+                };
             }
-            if lower_msg.contains("bracket") || lower_msg.contains("character class") {
-                if let Some(pos) = find_unclosed_delimiter(pattern, '[', ']') {
-                    return RegexErrorType::UnclosedDelimiter {
-                        delimiter: '[',
-                        position: pos,
-                    };
-                }
+            if (lower_msg.contains("bracket") || lower_msg.contains("character class"))
+                && let Some(pos) = find_unclosed_delimiter(pattern, '[', ']')
+            {
+                return RegexErrorType::UnclosedDelimiter {
+                    delimiter: '[',
+                    position: pos,
+                };
             }
-            if lower_msg.contains("brace") || lower_msg.contains("quantifier") {
-                if let Some(pos) = find_unclosed_delimiter(pattern, '{', '}') {
-                    return RegexErrorType::UnclosedDelimiter {
-                        delimiter: '{',
-                        position: pos,
-                    };
-                }
+            if (lower_msg.contains("brace") || lower_msg.contains("quantifier"))
+                && let Some(pos) = find_unclosed_delimiter(pattern, '{', '}')
+            {
+                return RegexErrorType::UnclosedDelimiter {
+                    delimiter: '{',
+                    position: pos,
+                };
             }
         }
 
         // Check for invalid escape sequences
-        if lower_msg.contains("escape") || lower_msg.contains("backslash") {
-            if let Some(pos) = find_invalid_escape(pattern, flavor) {
-                return RegexErrorType::InvalidEscape {
-                    sequence: extract_escape_at(pattern, pos),
-                    position: pos,
-                };
-            }
+        if (lower_msg.contains("escape") || lower_msg.contains("backslash"))
+            && let Some(pos) = find_invalid_escape(pattern, flavor)
+        {
+            return RegexErrorType::InvalidEscape {
+                sequence: extract_escape_at(pattern, pos),
+                position: pos,
+            };
         }
 
         // Check for invalid quantifiers

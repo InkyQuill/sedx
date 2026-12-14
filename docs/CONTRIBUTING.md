@@ -22,4 +22,10 @@ Build the binary with `cargo build --locked`. Run the published commands with `t
 
 ## Maintain release documentation
 
-Record completed changes in focused commits. The [release-plz configuration](../release-plz.toml) and [release workflow](../.github/workflows/release-plz.yml) update [CHANGELOG.md](../CHANGELOG.md) via the release PR. Keep enduring usage and compatibility guidance in its topical document. The [cargo-dist workflow](../.github/workflows/release.yml) builds published release artifacts.
+Use Conventional Commits. On pushes to `main`, [Release Please](../.github/workflows/release-please.yml) opens or updates the release PR with the Cargo version, lockfile, release manifest and changelog. When that PR is merged, Release Please creates the `vX.Y.Z` tag and GitHub Release. Its outputs start the [artifact workflow](../.github/workflows/release.yml) in the same run, using the tagged commit. Cargo-dist builds archives and installers for the release, then the workflow uploads them to the existing GitHub Release and publishes stable versions to crates.io.
+
+The Release Please action uses the existing `RELEASE_PLZ_TOKEN` secret. Its token needs repository contents and pull requests write access so release PRs can trigger CI. The artifact workflow uses the GitHub Actions token to attach assets and `CARGO_REGISTRY_TOKEN` to publish to crates.io.
+
+If an artifact job fails after the GitHub Release has been created, rerun the failed jobs in that workflow run to reuse the release tag and commit.
+
+To check the release locally, run `cargo dist plan` with the cargo-dist version from `Cargo.toml`, then run `cargo publish --dry-run --locked` from a clean checkout.
