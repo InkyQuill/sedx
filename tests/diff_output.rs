@@ -154,6 +154,59 @@ fn json_dry_run_outputs_machine_readable_diff() {
 }
 
 #[test]
+fn json_file_print_does_not_duplicate_lines_in_rewritten_file() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+
+    for (mode, is_streaming) in [("--no-streaming", false), ("--streaming", true)] {
+        let file = write_file(dir, "input.txt", "éz\nbz\n");
+        let result = sedx_isolated(dir)
+            .args([mode, "--json", "/é/p;s/b/B/", file.to_str().unwrap()])
+            .assert()
+            .success();
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout)
+            .unwrap_or_else(|err| panic!("{mode}: {err}"));
+        assert_eq!(json["files"][0]["is_streaming"], is_streaming, "{mode}");
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(["éz"]),
+            "{mode}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            "éz\nBz\n".as_bytes(),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn json_file_print_selects_lines_for_in_memory_rewrite_with_no_default_output() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let file = write_file(dir, "input.txt", "éz\nbz\n");
+    let result = sedx_isolated(dir)
+        .args([
+            "--no-streaming",
+            "-n",
+            "--json",
+            "s/b/B/;p",
+            file.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(json["files"][0]["is_streaming"], false);
+    assert_eq!(
+        json["files"][0]["printed_lines"],
+        serde_json::json!(["éz", "Bz"])
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), "éz\nBz\n".as_bytes());
+}
+
+#[test]
 fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
@@ -243,10 +296,15 @@ fn json_filename_print_keeps_paths_out_of_file_rewrites() {
     let dir = home.path();
     let path = write_file(dir, "input.txt", "(stdin)\n");
 
-    for (args, expected) in [
-        (&["-n", "s/a/z/;F"][..], "(stdin)\n"),
-        (&["s/stdin/input/;F;q"][..], "(input)\n"),
-        (&["-n", "s/input/result/;F;p"][..], "(result)\n"),
+    for (args, expected, printed_text) in [
+        (&["-n", "s/a/z/;F"][..], "(stdin)\n", None),
+        (&["s/stdin/input/;F;q"][..], "(input)\n", None),
+        (
+            &["-n", "s/input/result/;F;p"][..],
+            "(result)\n",
+            Some("(result)"),
+        ),
+        (&["s/result/final/;F;p"][..], "(final)\n", Some("(final)")),
     ] {
         let result = sedx_isolated(dir)
             .current_dir(dir)
@@ -258,7 +316,11 @@ fn json_filename_print_keeps_paths_out_of_file_rewrites() {
 
         let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
         let file = &json["files"][0];
-        assert_eq!(file["printed_lines"][0], file["path"]);
+        let expected_prints = match printed_text {
+            Some(line) => serde_json::json!([file["path"], line]),
+            None => serde_json::json!([file["path"]]),
+        };
+        assert_eq!(file["printed_lines"], expected_prints);
         if expected == "(stdin)\n" {
             assert_eq!(file["changes"], serde_json::json!([]));
         }
@@ -271,7 +333,7 @@ fn filename_print_reports_stdin_for_piped_input() {
     let home = TempDir::new().unwrap();
 
     sedx_isolated(home.path())
-        .args(["-n", "F"])
+        .args(["--no-streaming", "-n", "F"])
         .write_stdin("a\nb\n")
         .assert()
         .success()

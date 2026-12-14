@@ -380,6 +380,9 @@ impl FileProcessor {
             filename.unwrap_or("(stdin)").to_owned(),
         );
         let mut full_output = Vec::new();
+        let include_prints_in_output = filename.is_none();
+        // Keep p in command order alongside output from n, N, P, and s///p.
+        let mut explicit_print_indices = Vec::new();
         let mut suppressed_lines = Vec::new();
         let mut filename_indices = Vec::new();
         let mut reported_filename = false;
@@ -409,7 +412,12 @@ impl FileProcessor {
                     continue;
                 }
 
-                let result = self.apply_command_to_cycle(cmd, &mut state, &mut filename_indices)?;
+                let result = self.apply_command_to_cycle(
+                    cmd,
+                    &mut state,
+                    &mut explicit_print_indices,
+                    &mut filename_indices,
+                )?;
 
                 match result {
                     CycleResult::Continue => {
@@ -439,10 +447,12 @@ impl FileProcessor {
                         for text in state.appended_after.drain(..) {
                             full_output.push(text);
                         }
-                        for text in state.output_lines.drain(..) {
-                            self.printed_lines.push(text.clone());
-                            full_output.push(text);
-                        }
+                        self.collect_cycle_output(
+                            &mut state,
+                            &mut explicit_print_indices,
+                            &mut full_output,
+                            include_prints_in_output,
+                        );
                         reported_filename |= self.collect_side_effects(
                             &mut state,
                             &mut full_output,
@@ -465,10 +475,12 @@ impl FileProcessor {
                 filename.is_some(),
             );
 
-            for text in state.output_lines.drain(..) {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
+            self.collect_cycle_output(
+                &mut state,
+                &mut explicit_print_indices,
+                &mut full_output,
+                include_prints_in_output,
+            );
 
             if !state.deleted {
                 if !self.no_default_output {
@@ -510,6 +522,26 @@ impl FileProcessor {
             }
         }
         reported_filename
+    }
+
+    fn collect_cycle_output(
+        &mut self,
+        state: &mut CycleState,
+        explicit_print_indices: &mut Vec<usize>,
+        full_output: &mut Vec<String>,
+        include_prints_in_output: bool,
+    ) {
+        let mut print_indices = explicit_print_indices.drain(..).peekable();
+        for (index, text) in state.output_lines.drain(..).enumerate() {
+            let is_explicit_print = print_indices.next_if_eq(&index).is_some();
+            // With -n, explicit prints select which lines the rewrite retains.
+            if is_explicit_print && !include_prints_in_output && !self.no_default_output {
+                self.printed_lines.push(text);
+            } else {
+                self.printed_lines.push(text.clone());
+                full_output.push(text);
+            }
+        }
     }
 
     fn should_apply_to_cycle(&mut self, cmd: &Command, state: &mut CycleState) -> bool {
@@ -652,6 +684,7 @@ impl FileProcessor {
         &mut self,
         cmd: &Command,
         state: &mut CycleState,
+        explicit_print_indices: &mut Vec<usize>,
         filename_indices: &mut Vec<usize>,
     ) -> Result<CycleResult> {
         match cmd {
@@ -661,6 +694,7 @@ impl FileProcessor {
             Command::DeleteFirstLine { .. } => self.apply_delete_first_line_cycle(state),
             Command::Delete { .. } => Ok(CycleResult::DeleteLine),
             Command::Print { .. } => {
+                explicit_print_indices.push(state.output_lines.len());
                 state.output_lines.push(state.pattern_space.clone());
                 Ok(CycleResult::Continue)
             }
@@ -760,7 +794,12 @@ impl FileProcessor {
             }
             Command::Group { commands, .. } => {
                 for inner in commands {
-                    let res = self.apply_command_to_cycle(inner, state, filename_indices)?;
+                    let res = self.apply_command_to_cycle(
+                        inner,
+                        state,
+                        explicit_print_indices,
+                        filename_indices,
+                    )?;
                     match res {
                         CycleResult::Continue => {}
                         _ => return Ok(res),
