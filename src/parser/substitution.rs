@@ -43,9 +43,21 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
     let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
     let next = &tail[numeric_start..];
     let missing_separator = match find_command_char(next) {
-        // A complete second substitution takes precedence over an ignored
-        // 's' flag, even after a number or with a structural delimiter.
-        Some((pos, 's')) => substitution_fields(&next[pos + 1..]).is_ok(),
+        Some((pos, 's')) => {
+            let fields = &next[pos + 1..];
+            // A digit alone can be a match number. Other address syntax and
+            // non-structural symbol delimiters identify a second command even
+            // when its fields are incomplete.
+            let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
+            let has_symbol_delimiter = fields.chars().next().is_some_and(|delimiter| {
+                !delimiter.is_alphanumeric()
+                    && !delimiter.is_whitespace()
+                    && !matches!(delimiter, ';' | '}')
+            });
+            // Ambiguous suffixes such as "sg" and "2s;:a" retain the legacy
+            // flag interpretation unless a full second substitution follows.
+            has_explicit_address || has_symbol_delimiter || substitution_fields(fields).is_ok()
+        }
         Some((_, '}')) | None => false,
         Some(_) => true,
     };

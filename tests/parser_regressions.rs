@@ -498,6 +498,8 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar//bar/d",
         "s/foo/bar/d",
         "s/foo/bar/1s;p;p;",
+        "s/foo/bar/s/bar/baz",
+        "s/foo/bar/gs@bar",
         r"s/foo/bar/i\hello",
     ] {
         let error = sedx::parser::substitution::parse_substitution(script).unwrap_err();
@@ -518,6 +520,12 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "{s@foo@bar@g d}",
         "s/foo/bar/s/bar/baz/",
         "{s/foo/bar/s/bar/baz/}",
+        "{s/foo/bar/s/bar/baz}",
+        "{s/foo/bar/gs@bar}",
+        "{{s/foo/bar/1s🦀bar🦀baz}}",
+        "{s/foo/bar//bar/s/bar/baz}",
+        "{s/foo/bar//bar/s}",
+        "{s/foo/bar/1,2s}",
         "{{s@foo@bar@gis🦀bar🦀baz🦀}}",
         "s/foo/bar//bar/s/bar/baz/",
         "{s/foo/bar//bar/s/bar/baz/}",
@@ -585,6 +593,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
     }
 
     for (script, streaming_output, in_memory_output) in [
+        ("{s/foo/bar/;s/bar/baz/}", "baz\n", "baz\n"),
         ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n", "baz\n"),
         ("{s/foo/bar/;s;p;p;}", "bar\n", "bar\n"),
         ("{s/foo/bar/;1s;p;p;}", "bar\n", "bar\n"),
