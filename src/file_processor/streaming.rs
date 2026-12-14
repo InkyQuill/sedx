@@ -1242,10 +1242,19 @@ impl StreamProcessor {
     ) -> Result<bool> {
         use Address::*;
 
-        match (&range.0, &range.1) {
-            (start @ (FirstLine | Negated(_)), end) if start == end => {
-                Ok(self.address_matches_current(start, line))
-            }
+        let (start, end) = (&range.0, &range.1);
+        if start == end && matches!(start, Negated(_)) {
+            return Ok(self.address_matches_current(start, line));
+        }
+
+        // The parser stores a range's trailing bang on its second address.
+        // Evaluate both boundaries before inverting the selection.
+        let (end, negated) = match end {
+            Negated(inner) => (inner.as_ref(), true),
+            end => (end, false),
+        };
+        match (start, end) {
+            (FirstLine, FirstLine) => Ok(self.address_matches_current(start, line)),
             (Pattern(start_pat), Pattern(end_pat)) if start_pat == end_pat => {
                 let re = Regex::new(start_pat)
                     .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
@@ -1276,16 +1285,16 @@ impl StreamProcessor {
                 let end = start.saturating_add_signed(*offset);
                 Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
             }
-            (LastLine, LastLine) => Ok(self.current_is_last_line),
-            (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
-            (LastLine, LineNumber(end)) => {
-                Ok(self.current_is_last_line && self.current_line <= *end)
+            (LastLine, LastLine | LineNumber(_) | Pattern(_) | Relative { .. }) => {
+                Ok(self.current_is_last_line)
             }
+            (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
             (Step { start, step }, _) | (_, Step { start, step }) => {
                 Ok(self.check_stepping(*start, *step))
             }
             _ => Ok(false),
         }
+        .map(|selected| selected ^ negated)
     }
 }
 
