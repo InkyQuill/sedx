@@ -33,6 +33,38 @@ fn substitution_first_match_only_by_default() {
 }
 
 #[test]
+fn slash_delimited_substitution_respects_pattern_addresses() {
+    for (address, input, expected) in [
+        ("/a/", "az\nbz\n", "aX\nbz\n"),
+        ("/é/", "éz\nbz\n", "éX\nbz\n"),
+        ("/és/", "ész\nbz\n", "ésX\nbz\n"),
+    ] {
+        common::sedx()
+            .arg(format!("{address}s/z/X/"))
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
+#[test]
+fn slash_delimited_substitution_with_unicode_address_in_both_file_modes() {
+    let home = TempDir::new().unwrap();
+    for mode in ["--streaming", "--no-streaming"] {
+        let file = write_file(home.path(), "in.txt", "éz\nbz\n");
+
+        sedx_isolated(home.path())
+            .args([mode, "/é/s/z/X/"])
+            .arg(&file)
+            .assert()
+            .success();
+
+        assert_eq!(read_file(&file), "éX\nbz\n", "{mode}");
+    }
+}
+
+#[test]
 fn substitution_global_flag_replaces_all() {
     common::sedx()
         .arg("s/foo/X/g")
