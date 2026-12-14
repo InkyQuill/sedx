@@ -490,7 +490,8 @@ impl FileProcessor {
         let mut print_indices = explicit_print_indices.drain(..).peekable();
         for (index, text) in state.output_lines.drain(..).enumerate() {
             let is_explicit_print = print_indices.next_if_eq(&index).is_some();
-            if is_explicit_print && !include_prints_in_output {
+            // With -n, explicit prints select which lines the rewrite retains.
+            if is_explicit_print && !include_prints_in_output && !self.no_default_output {
                 self.printed_lines.push(text);
             } else {
                 self.printed_lines.push(text.clone());
