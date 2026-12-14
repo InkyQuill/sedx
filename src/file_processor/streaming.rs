@@ -621,6 +621,9 @@ impl StreamProcessor {
                                                 None => {
                                                     suppress_default_output = true;
                                                     terminate_after_line = true;
+                                                    if self.no_default_output {
+                                                        break 'commands;
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -655,6 +658,9 @@ impl StreamProcessor {
                                                 }
                                                 None => {
                                                     terminate_after_line = true;
+                                                    if self.no_default_output {
+                                                        break 'commands;
+                                                    }
                                                     break;
                                                 }
                                             }
