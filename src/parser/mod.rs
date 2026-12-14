@@ -75,7 +75,7 @@ impl Parser {
 // Parsing and processing both recurse through groups and nested addresses.
 const MAX_NESTING: usize = 128;
 
-fn find_unescaped(input: &str, matches: impl Fn(char) -> bool) -> Option<usize> {
+fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<usize> {
     let mut chars = input.char_indices();
     while let Some((pos, ch)) = chars.next() {
         if matches(ch) {
@@ -138,14 +138,21 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };
-            // Text, paths and labels can contain literal braces at the top level.
-            let brace_is_separator = depth != 0
-                || !matches!(
-                    ch,
-                    'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
-                );
+            let has_literal_braces = matches!(
+                ch,
+                'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
+            );
+            // Braced arguments can contain semicolons and can nest inside groups.
+            let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
-                ch == ';' || (brace_is_separator && ch == '}')
+                match ch {
+                    '{' if has_literal_braces => argument_depth += 1,
+                    '}' if argument_depth > 0 => argument_depth -= 1,
+                    '}' => return depth != 0 || !has_literal_braces,
+                    ';' => return argument_depth == 0,
+                    _ => {}
+                }
+                false
             });
             let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
             commands.push(parse_command_at(&input[..end], pos, ch)?);

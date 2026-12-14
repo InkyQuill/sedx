@@ -348,13 +348,14 @@ fn custom_delimiter_with_command_letter_can_gate_read() {
 }
 
 #[test]
-fn top_level_file_commands_preserve_braces_in_filenames() {
+fn file_commands_preserve_braces_in_filenames() {
     let home = TempDir::new().unwrap();
-    let source = common::write_file(home.path(), "{source}.txt", "extra\nsecond\n");
+    let source = common::write_file(home.path(), "{source;two}.txt", "extra\nsecond\n");
     for mode in [None, Some("--streaming"), Some("--no-streaming")] {
         for (script, expected) in [
-            ("r {source}.txt", "foo\nextra\nsecond\n"),
-            ("R {source}.txt;:done", "foo\nextra\n"),
+            ("r {source;two}.txt", "foo\nextra\nsecond\n"),
+            ("{R {source;two}.txt};:done", "foo\nextra\n"),
+            ("w {one;two}.txt", "foo\n"),
             ("w {written}.txt", "foo\n"),
             ("W {first}.txt;:done", "foo\n"),
         ] {
@@ -371,7 +372,8 @@ fn top_level_file_commands_preserve_braces_in_filenames() {
                     .stdout(expected);
             }
         }
-        for name in ["{written}.txt", "{first}.txt"] {
+        assert!(!home.path().join("{one").exists());
+        for name in ["{one;two}.txt", "{written}.txt", "{first}.txt"] {
             let path = home.path().join(name);
             assert_eq!(common::read_file(&path), "foo\n");
             std::fs::remove_file(path).unwrap();
@@ -387,12 +389,17 @@ fn top_level_flow_commands_preserve_braces_in_labels() {
         "b {done};d;:{done}",
         "T {done};d;:{done}",
         "s/foo/bar/;t {done};d;:{done}",
+        "b {x;:y};d;:{x;:y}",
     ] {
         let expected = if script.starts_with('s') {
             "bar\n"
         } else {
             "foo\n"
         };
+        assert_eq!(
+            parse_sed_expression(script).unwrap().len(),
+            if script.starts_with('s') { 4 } else { 3 }
+        );
         common::sedx_isolated(home.path())
             .arg(script)
             .write_stdin("foo\n")
@@ -438,10 +445,13 @@ fn grouped_substitution_with_literal_separator_works_in_both_file_modes() {
 }
 
 #[test]
-fn top_level_text_commands_preserve_braces_before_a_separator() {
+fn text_commands_preserve_braces_before_a_separator() {
     let home = TempDir::new().unwrap();
     for (text_command, expected) in [
         (r"a\{marker}", "foo\n{marker}\n"),
+        (r"a\{one;:two}", "foo\n{one;:two}\n"),
+        (r"{a\{marker}}", "foo\n{marker}\n"),
+        (r"{{a\{猫;{inner;:two}}}}", "foo\n{猫;{inner;:two}}\n"),
         (r"i\{marker}", "{marker}\nfoo\n"),
         (r"c\{marker}", "{marker}\n"),
     ] {
