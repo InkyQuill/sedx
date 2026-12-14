@@ -207,6 +207,41 @@ fn json_file_print_selects_lines_for_in_memory_rewrite_with_no_default_output() 
 }
 
 #[test]
+fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+
+    for (expression, expected_file, expected_prints) in [
+        ("s/b/B/;p", "éz\nBz\n", &["éz", "Bz"][..]),
+        ("s/b/B/;/B/p", "Bz\n", &["Bz"][..]),
+        ("2{p;s/b/B/;p;}", "bz\nBz\n", &["bz", "Bz"][..]),
+    ] {
+        let file = write_file(dir, "input.txt", "éz\nbz\n");
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--json", expression])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout)
+            .unwrap_or_else(|err| panic!("{expression}: {err}"));
+        assert_eq!(json["expression"], expression);
+        assert_eq!(json["files"][0]["is_streaming"], true);
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(expected_prints),
+            "{expression}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            expected_file.as_bytes(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

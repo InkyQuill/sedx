@@ -213,7 +213,15 @@ impl StreamProcessor {
                         )?;
 
                         if should_print {
-                            print_line = true;
+                            if self.no_default_output {
+                                self.emit_selected_line(
+                                    &mut writer,
+                                    &mut printed_lines,
+                                    &processed_line,
+                                )?;
+                            } else {
+                                print_line = true;
+                            }
                         }
                     }
                     Command::Insert { text, address }
@@ -521,7 +529,15 @@ impl StreamProcessor {
                                             cmd_index,
                                         )?;
                                         if should_print {
-                                            print_line = true;
+                                            if self.no_default_output {
+                                                self.emit_selected_line(
+                                                    &mut writer,
+                                                    &mut printed_lines,
+                                                    &processed_line,
+                                                )?;
+                                            } else {
+                                                print_line = true;
+                                            }
                                         }
                                     }
                                     Command::Next { range } => {
@@ -882,6 +898,20 @@ impl StreamProcessor {
             printed_lines,
             is_streaming: true,
         })
+    }
+
+    fn emit_selected_line(
+        &self,
+        writer: &mut impl Write,
+        printed_lines: &mut Vec<String>,
+        line: &str,
+    ) -> Result<()> {
+        writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        if self.print_line_to_stdout {
+            println!("{}", line);
+        }
+        printed_lines.push(line.to_owned());
+        Ok(())
     }
 
     fn check_pattern_range(&mut self, line: &str, start_pat: &str, end_pat: &str) -> Result<bool> {
