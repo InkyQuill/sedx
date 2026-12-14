@@ -184,7 +184,8 @@ impl FileProcessor {
 
         let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let filename = file_path.to_string_lossy();
-        let modified_lines = self.apply_cycle_based(original_lines.clone(), &filename)?;
+        let modified_lines =
+            self.apply_cycle_based_with_filename(original_lines.clone(), &filename)?;
 
         let changes = self.generate_line_changes(&original_lines, &modified_lines);
         let all_lines = self.generate_diff_lines(&original_lines, &modified_lines);
@@ -357,7 +358,8 @@ impl FileProcessor {
         self.sub_engine.validate_patterns(&self.commands)?;
 
         let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-        let result_lines = self.apply_cycle_based(lines, &file_path.to_string_lossy())?;
+        let result_lines =
+            self.apply_cycle_based_with_filename(lines, &file_path.to_string_lossy())?;
 
         let new_content = result_lines.join("\n") + "\n";
         preserve_perms_after(file_path, || {
@@ -368,7 +370,15 @@ impl FileProcessor {
         Ok(result_lines.len())
     }
 
-    pub fn apply_cycle_based(&mut self, lines: Vec<String>, filename: &str) -> Result<Vec<String>> {
+    pub fn apply_cycle_based(&mut self, lines: Vec<String>) -> Result<Vec<String>> {
+        self.apply_cycle_based_with_filename(lines, "(stdin)")
+    }
+
+    fn apply_cycle_based_with_filename(
+        &mut self,
+        lines: Vec<String>,
+        filename: &str,
+    ) -> Result<Vec<String>> {
         let commands = self.commands.clone();
         let mut state = CycleState::new(self.hold_space.clone(), lines, filename.to_owned());
         let mut full_output = Vec::new();

@@ -4,6 +4,7 @@ mod common;
 
 use common::{read_file, sedx_isolated, write_file};
 use predicates::prelude::*;
+use sedx::{Command, FileProcessor, RegexFlavor};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -235,4 +236,19 @@ fn filename_print_reports_stdin_for_piped_input() {
         .assert()
         .success()
         .stdout("(stdin)\n(stdin)\n");
+}
+
+#[test]
+fn cycle_based_library_api_defaults_to_stdin() {
+    let mut processor = FileProcessor::with_regex_flavor(
+        vec![Command::PrintFilename { range: None }],
+        RegexFlavor::PCRE,
+    );
+    processor.set_no_default_output(true);
+
+    let lines = processor
+        .apply_cycle_based(vec!["input".to_owned()])
+        .unwrap();
+
+    assert_eq!(lines, ["(stdin)"]);
 }
