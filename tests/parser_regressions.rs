@@ -348,6 +348,61 @@ fn custom_delimiter_with_command_letter_can_gate_read() {
 }
 
 #[test]
+fn top_level_file_commands_preserve_braces_in_filenames() {
+    let home = TempDir::new().unwrap();
+    let source = common::write_file(home.path(), "{source}.txt", "extra\nsecond\n");
+    for mode in [None, Some("--streaming"), Some("--no-streaming")] {
+        for (script, expected) in [
+            ("r {source}.txt", "foo\nextra\nsecond\n"),
+            ("R {source}.txt;:done", "foo\nextra\n"),
+            ("w {written}.txt", "foo\n"),
+            ("W {first}.txt;:done", "foo\n"),
+        ] {
+            let mut sedx = common::sedx_isolated(home.path());
+            sedx.current_dir(home.path()).args(mode).arg(script);
+            if mode.is_some() {
+                let input = common::write_file(home.path(), "input.txt", "foo\n");
+                sedx.arg(&input).assert().success();
+                assert_eq!(common::read_file(&input), expected);
+            } else {
+                sedx.write_stdin("foo\n")
+                    .assert()
+                    .success()
+                    .stdout(expected);
+            }
+        }
+        for name in ["{written}.txt", "{first}.txt"] {
+            let path = home.path().join(name);
+            assert_eq!(common::read_file(&path), "foo\n");
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(common::read_file(&source), "extra\nsecond\n");
+    }
+}
+
+#[test]
+fn top_level_flow_commands_preserve_braces_in_labels() {
+    let home = TempDir::new().unwrap();
+    for script in [
+        "b {done};d;:{done}",
+        "T {done};d;:{done}",
+        "s/foo/bar/;t {done};d;:{done}",
+    ] {
+        let expected = if script.starts_with('s') {
+            "bar\n"
+        } else {
+            "foo\n"
+        };
+        common::sedx_isolated(home.path())
+            .arg(script)
+            .write_stdin("foo\n")
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
+#[test]
 fn malformed_scripts_return_diagnostics() {
     let home = TempDir::new().unwrap();
     for (script, message) in [

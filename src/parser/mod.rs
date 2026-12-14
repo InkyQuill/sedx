@@ -138,8 +138,12 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };
-            // At the top level, braces in text command arguments are literal.
-            let brace_is_separator = depth != 0 || !matches!(ch, 'i' | 'a' | 'c');
+            // Text, paths and labels can contain literal braces at the top level.
+            let brace_is_separator = depth != 0
+                || !matches!(
+                    ch,
+                    'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
+                );
             let separator = find_unescaped(trailing, |ch| {
                 ch == ';' || (brace_is_separator && ch == '}')
             });
