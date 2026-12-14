@@ -114,6 +114,76 @@ fn no_backup_flag_skips_backup_creation() {
 }
 
 #[test]
+fn backup_prune_help_explains_unprompted_deletion_and_force_compatibility() {
+    common::sedx()
+        .args(["backup", "prune", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("immediately without confirmation"))
+        .stdout(predicate::str::contains(
+            "Accepted for compatibility; has no effect",
+        ))
+        .stdout(predicate::str::contains(
+            "Same as --keep=5 (--force has no effect)",
+        ))
+        .stdout(predicate::str::contains("Skip confirmation").not());
+}
+
+#[test]
+fn backup_prune_keeps_newest_backup_with_or_without_force() {
+    for force in [None, Some("--force"), Some("-f")] {
+        let home = TempDir::new().unwrap();
+        let file = write_file(home.path(), "in.txt", "foo\n");
+        let file_arg = file.to_str().unwrap();
+
+        sedx_isolated(home.path())
+            .args(["s/foo/bar/", file_arg])
+            .assert()
+            .success();
+        let old_id = newest_backup_id(home.path());
+        age_backup(home.path(), &old_id);
+
+        sedx_isolated(home.path())
+            .args(["s/bar/baz/", file_arg])
+            .assert()
+            .success();
+        let backups = backups_dir(home.path());
+        let recent_backup = backups
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| entry.file_name() != old_id.as_str())
+            .unwrap()
+            .path();
+
+        sedx_isolated(home.path())
+            .args(["backup", "prune", "--keep=1"])
+            .args(force)
+            .write_stdin("n\n")
+            .assert()
+            .success()
+            .stdout("Pruned 1 backups.\n")
+            .stderr("");
+
+        assert!(!backups.join(old_id).exists());
+        assert!(recent_backup.is_dir());
+        assert_eq!(read_file(&file), "baz\n");
+    }
+}
+
+fn age_backup(home: &std::path::Path, id: &str) {
+    let metadata_path = backups_dir(home).join(id).join("operation.json");
+    let mut metadata: Value = serde_json::from_str(&read_file(&metadata_path)).unwrap();
+    metadata["timestamp"] =
+        Value::String((Timestamp::now() - SignedDuration::from_hours(30 * 24)).to_string());
+    std::fs::write(
+        metadata_path,
+        serde_json::to_string_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn backup_prune_keep_days_removes_old_backups() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "in.txt", "aaa\n");
@@ -130,17 +200,7 @@ fn backup_prune_keep_days_removes_old_backups() {
         .success();
     let recent_id = newest_backup_id(home.path());
 
-    let old_metadata_path = backups_dir(home.path())
-        .join(&old_id)
-        .join("operation.json");
-    let mut metadata: Value = serde_json::from_str(&read_file(&old_metadata_path)).unwrap();
-    metadata["timestamp"] =
-        Value::String((Timestamp::now() - SignedDuration::from_hours(30 * 24)).to_string());
-    std::fs::write(
-        &old_metadata_path,
-        serde_json::to_string_pretty(&metadata).unwrap(),
-    )
-    .unwrap();
+    age_backup(home.path(), &old_id);
 
     sedx_isolated(home.path())
         .args(["backup", "prune", "--keep-days=7", "--force"])

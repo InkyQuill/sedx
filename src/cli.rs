@@ -324,10 +324,9 @@ EXAMPLES:
         force: bool,
     },
 
-    /// Prune old backups
-    #[command(long_about = "Remove old backups, keeping only recent ones.
+    /// Delete old backups without confirmation
+    #[command(long_about = "Delete old backups immediately without confirmation.
 
-Helps manage disk space by removing old backups.
 You can keep a certain number of recent backups, or backups from recent days.
 
 OPTIONS:
@@ -335,9 +334,9 @@ OPTIONS:
   --keep-days=N    Keep only backups from last N days
 
 EXAMPLES:
-  sedx backup prune --keep=5                 Keep only 5 most recent
-  sedx backup prune --keep-days=7            Keep only last 7 days
-  sedx backup prune --keep=5 --force         Skip confirmation")]
+  sedx backup prune --keep=5                 Delete all but the 5 most recent backups
+  sedx backup prune --keep-days=7            Delete backups older than 7 days
+  sedx backup prune --keep=5 --force         Same as --keep=5 (--force has no effect)")]
     Prune {
         /// Number of recent backups to keep
         #[arg(long, value_name = "N")]
@@ -347,7 +346,7 @@ EXAMPLES:
         #[arg(long, value_name = "N")]
         keep_days: Option<usize>,
 
-        /// Skip confirmation prompt
+        /// Accepted for compatibility; has no effect
         #[arg(short, long)]
         force: bool,
     },
