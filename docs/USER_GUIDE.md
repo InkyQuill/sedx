@@ -42,7 +42,7 @@ sedx status
 
 Use `sedx backup show ID` to inspect a backup and `sedx backup restore ID` to restore it. Substitute the full ID from the list for `ID`. You can also use `sedx rollback ID`, or `sedx rollback` to restore the most recent backup. Restoring overwrites the backed-up inputs with their saved contents and removes the consumed backup after a successful restore.
 
-Use `sedx backup prune --keep=10` to keep the ten most recent backups. `sedx backup remove ID` deletes a specific backup. Both ask for confirmation by default. Use `--no-backup --force` on an edit only when you have another way to recover the input.
+Use `sedx backup prune --keep=10` to keep the ten most recent backups. Pruning deletes backups immediately without prompting, even when you omit `--force`. To delete a specific backup with a confirmation prompt, use `sedx backup remove ID`. Use `--no-backup --force` on an edit only when you have another way to recover the input.
 
 The backup commands use the default store. For an isolated, restorable store, set `SEDX_HOME` to the same directory for apply, list and restore. See the [storage details](SPECIFICATION.md#backup-storage) before using a custom backup directory.
 

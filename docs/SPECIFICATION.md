@@ -61,7 +61,7 @@ By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json`
 | `backup show ID` | Displays metadata for the selected backup. |
 | `backup restore ID`, `rollback [ID]` | Restores saved files to their recorded paths. `rollback` without an ID selects the newest backup. Successful restore removes the backup. |
 | `backup remove ID [-f]` | Removes a backup, with confirmation unless forced. |
-| `backup prune --keep=N` or `backup prune --keep-days=N` | Deletes backups outside the selected retention window, with confirmation unless forced. |
+| `backup prune --keep=N` or `backup prune --keep-days=N` | Deletes backups outside the selected retention window without prompting. |
 | `status`, `history` | Displays backup status and operation history. |
 
 `SEDX_HOME` overrides the home directory used to resolve `.sedx/` for configuration and backups. Set it consistently across the complete workflow. `--backup-dir` and `backup.backup_dir` affect creation only in the current CLI. The management commands resolve the standard store under the selected home.
