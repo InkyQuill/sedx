@@ -383,6 +383,88 @@ fn grouped_substitution_with_literal_separator_works_in_both_file_modes() {
 }
 
 #[test]
+fn substitution_requires_a_separator_before_the_next_command() {
+    let home = TempDir::new().unwrap();
+    for script in ["s/foo/bar/ d", "{s/foo/bar/ d}", "{s@foo@bar@g d}"] {
+        common::sedx_isolated(home.path())
+            .arg(script)
+            .write_stdin("foo\n")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("expected ';'"));
+
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            common::sedx_isolated(home.path())
+                .args([mode, script])
+                .arg(&path)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains("expected ';'"));
+            assert_eq!(common::read_file(&path), "foo\n");
+        }
+    }
+
+    common::sedx_isolated(home.path())
+        .arg("{s/foo/bar/g  ;p}")
+        .write_stdin("foo\n")
+        .assert()
+        .success()
+        .stdout("bar\nbar\n");
+}
+
+#[test]
+fn whitespace_address_delimiters_survive_command_dispatch() {
+    use sedx::parser::{address, commands, io};
+
+    for delimiter in [' ', '\t', '\u{2003}'] {
+        let address_text = format!("\\{delimiter}foo{delimiter}");
+        let pattern = Address::Pattern("foo".into());
+        assert_eq!(address::parse_address(&address_text).unwrap(), pattern);
+        assert_eq!(
+            address::parse_optional_range(&format!("1,{address_text}")).unwrap(),
+            Some((
+                Address::LineNumber(1),
+                Address::RangeEndPattern("foo".into())
+            ))
+        );
+        assert_eq!(
+            commands::parse_quit(&format!("{address_text}q")).unwrap(),
+            Command::Quit {
+                address: Some(pattern.clone()),
+            }
+        );
+        assert_eq!(
+            io::parse_read_file(&format!("{address_text}r extra.txt")).unwrap(),
+            Command::ReadFile {
+                filename: "extra.txt".into(),
+                range: Some(pattern),
+            }
+        );
+    }
+
+    let home = TempDir::new().unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-n", r"\ foo p"])
+        .write_stdin("foo\nx\n")
+        .assert()
+        .success()
+        .stdout("foo\n");
+
+    for mode in ["--streaming", "--no-streaming"] {
+        let path = common::write_file(home.path(), "input.txt", "foo\nother\n");
+        common::sedx_isolated(home.path())
+            .args([mode, r"\ foo s/foo/bar/"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        assert_eq!(common::read_file(&path), "bar\nother\n");
+    }
+}
+
+#[test]
 fn flow_parsers_keep_pattern_addresses_and_labels() {
     for (script, expected) in [
         (

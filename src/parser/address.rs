@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, bail};
 /// Returns None if no address (applies to all lines)
 /// Returns Some((start, end)) if address or range specified
 pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)>> {
-    let addr_part = addr_part.trim();
+    let addr_part = addr_part.trim_start();
 
     if addr_part.is_empty() {
         return Ok(None); // No address = applies to all lines
@@ -23,7 +23,7 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
             let start_addr = parse_address(start)?;
 
             // Parse the offset
-            let offset_str = &end[1..]; // Skip +/-
+            let offset_str = end[1..].trim_end(); // Skip +/-
             let offset: isize = offset_str.parse().map_err(|_| {
                 anyhow!(
                     "{}",
@@ -63,7 +63,8 @@ fn parse_address_with_pattern(
     addr: &str,
     pattern_address: fn(String) -> Address,
 ) -> Result<Address> {
-    let addr = addr.trim();
+    // Trailing whitespace may be the closing delimiter of a pattern address.
+    let addr = addr.trim_start();
 
     // Empty address (not valid in our context)
     if addr.is_empty() {

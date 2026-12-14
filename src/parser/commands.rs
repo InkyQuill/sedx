@@ -54,7 +54,7 @@ pub fn parse_quit(cmd: &str) -> Result<Command> {
     let address = if addr_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(addr_part.trim())?)
+        Some(parse_address(addr_part)?)
     };
     Ok(Command::Quit { address })
 }
@@ -66,7 +66,7 @@ pub fn parse_quit_without_print(cmd: &str) -> Result<Command> {
     let address = if addr_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(addr_part.trim())?)
+        Some(parse_address(addr_part)?)
     };
     Ok(Command::QuitWithoutPrint { address })
 }
@@ -89,10 +89,9 @@ pub fn parse_insert(cmd: &str) -> Result<Command> {
         ));
     };
 
-    let addr_part = addr_part.trim();
     let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.is_empty() {
+    let address = if addr_part.trim_start().is_empty() {
         Address::LineNumber(1)
     } else {
         parse_address(addr_part)?
@@ -122,10 +121,9 @@ pub fn parse_append(cmd: &str) -> Result<Command> {
         ));
     };
 
-    let addr_part = addr_part.trim();
     let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.is_empty() {
+    let address = if addr_part.trim_start().is_empty() {
         Address::LastLine
     } else {
         parse_address(addr_part)?
@@ -155,7 +153,6 @@ pub fn parse_change(cmd: &str) -> Result<Command> {
         ));
     };
 
-    let addr_part = addr_part.trim();
     let text = text.strip_prefix('\n').unwrap_or(text);
 
     let range = parse_optional_range(addr_part)?;
@@ -242,7 +239,7 @@ pub fn parse_print_line_number(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::PrintLineNumber { range })
 }
@@ -254,7 +251,7 @@ pub fn parse_print_filename(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::PrintFilename { range })
 }
@@ -266,7 +263,7 @@ pub fn parse_clear_pattern_space(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::ClearPatternSpace { range })
 }

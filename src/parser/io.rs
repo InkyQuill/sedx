@@ -24,7 +24,7 @@ pub fn parse_read_file(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -61,7 +61,7 @@ pub fn parse_write_file(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -98,7 +98,7 @@ pub fn parse_read_line(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -135,7 +135,7 @@ pub fn parse_write_first_line(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
 
     let filename_part = &rest_part[1..];

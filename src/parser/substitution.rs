@@ -1,7 +1,7 @@
 use crate::command::{Command, SubstitutionFlags};
 use crate::parser::address::parse_optional_range;
 use crate::parser::commands::find_command_char;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 /// Fold a raw sed-flag character sequence into a SubstitutionFlags value.
 pub fn fold_substitution_flags(flags: &[char]) -> SubstitutionFlags {
@@ -32,6 +32,10 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
 pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let (pattern, replacement, flags) = substitution_fields(fields)?;
+    let flags = flags.trim_end();
+    if flags.contains(char::is_whitespace) {
+        bail!("unexpected content after substitution command (expected ';')");
+    }
     Ok(Command::Substitution {
         pattern: pattern.to_string(),
         replacement: replacement.to_string(),
