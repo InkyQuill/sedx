@@ -174,7 +174,11 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement_emitted = false;
 
-            'commands: for (cmd_index, cmd) in commands.iter().enumerate() {
+            'commands: for (command_index, cmd) in commands.iter().enumerate() {
+                let range_key = MixedRangeKey {
+                    command_index,
+                    group_command_index: None,
+                };
                 match cmd {
                     Command::Substitution {
                         pattern,
@@ -186,7 +190,7 @@ impl StreamProcessor {
                             Some(range) => self.should_apply_command_with_range(
                                 &processed_line,
                                 range,
-                                cmd_index,
+                                range_key,
                             )?,
                             None => true,
                         };
@@ -214,7 +218,7 @@ impl StreamProcessor {
                         let should_delete = self.should_apply_command_with_range(
                             &processed_line,
                             &range,
-                            cmd_index,
+                            range_key,
                         )?;
 
                         if should_delete {
@@ -231,7 +235,7 @@ impl StreamProcessor {
                         let should_print = self.should_apply_command_with_range(
                             &processed_line,
                             &range,
-                            cmd_index,
+                            range_key,
                         )?;
 
                         if should_print {
@@ -267,7 +271,7 @@ impl StreamProcessor {
                         let should_apply = self.should_apply_command_with_range(
                             &processed_line,
                             &(range.0.clone(), range.1.clone()),
-                            cmd_index,
+                            range_key,
                         )?;
                         if should_apply {
                             let reached_end =
@@ -305,7 +309,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -340,7 +344,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -370,7 +374,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -412,7 +416,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -425,7 +429,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -441,7 +445,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply && !self.hold_space.is_empty() {
@@ -455,7 +459,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply && !self.hold_space.is_empty() {
@@ -470,7 +474,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -496,12 +500,18 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
 
                         if should_apply {
-                            for group_cmd in group_commands {
+                            for (group_command_index, group_cmd) in
+                                group_commands.iter().enumerate()
+                            {
+                                let range_key = MixedRangeKey {
+                                    command_index,
+                                    group_command_index: Some(group_command_index),
+                                };
                                 match group_cmd {
                                     Command::Substitution {
                                         pattern,
@@ -514,7 +524,7 @@ impl StreamProcessor {
                                             Some(r) => self.should_apply_command_with_range(
                                                 &processed_line,
                                                 r,
-                                                cmd_index,
+                                                range_key,
                                             )?,
                                         };
                                         if should_apply_sub {
@@ -540,7 +550,7 @@ impl StreamProcessor {
                                         let should_delete = self.should_apply_command_with_range(
                                             &processed_line,
                                             &range,
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_delete {
                                             skip_line = true;
@@ -569,7 +579,7 @@ impl StreamProcessor {
                                         let should_print = self.should_apply_command_with_range(
                                             &processed_line,
                                             &range,
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_print {
                                             if self.no_default_output {
@@ -590,7 +600,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -636,7 +646,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -673,7 +683,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -735,7 +745,7 @@ impl StreamProcessor {
                                         let should_apply = self.should_apply_command_with_range(
                                             &processed_line,
                                             &(range.0.clone(), range.1.clone()),
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_apply {
                                             let reached_end = self
@@ -767,7 +777,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -781,7 +791,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -798,7 +808,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply && !self.hold_space.is_empty() {
@@ -813,7 +823,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply && !self.hold_space.is_empty() {
@@ -829,7 +839,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -1005,12 +1015,11 @@ impl StreamProcessor {
         line: &str,
         start_pat: &str,
         end_line: usize,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
         let state = self
             .mixed_range_states
-            .entry(key)
+            .entry(range_key)
             .or_insert(MixedRangeState::LookingForPattern);
 
         let start_re = Regex::new(start_pat)
@@ -1041,12 +1050,11 @@ impl StreamProcessor {
         line: &str,
         start_line: usize,
         end_pat: &str,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
         let state = self
             .mixed_range_states
-            .entry(key)
+            .entry(range_key)
             .or_insert(MixedRangeState::LookingForPattern);
 
         let in_range = match state {
@@ -1076,28 +1084,26 @@ impl StreamProcessor {
         line: &str,
         pattern: &str,
         offset: isize,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
-
         let pat_re =
             Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))?;
 
         if pat_re.is_match(line) {
             self.mixed_range_states.insert(
-                key,
+                range_key,
                 MixedRangeState::InRangeUntilLine {
                     target_line: self.current_line + offset as usize,
                 },
             );
             Ok(true)
         } else if let Some(MixedRangeState::InRangeUntilLine { target_line }) =
-            self.mixed_range_states.get(&key)
+            self.mixed_range_states.get(&range_key)
         {
             if self.current_line <= *target_line {
                 Ok(true)
             } else {
-                self.mixed_range_states.remove(&key);
+                self.mixed_range_states.remove(&range_key);
                 Ok(false)
             }
         } else {
@@ -1129,7 +1135,7 @@ impl StreamProcessor {
         &mut self,
         line: &str,
         range: &(Address, Address),
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
         use Address::*;
 
@@ -1143,13 +1149,13 @@ impl StreamProcessor {
                 self.check_pattern_range(line, start_pat, end_pat)
             }
             (Pattern(start_pat), LineNumber(end_line)) => {
-                self.check_mixed_pattern_to_line(line, start_pat, *end_line, command_index)
+                self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)
             }
             (LineNumber(start_line), Pattern(end_pat)) => {
-                self.check_mixed_line_to_pattern(line, *start_line, end_pat, command_index)
+                self.check_mixed_line_to_pattern(line, *start_line, end_pat, range_key)
             }
             (Pattern(start_pat), Relative { base: _, offset }) => {
-                self.check_relative_range(line, start_pat, *offset, command_index)
+                self.check_relative_range(line, start_pat, *offset, range_key)
             }
             (LineNumber(start), LineNumber(end)) => {
                 Ok(self.current_line >= *start && self.current_line <= *end)

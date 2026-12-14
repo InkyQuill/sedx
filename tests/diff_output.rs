@@ -264,6 +264,47 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
 }
 
 #[test]
+fn streaming_quiet_print_keeps_grouped_mixed_ranges_independent() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+
+    for (expression, expected_file, expected_prints) in [
+        (
+            "{/a/,2p;/d/,5p;}",
+            "a\nb\nd\ne\n",
+            &["a", "b", "d", "e"][..],
+        ),
+        ("/a/,4{/b/,3p;}", "b\nc\n", &["b", "c"][..]),
+        (
+            "{/a/,3p;/b/,4p;}",
+            "a\nb\nb\nc\nc\nd\n",
+            &["a", "b", "b", "c", "c", "d"][..],
+        ),
+    ] {
+        let file = write_file(dir, "input.txt", "a\nb\nc\nd\ne\n");
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--json", expression])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(json["files"][0]["is_streaming"], true);
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(expected_prints),
+            "{expression}"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            expected_file.as_bytes(),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn streaming_quiet_print_preview_reports_the_file_rewrite() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

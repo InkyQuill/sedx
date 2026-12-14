@@ -192,9 +192,10 @@ pub struct FileDiff {
     pub is_streaming: bool, // True if processed in streaming mode (all_lines may be empty)
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub struct MixedRangeKey {
     pub command_index: usize,
+    pub group_command_index: Option<usize>,
 }
 
 #[derive(Clone, PartialEq)]
