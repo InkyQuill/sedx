@@ -19,7 +19,7 @@ sedx config [--show|--log-path]
 | --- | --- |
 | `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Auxiliary writes by `w` and `W` have their own destinations. |
 | `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
-| `-n`, `--quiet` | Suppresses default pattern-space output. Combine with `p` to select lines on stdout. |
+| `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
 | `--context NUM`, `--no-context` | Controls the displayed diff context. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
 | `-e EXPR`, `-f SCRIPT_FILE` | Supplies expressions in order or reads a script from a file. |

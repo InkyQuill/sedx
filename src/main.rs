@@ -169,6 +169,7 @@ fn execute_command(
         .context("Failed to parse expression")?;
 
     let can_modify_files = commands_can_modify_files(&commands);
+    let quiet_print = quiet && contains_explicit_print(&commands);
     let supports_streaming = can_use_streaming(&commands);
 
     let mut file_paths = Vec::new();
@@ -183,6 +184,7 @@ fn execute_command(
 
     let mut diffs = Vec::new();
     let mut streaming_files = Vec::new();
+    let mut streaming_rewrites = Vec::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
@@ -210,7 +212,16 @@ fn execute_command(
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(!json)
                     .with_dry_run(true);
-            sp.process_streaming_forced(file_path)
+            if quiet_print {
+                sp.preview_file_rewrite(file_path).map(|(diff, changed)| {
+                    if changed {
+                        streaming_rewrites.push(file_path.clone());
+                    }
+                    diff
+                })
+            } else {
+                sp.process_streaming_forced(file_path)
+            }
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
@@ -237,7 +248,12 @@ fn execute_command(
         }
     }
 
-    let has_changes = diffs.iter().any(|d| !d.changes.is_empty());
+    // The usual streaming diff describes commands acting on pattern space.
+    // Quiet printing can change the file even when no command changes that space.
+    let has_changes = !streaming_rewrites.is_empty()
+        || diffs
+            .iter()
+            .any(|diff| !(quiet_print && diff.is_streaming) && !diff.changes.is_empty());
 
     if dry_run || !has_changes || interactive {
         if json {
@@ -273,6 +289,18 @@ fn execute_command(
         return Ok(ExitCode::SUCCESS);
     }
 
+    let files_to_apply: Vec<_> = file_paths
+        .iter()
+        .filter(|path| {
+            if quiet_print && streaming_files.contains(path) {
+                streaming_rewrites.contains(path)
+            } else {
+                can_modify_files
+            }
+        })
+        .cloned()
+        .collect();
+
     if interactive {
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
@@ -285,7 +313,11 @@ fn execute_command(
         write!(
             prompt_output,
             "\nApply changes to {} file(s)? [y/N] ",
-            file_paths.len()
+            if quiet_print {
+                files_to_apply.len()
+            } else {
+                file_paths.len()
+            }
         )?;
         prompt_output.flush()?;
         let mut input = String::new();
@@ -296,7 +328,7 @@ fn execute_command(
         }
     }
 
-    let backup_id = if no_backup || !can_modify_files {
+    let backup_id = if no_backup || files_to_apply.is_empty() {
         None
     } else {
         let mut bm = if let Some(dir) = backup_dir {
@@ -304,29 +336,23 @@ fn execute_command(
         } else {
             backup_manager::BackupManager::new()?
         };
-        Some(bm.create_backup(expression, &file_paths)?)
+        Some(bm.create_backup(expression, &files_to_apply)?)
     };
 
-    if can_modify_files {
-        for file_path in &file_paths {
-            if streaming_files.contains(file_path) {
-                let mut sp = file_processor::StreamProcessor::with_regex_flavor(
-                    commands.clone(),
-                    regex_flavor,
-                )
-                .with_context_size(context)
-                .with_no_default_output(quiet)
-                .with_print_line_to_stdout(!json)
-                .with_dry_run(false);
-                sp.process_streaming_forced(file_path)?;
-            } else {
-                let mut fp = file_processor::FileProcessor::with_regex_flavor(
-                    commands.clone(),
-                    regex_flavor,
-                );
-                fp.set_no_default_output(quiet);
-                fp.apply_to_file(file_path)?;
-            }
+    for file_path in &files_to_apply {
+        if streaming_files.contains(file_path) {
+            let mut sp =
+                file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
+                    .with_context_size(context)
+                    .with_no_default_output(quiet)
+                    .with_print_line_to_stdout(!json && !quiet_print)
+                    .with_dry_run(false);
+            sp.process_streaming_forced(file_path)?;
+        } else {
+            let mut fp =
+                file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
+            fp.set_no_default_output(quiet);
+            fp.apply_to_file(file_path)?;
         }
     }
 
@@ -437,6 +463,14 @@ fn can_use_streaming(commands: &[Command]) -> bool {
         }
     }
     true
+}
+
+fn contains_explicit_print(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Print { .. } => true,
+        Command::Group { commands, .. } => contains_explicit_print(commands),
+        _ => false,
+    })
 }
 
 fn commands_can_modify_files(commands: &[Command]) -> bool {

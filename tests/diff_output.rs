@@ -213,6 +213,15 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
 
     for (expression, expected_file, expected_prints) in [
         ("s/b/B/;p", "éz\nBz\n", &["éz", "Bz"][..]),
+        ("/é/p", "éz\n", &["éz"][..]),
+        ("/x/p", "", &[][..]),
+        ("p", "éz\nbz\n", &["éz", "bz"][..]),
+        ("p;p", "éz\néz\nbz\nbz\n", &["éz", "éz", "bz", "bz"][..]),
+        (
+            "p;s/b/B/;p",
+            "éz\néz\nbz\nBz\n",
+            &["éz", "éz", "bz", "Bz"][..],
+        ),
         ("s/b/B/;/B/p", "Bz\n", &["Bz"][..]),
         ("2{p;s/b/B/;p;}", "bz\nBz\n", &["bz", "Bz"][..]),
     ] {

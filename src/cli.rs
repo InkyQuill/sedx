@@ -98,7 +98,7 @@ struct Cli {
     /// Quiet mode (suppress automatic output in stdin mode)
     #[arg(short = 'n', long = "quiet", alias = "silent")]
     #[arg(
-        help = "Suppress automatic output (only lines printed with 'p' command are shown)\nUseful with -p flag in expressions like: sedx -n '1,10p'"
+        help = "Suppress automatic output\nIn streaming file mode, explicit 'p' commands select what is saved"
     )]
     quiet: bool,
 

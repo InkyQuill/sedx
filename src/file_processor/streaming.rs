@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
@@ -93,10 +93,20 @@ impl StreamProcessor {
     }
 
     pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
-        self.process_streaming_internal(file_path)
+        let (diff, _) = self.process_streaming_internal(file_path, false)?;
+        Ok(diff)
     }
 
-    fn process_streaming_internal(&mut self, file_path: &Path) -> Result<FileDiff> {
+    /// Preview the script and report whether its output differs from the original file.
+    pub fn preview_file_rewrite(&mut self, file_path: &Path) -> Result<(FileDiff, bool)> {
+        self.process_streaming_internal(file_path, true)
+    }
+
+    fn process_streaming_internal(
+        &mut self,
+        file_path: &Path,
+        compare_output: bool,
+    ) -> Result<(FileDiff, bool)> {
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
@@ -105,13 +115,25 @@ impl StreamProcessor {
             .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
         self.sub_engine.validate_patterns(&self.commands)?;
 
-        let reader = BufReader::new(input_file);
+        let mut reader = BufReader::new(input_file);
         let diff = {
             let writer = BufWriter::new(temp_file.as_file());
-            self.process_reader_to_writer(reader, writer, &file_path.to_string_lossy())?
+            self.process_reader_to_writer(&mut reader, writer, &file_path.to_string_lossy())?
         };
 
-        if !self.dry_run {
+        let output_changed = if compare_output {
+            let output_file = temp_file.reopen()?;
+            if reader.get_ref().metadata()?.len() != output_file.metadata()?.len() {
+                true
+            } else {
+                reader.rewind()?;
+                !streams_match(reader, BufReader::new(output_file))?
+            }
+        } else {
+            false
+        };
+
+        if !self.dry_run && !compare_output {
             preserve_perms_after(file_path, || {
                 temp_file.persist(file_path).with_context(|| {
                     format!("Failed to persist temp file to {}", file_path.display())
@@ -120,7 +142,7 @@ impl StreamProcessor {
             })?;
         }
 
-        Ok(diff)
+        Ok((diff, output_changed))
     }
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
@@ -1112,6 +1134,22 @@ impl StreamProcessor {
             }
             _ => Ok(false),
         }
+    }
+}
+
+fn streams_match(mut input: impl BufRead, mut output: impl BufRead) -> Result<bool> {
+    loop {
+        let input_bytes = input.fill_buf()?;
+        let output_bytes = output.fill_buf()?;
+        let count = input_bytes.len().min(output_bytes.len());
+        if count == 0 {
+            return Ok(input_bytes.is_empty() && output_bytes.is_empty());
+        }
+        if input_bytes[..count] != output_bytes[..count] {
+            return Ok(false);
+        }
+        input.consume(count);
+        output.consume(count);
     }
 }
 
