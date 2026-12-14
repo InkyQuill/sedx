@@ -184,8 +184,7 @@ impl FileProcessor {
 
         let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let filename = file_path.to_string_lossy();
-        let modified_lines =
-            self.apply_cycle_based_with_filename(original_lines.clone(), &filename)?;
+        let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
 
         let changes = self.generate_line_changes(&original_lines, &modified_lines);
         let all_lines = self.generate_diff_lines(&original_lines, &modified_lines);
@@ -358,8 +357,7 @@ impl FileProcessor {
         self.sub_engine.validate_patterns(&self.commands)?;
 
         let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-        let result_lines =
-            self.apply_cycle_based_with_filename(lines, &file_path.to_string_lossy())?;
+        let result_lines = self.apply_cycles(lines, Some(&file_path.to_string_lossy()))?;
 
         let new_content = result_lines.join("\n") + "\n";
         preserve_perms_after(file_path, || {
@@ -371,19 +369,22 @@ impl FileProcessor {
     }
 
     pub fn apply_cycle_based(&mut self, lines: Vec<String>) -> Result<Vec<String>> {
-        self.apply_cycle_based_with_filename(lines, "(stdin)")
+        self.apply_cycles(lines, None)
     }
 
-    fn apply_cycle_based_with_filename(
-        &mut self,
-        lines: Vec<String>,
-        filename: &str,
-    ) -> Result<Vec<String>> {
+    fn apply_cycles(&mut self, lines: Vec<String>, filename: Option<&str>) -> Result<Vec<String>> {
         let commands = self.commands.clone();
-        let mut state = CycleState::new(self.hold_space.clone(), lines, filename.to_owned());
+        let mut state = CycleState::new(
+            self.hold_space.clone(),
+            lines,
+            filename.unwrap_or("(stdin)").to_owned(),
+        );
         let mut full_output = Vec::new();
+        let mut suppressed_lines = Vec::new();
+        let mut filename_indices = Vec::new();
+        let mut reported_filename = false;
 
-        while let Some(line) = state.line_iter.current_line() {
+        'cycles: while let Some(line) = state.line_iter.current_line() {
             state.pattern_space = line;
             state.line_num += 1;
             state.substitution_made = false;
@@ -408,7 +409,7 @@ impl FileProcessor {
                     continue;
                 }
 
-                let result = self.apply_command_to_cycle(cmd, &mut state)?;
+                let result = self.apply_command_to_cycle(cmd, &mut state, &mut filename_indices)?;
 
                 match result {
                     CycleResult::Continue => {
@@ -428,8 +429,12 @@ impl FileProcessor {
                         for text in state.inserted_before.drain(..) {
                             full_output.push(text);
                         }
-                        if !state.deleted && !self.no_default_output {
-                            full_output.push(state.pattern_space.clone());
+                        if !state.deleted {
+                            if !self.no_default_output {
+                                full_output.push(std::mem::take(&mut state.pattern_space));
+                            } else if filename.is_some() {
+                                suppressed_lines.push(std::mem::take(&mut state.pattern_space));
+                            }
                         }
                         for text in state.appended_after.drain(..) {
                             full_output.push(text);
@@ -438,13 +443,13 @@ impl FileProcessor {
                             self.printed_lines.push(text.clone());
                             full_output.push(text);
                         }
-                        for text in state.side_effects.drain(..) {
-                            self.printed_lines.push(text.clone());
-                            full_output.push(text);
-                        }
-
-                        self.hold_space = state.hold_space.clone();
-                        return Ok(full_output);
+                        reported_filename |= self.collect_side_effects(
+                            &mut state,
+                            &mut full_output,
+                            &mut filename_indices,
+                            filename.is_some(),
+                        );
+                        break 'cycles;
                     }
                 }
             }
@@ -453,18 +458,24 @@ impl FileProcessor {
                 full_output.push(text);
             }
 
-            for text in state.side_effects.drain(..) {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
+            reported_filename |= self.collect_side_effects(
+                &mut state,
+                &mut full_output,
+                &mut filename_indices,
+                filename.is_some(),
+            );
 
             for text in state.output_lines.drain(..) {
                 self.printed_lines.push(text.clone());
                 full_output.push(text);
             }
 
-            if !state.deleted && !self.no_default_output {
-                full_output.push(state.pattern_space.clone());
+            if !state.deleted {
+                if !self.no_default_output {
+                    full_output.push(std::mem::take(&mut state.pattern_space));
+                } else if filename.is_some() {
+                    suppressed_lines.push(std::mem::take(&mut state.pattern_space));
+                }
             }
 
             for text in state.appended_after.drain(..) {
@@ -473,7 +484,32 @@ impl FileProcessor {
         }
 
         self.hold_space = state.hold_space.clone();
+        // A filename report must not turn a no-op into a rewrite under -n.
+        if reported_filename && full_output.is_empty() && suppressed_lines == state.line_iter.lines
+        {
+            return Ok(suppressed_lines);
+        }
         Ok(full_output)
+    }
+
+    fn collect_side_effects(
+        &mut self,
+        state: &mut CycleState,
+        full_output: &mut Vec<String>,
+        filename_indices: &mut Vec<usize>,
+        file_input: bool,
+    ) -> bool {
+        let reported_filename = file_input && !filename_indices.is_empty();
+        let mut indices = filename_indices.drain(..).peekable();
+        for (index, text) in state.side_effects.drain(..).enumerate() {
+            if indices.next_if_eq(&index).is_some() && file_input {
+                self.printed_lines.push(text);
+            } else {
+                self.printed_lines.push(text.clone());
+                full_output.push(text);
+            }
+        }
+        reported_filename
     }
 
     fn should_apply_to_cycle(&mut self, cmd: &Command, state: &mut CycleState) -> bool {
@@ -616,6 +652,7 @@ impl FileProcessor {
         &mut self,
         cmd: &Command,
         state: &mut CycleState,
+        filename_indices: &mut Vec<usize>,
     ) -> Result<CycleResult> {
         match cmd {
             Command::Next { .. } => self.apply_next_cycle(state),
@@ -723,7 +760,7 @@ impl FileProcessor {
             }
             Command::Group { commands, .. } => {
                 for inner in commands {
-                    let res = self.apply_command_to_cycle(inner, state)?;
+                    let res = self.apply_command_to_cycle(inner, state, filename_indices)?;
                     match res {
                         CycleResult::Continue => {}
                         _ => return Ok(res),
@@ -781,6 +818,7 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::PrintFilename { .. } => {
+                filename_indices.push(state.side_effects.len());
                 state.side_effects.push(state.current_filename.clone());
                 Ok(CycleResult::Continue)
             }

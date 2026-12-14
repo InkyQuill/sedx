@@ -227,6 +227,35 @@ fn json_filename_print_reports_each_input_path_in_memory_mode() {
 }
 
 #[test]
+fn json_filename_print_keeps_paths_out_of_file_rewrites() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let path = write_file(dir, "input.txt", "(stdin)\n");
+
+    for (args, expected) in [
+        (&["-n", "s/a/z/;F"][..], "(stdin)\n"),
+        (&["s/stdin/input/;F;q"][..], "(input)\n"),
+        (&["-n", "s/input/result/;F;p"][..], "(result)\n"),
+    ] {
+        let result = sedx_isolated(dir)
+            .current_dir(dir)
+            .args(["--no-streaming", "--json"])
+            .args(args)
+            .arg("input.txt")
+            .assert()
+            .success();
+
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let file = &json["files"][0];
+        assert_eq!(file["printed_lines"][0], file["path"]);
+        if expected == "(stdin)\n" {
+            assert_eq!(file["changes"], serde_json::json!([]));
+        }
+        assert_eq!(read_file(&path), expected);
+    }
+}
+
+#[test]
 fn filename_print_reports_stdin_for_piped_input() {
     let home = TempDir::new().unwrap();
 
