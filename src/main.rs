@@ -18,12 +18,13 @@ use command::Command;
 use config::{config_file_path, load_config};
 use logger::init_debug_logging;
 use parser::Parser;
+use regex_error::EnhancedRegexError;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::process::Command as ProcessCommand;
+use std::process::{Command as ProcessCommand, ExitCode};
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args = parse_args()?;
 
     // Initialize debug logging early (before any operations)
@@ -62,7 +63,7 @@ fn main() -> Result<()> {
             if files.is_empty() {
                 execute_stdin(&expression, regex_flavor, quiet)?;
             } else {
-                execute_command(
+                return execute_command(
                     &expression,
                     &files,
                     dry_run,
@@ -75,7 +76,7 @@ fn main() -> Result<()> {
                     backup_dir,
                     quiet,
                     json,
-                )?;
+                );
             }
         }
         Args::Rollback { id } => {
@@ -117,7 +118,7 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn execute_stdin(expression: &str, regex_flavor: RegexFlavor, quiet: bool) -> Result<()> {
@@ -158,7 +159,7 @@ fn execute_command(
     backup_dir: Option<String>,
     quiet: bool,
     json: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let config = load_config()?;
     let backup_dir = backup_dir.or_else(|| config.backup.backup_dir.clone());
     let parser = Parser::new(regex_flavor);
@@ -218,7 +219,20 @@ fn execute_command(
 
         match diff {
             Ok(diff) => diffs.push(diff),
-            Err(e) => eprintln!("{}", format_processing_error(file_path, &e)),
+            Err(error) => {
+                eprintln!("{}", format_processing_error(file_path, &error));
+                if error.is::<EnhancedRegexError>()
+                    || error.chain().any(|cause| cause.is::<regex::Error>())
+                {
+                    if json {
+                        print!(
+                            "{}",
+                            diff_formatter::DiffFormatter::format_json(&[], expression)?
+                        );
+                    }
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
         }
     }
 
@@ -255,7 +269,7 @@ fn execute_command(
         if !has_changes && !dry_run && !json {
             println!("\nNo changes to apply.");
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if interactive {
@@ -265,7 +279,7 @@ fn execute_command(
         io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
             println!("Operation cancelled.");
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     }
 
@@ -328,7 +342,7 @@ fn execute_command(
         println!("Rollback with: sedx rollback {}", id);
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn format_processing_error(file_path: &std::path::Path, error: &anyhow::Error) -> String {

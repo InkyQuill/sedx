@@ -19,6 +19,14 @@ pub struct EnhancedRegexError {
     pub suggestion: Option<String>,
 }
 
+impl std::fmt::Display for EnhancedRegexError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.display())
+    }
+}
+
+impl std::error::Error for EnhancedRegexError {}
+
 /// Types of regex errors with specific diagnostic information
 #[derive(Debug, Clone, PartialEq)]
 pub enum RegexErrorType {
@@ -519,8 +527,7 @@ pub fn enhanced_regex_error_to_anyhow(
     pattern: &str,
     flavor: RegexFlavor,
 ) -> anyhow::Error {
-    let enhanced = EnhancedRegexError::from_regex_error(err, pattern, flavor);
-    anyhow::anyhow!("{}", enhanced.display())
+    EnhancedRegexError::from_regex_error(err, pattern, flavor).into()
 }
 
 /// Compile a regex with enhanced error reporting
