@@ -208,6 +208,7 @@ fn execute_command(
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
                     .with_no_default_output(quiet)
+                    .with_print_line_to_stdout(!json)
                     .with_dry_run(true);
             sp.process_streaming_forced(file_path)
         } else {
@@ -303,6 +304,7 @@ fn execute_command(
                 )
                 .with_context_size(context)
                 .with_no_default_output(quiet)
+                .with_print_line_to_stdout(!json)
                 .with_dry_run(false);
                 sp.process_streaming_forced(file_path)?;
             } else {

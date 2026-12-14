@@ -151,3 +151,39 @@ fn json_dry_run_outputs_machine_readable_diff() {
     assert_eq!(json["files"][0]["changes"][0]["change_type"], "modified");
     assert_eq!(json["files"][0]["changes"][0]["content"], "bar");
 }
+
+#[test]
+fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let content = "éz\nbz\n";
+    let file = write_file(dir, "input.txt", content);
+    let path = file.to_str().unwrap();
+
+    for (mode, is_streaming) in [("--no-streaming", false), ("--streaming", true)] {
+        for (expression, printed_lines) in [("/é/p", &["éz"][..]), ("/x/p", &[][..])] {
+            let result = sedx_isolated(dir)
+                .args([mode, "--json", expression, path])
+                .assert()
+                .success();
+
+            let stdout = &result.get_output().stdout;
+            let json: Value = serde_json::from_slice(stdout)
+                .unwrap_or_else(|err| panic!("{mode} {expression}: {err}"));
+            assert_eq!(json["expression"], expression);
+            assert_eq!(json["files"][0]["is_streaming"], is_streaming);
+            assert_eq!(
+                json["files"][0]["printed_lines"],
+                serde_json::json!(printed_lines)
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        }
+
+        sedx_isolated(dir)
+            .args([mode, "/é/p", path])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("éz\n"))
+            .stdout(predicate::str::contains("bz\n").not());
+    }
+}
