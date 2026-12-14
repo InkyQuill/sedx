@@ -254,7 +254,7 @@ fn execute_command(
     let has_changes = !streaming_rewrites.is_empty()
         || diffs
             .iter()
-            .any(|diff| !(quiet_print && diff.is_streaming) && !diff.changes.is_empty());
+            .any(|diff| !(diff.changes.is_empty() || quiet_print && diff.is_streaming));
 
     if dry_run || !has_changes || interactive {
         if json {
