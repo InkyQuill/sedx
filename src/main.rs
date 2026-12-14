@@ -10,6 +10,7 @@ mod error_helpers;
 mod file_processor;
 mod logger;
 mod parser;
+mod path_policy;
 mod regex_error;
 
 use anyhow::{Context, Result};

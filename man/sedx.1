@@ -612,7 +612,7 @@ Each backup is stored in a timestamped directory:
 .br
   operation.json  # Metadata (expression, timestamp, files)
 .br
-  files/          # Original file contents
+  payloads/       # One gzip copy per original file
 .RE
 .SS Backup Lifecycle
 .RS
@@ -623,7 +623,7 @@ Last 50 backups kept automatically
 .IP \(bu 2
 Old backups cleaned up on new operations
 .IP \(bu 2
-Backup removed after successful rollback
+Rollback validates the archive before replacing files and removes the backup after success
 .RE
 .SS Manual Backup Management
 .RS

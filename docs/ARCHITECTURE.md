@@ -230,16 +230,16 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ~/.sedx/backups/
 ├── 20250125-120000-abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
-│   └── files/
-│       ├── file1.txt     # Original file contents
-│       └── file2.txt
+│   └── payloads/
+│       ├── file-0.gz     # Original bytes + destination binding in gzip header
+│       └── file-1.gz
 ├── 20250125-130000-def456/
 │   └── ...
 ```
 
 **Backup Lifecycle:**
 1. User runs `sedx 's/foo/bar/g' file.txt`
-2. Files are copied to `~/.sedx/backups/<timestamp-id>/files/`
+2. Files are copied to `~/.sedx/backups/<timestamp-id>/payloads/`
 3. Metadata written to `operation.json`
 4. Changes applied to original files
 5. Backup ID shown to user
@@ -247,16 +247,17 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 
 **Rollback Process:**
 1. User runs `sedx rollback <id>`
-2. `operation.json` read to get file list
-3. Files copied from backup to original locations
-4. Backup directory removed
-5. Success confirmation displayed
+2. Validate `operation.json`, archive membership, and destination paths
+3. Check each gzip binding and stage every decoded payload in its destination directory
+4. Replace destinations individually after staging succeeds
+5. Remove the archive after all replacements succeed
 
 **Backup Metadata:**
 ```rust
 pub struct BackupMetadata {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub format_version: u32,
+    pub timestamp: jiff::Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
 }
@@ -358,10 +359,10 @@ streaming = true                 # Enable auto-detection
    ~/.sedx/backups/20250125-143022-a1b2c3d4/
 
 4. Copy Files
-   fs::copy("file.txt", "backups/.../files/file.txt")
+   Stream the original content to backups/.../payloads/file-0.gz
 
 5. Write Metadata
-   operation.json: { id: "...", timestamp: "...", expression: "...", files: [...] }
+   operation.json: { id: "...", format_version: 1, timestamp: "...", expression: "...", files: [...] }
 
 6. Apply Changes
    Execute commands on original files

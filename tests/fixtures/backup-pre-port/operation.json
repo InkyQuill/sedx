@@ -1,0 +1,15 @@
+{
+  "id": "20261214-223306035-5951228c",
+  "timestamp": "2026-12-14T22:33:06.035846216Z",
+  "expression": "s/foo/bar/",
+  "files": [
+    {
+      "original_path": "/home/inky/Development/kandev-workspace/state/tasks/sedx-prevent-backup_mowspwa6/fixture.Mb3ydB/alpha.txt",
+      "backup_path": "/home/inky/Development/kandev-workspace/state/tasks/sedx-prevent-backup_mowspwa6/fixture.Mb3ydB/state/.sedx/backups/20261214-223306035-5951228c/alpha.txt.gz"
+    },
+    {
+      "original_path": "/home/inky/Development/kandev-workspace/state/tasks/sedx-prevent-backup_mowspwa6/fixture.Mb3ydB/beta.txt",
+      "backup_path": "/home/inky/Development/kandev-workspace/state/tasks/sedx-prevent-backup_mowspwa6/fixture.Mb3ydB/state/.sedx/backups/20261214-223306035-5951228c/beta.txt.gz"
+    }
+  ]
+}

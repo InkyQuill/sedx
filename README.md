@@ -29,7 +29,7 @@ sedx backup restore "$backup_id"
 cat sample.txt
 ```
 
-The last command prints `foo`. Restore consumes the backup on success.
+The last command prints `foo`. Restore checks the archive before replacing any files and consumes it on success. A rejected restore keeps the archive available for recovery.
 
 For transformed text on stdout, pass the input through stdin. This leaves `sample.txt` as it was.
 

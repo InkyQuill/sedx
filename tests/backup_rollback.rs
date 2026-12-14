@@ -278,7 +278,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
         let mut metadata: Value = serde_json::from_str(fixture).unwrap();
         metadata["id"] = Value::from(id);
         metadata["timestamp"] = Value::from(timestamp);
-        metadata["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+        metadata["files"][0]["original_path"] =
+            serde_json::to_value(file.canonicalize().unwrap()).unwrap();
         metadata["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
         std::fs::write(dir.join("operation.json"), metadata.to_string()).unwrap();
     }
@@ -323,7 +324,8 @@ fn legacy_backup_works_alongside_new_backup() {
         include_bytes!("fixtures/backup-v1.2.0/input.txt.gz"),
     )
     .unwrap();
-    legacy["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+    legacy["files"][0]["original_path"] =
+        serde_json::to_value(file.canonicalize().unwrap()).unwrap();
     legacy["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
     std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
 
@@ -387,4 +389,99 @@ fn legacy_backup_works_alongside_new_backup() {
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
+}
+
+#[test]
+fn same_basename_backups_restore_exact_bytes_from_a_different_directory() {
+    for relative in [false, true] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let originals = [b"one foo\r\n\r\n".as_slice(), b"two foo".as_slice()];
+        let paths = [root.join("a/t"), root.join("b/t")];
+        for (path, original) in paths.iter().zip(originals) {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, original).unwrap();
+        }
+        let mut edit = sedx_isolated(&root);
+        edit.current_dir(&root).arg("s/foo/bar/");
+        if relative {
+            edit.args(["a/t", "b/t"]);
+        } else {
+            edit.args(&paths);
+        }
+        edit.assert().success();
+
+        let id = newest_backup_id(&root);
+        let archive = backups_dir(&root).join(&id);
+        let metadata: Value =
+            serde_json::from_slice(&std::fs::read(archive.join("operation.json")).unwrap())
+                .unwrap();
+        let entries = metadata["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = entries[0]["backup_path"].as_str().unwrap();
+        let second = entries[1]["backup_path"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert!(archive.join(first).is_file() && archive.join(second).is_file());
+
+        // Recreate a removed destination from the same archive.
+        std::fs::remove_file(&paths[1]).unwrap();
+        sedx_isolated(&root)
+            .current_dir(root.join("a"))
+            .args(["rollback", &id])
+            .assert()
+            .success();
+        for (path, original) in paths.iter().zip(originals) {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        assert!(!archive.exists());
+    }
+}
+
+#[test]
+fn restores_a_real_pre_port_main_archive() {
+    let home = TempDir::new().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let mut metadata: Value =
+        serde_json::from_str(include_str!("fixtures/backup-pre-port/operation.json")).unwrap();
+    let id = metadata["id"].as_str().unwrap().to_owned();
+    let archive = backups_dir(&root).join(&id);
+    std::fs::create_dir_all(&archive).unwrap();
+
+    let fixtures: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "alpha.txt",
+            include_bytes!("fixtures/backup-pre-port/alpha.txt.gz"),
+            b"one foo\r\n",
+        ),
+        (
+            "beta.txt",
+            include_bytes!("fixtures/backup-pre-port/beta.txt.gz"),
+            b"two foo",
+        ),
+    ];
+    for (entry, (name, gzip, _)) in metadata["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(fixtures)
+    {
+        let destination = write_file(&root, name, "changed");
+        let source = archive.join(format!("{name}.gz"));
+        std::fs::write(&source, gzip).unwrap();
+        entry["original_path"] = serde_json::to_value(destination).unwrap();
+        entry["backup_path"] = serde_json::to_value(source).unwrap();
+    }
+    std::fs::write(
+        archive.join("operation.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    sedx_isolated(&root)
+        .args(["backup", "restore", &id])
+        .assert()
+        .success();
+    for (name, _, original) in fixtures {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), original);
+    }
+    assert!(!archive.exists());
 }

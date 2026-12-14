@@ -459,6 +459,7 @@ mod tests {
     // Helper function to create a test backup metadata
     fn create_test_backup(id: &str, expression: &str, files: Vec<&str>) -> BackupMetadata {
         BackupMetadata {
+            format_version: 0,
             id: id.to_string(),
             timestamp: Timestamp::now(),
             expression: expression.to_string(),
@@ -738,6 +739,7 @@ mod tests {
     #[test]
     fn test_format_history_with_no_files() {
         let backup = BackupMetadata {
+            format_version: 0,
             id: "backup-empty".to_string(),
             timestamp: Timestamp::now(),
             expression: "s/nochange/nochange/".to_string(),

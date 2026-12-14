@@ -53,7 +53,13 @@ The default mode uses PCRE-style syntax and dollar-sign replacement captures. It
 
 ## Backup storage
 
-By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and gzip copies of the input files. Restore also recognizes legacy uncompressed copies. IDs identify operations, which may contain multiple files. Use the complete ID for restore.
+By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and a separate gzip payload for each input file, including files with the same basename. New archives record absolute destinations, so rollback can run from a different working directory. Use the complete operation ID. If an unreadable archive prevents SedX from identifying the newest backup, choose a backup by ID.
+
+Before replacing any files, restore checks the metadata, the archive layout, and each payload and destination. Symbolic links in archive entries and destination paths are rejected. Restore can recreate a missing file when its parent directory still exists. Invalid metadata, missing or corrupt payloads, and ambiguous archives leave the current files and the backup in place. Once validation succeeds, restore replaces each file individually. If a replacement fails, earlier replacements may already have completed and the backup stays available for retry.
+
+Each new gzip payload records the operation ID, entry name, and absolute destination. This detects a disagreement between the payload and metadata. Coordinated replacement of both can evade the check. Keep the backup store and destination directories under your control during restore.
+
+Older gzip and uncompressed archives remain usable when every payload has a unique, matching entry and the saved paths pass validation. Older metadata is trusted for the recorded destination because its payloads lack an independent destination record.
 
 | Command | Behavior |
 | --- | --- |
