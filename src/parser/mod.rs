@@ -134,7 +134,11 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
             let trailing = match ch {
-                's' => substitution::substitution_fields(args)?.2,
+                's' => {
+                    let tail = substitution::substitution_fields(args)?.2;
+                    substitution::check_addressed_substitution(tail)?;
+                    tail
+                }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };

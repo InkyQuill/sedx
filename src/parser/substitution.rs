@@ -1,5 +1,5 @@
 use crate::command::{Command, SubstitutionFlags};
-use crate::parser::address::parse_optional_range;
+use crate::parser::address::{parse_optional_range, scan_address_prefix};
 use crate::parser::commands::find_command_char;
 use anyhow::{Result, anyhow, bail};
 
@@ -26,7 +26,31 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
     let (pos, _) = find_command_char(cmd)
         .filter(|&(_, ch)| ch == 's')
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
+    let (_, fields) = super::split_at_command(cmd, pos, 's')?;
+    check_addressed_substitution(substitution_fields(fields)?.2)?;
     parse_substitution_at(cmd, pos)
+}
+
+// Inspect the whole tail before splitting: an adjacent address can itself contain
+// a semicolon or closing brace. Digits can begin either a flag or an address.
+pub(super) fn check_addressed_substitution(tail: &str) -> Result<()> {
+    let after_flags =
+        tail.trim_start_matches(|ch: char| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'));
+    let flags = &tail[..tail.len() - after_flags.len()];
+    let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
+    let next = &tail[numeric_start..];
+    if let Ok((pos, _)) = scan_address_prefix(next)
+        && !next[..pos].trim().is_empty()
+        && let Some(fields) = next[pos..].strip_prefix('s')
+        // A numeric-only prefix may be a match number followed by an ignored
+        // flag. Keep the existing meaning of a command separator in that case.
+        && !(next[..pos].bytes().all(|byte| byte.is_ascii_digit())
+            && fields.starts_with([';', '}']))
+        && substitution_fields(fields).is_ok()
+    {
+        bail!("unexpected content after substitution command (expected ';')");
+    }
+    Ok(())
 }
 
 pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {

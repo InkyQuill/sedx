@@ -492,6 +492,9 @@ fn closing_brace_ends_a_group_after_a_text_command() {
 #[test]
 fn substitution_requires_a_separator_before_the_next_command() {
     let home = TempDir::new().unwrap();
+    let error =
+        sedx::parser::substitution::parse_substitution("s/foo/bar//bar/s/bar/baz/").unwrap_err();
+    assert!(error.to_string().contains("expected ';'"));
     for script in [
         "s/foo/bar/ d",
         "{s/foo/bar/ d}",
@@ -499,6 +502,13 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar/s/bar/baz/",
         "{s/foo/bar/s/bar/baz/}",
         "{{s@foo@bar@gis🦀bar🦀baz🦀}}",
+        "s/foo/bar//bar/s/bar/baz/",
+        "{s/foo/bar//bar/s/bar/baz/}",
+        r"{{s@foo@bar@gi\#b;{a}r#,\#end#s🦀bar🦀baz🦀}}",
+        r"{s@foo@bar@1g\#bar[;{}]*#s/bar/baz/}",
+        "{s/foo/bar/1s/bar/baz/}",
+        "{s/foo/bar/1,2s/bar/baz/}",
+        "{s/foo/bar/$s/bar/baz/}",
     ] {
         let error = parse_sed_expression(script).unwrap_err();
         assert!(
@@ -528,6 +538,9 @@ fn substitution_requires_a_separator_before_the_next_command() {
     for (script, output) in [
         ("{s/foo/bar/g  ;p}", "bar\nbar\n"),
         ("{s/foo/bar/;s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n"),
+        (r"{s/foo/bar/;\#bar[;{}]*#s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/2s;:a;:b;}", "foo\n"),
         ("{s/foo/bar/sg}", "bar\n"),
     ] {
         common::sedx_isolated(home.path())
@@ -536,6 +549,17 @@ fn substitution_requires_a_separator_before_the_next_command() {
             .assert()
             .success()
             .stdout(output);
+    }
+
+    for mode in ["--streaming", "--no-streaming"] {
+        let path = common::write_file(home.path(), "input.txt", "foo\n");
+        common::sedx_isolated(home.path())
+            .args([mode, "{s/foo/bar/;/bar/s/bar/baz/}"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        assert_eq!(common::read_file(&path), "baz\n");
     }
 }
 
