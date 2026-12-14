@@ -172,6 +172,31 @@ fn backup_prune_keep_days_preserves_legacy_backup_for_large_retention() {
 }
 
 #[test]
+fn backup_prune_keep_days_preserves_legacy_backup_with_missing_seconds() {
+    let home = TempDir::new().unwrap();
+    let mut legacy: Value =
+        serde_json::from_str(include_str!("fixtures/backup-v1.2.0/operation.json")).unwrap();
+    let legacy_dir = backups_dir(home.path()).join(legacy["id"].as_str().unwrap());
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let metadata_path = legacy_dir.join("operation.json");
+    let payload_path = legacy_dir.join("input.txt.gz");
+    let payload = include_bytes!("fixtures/backup-v1.2.0/input.txt.gz");
+    legacy["timestamp"] = Value::from("2020-01-01T00:00Z");
+    let metadata = legacy.to_string();
+    std::fs::write(&metadata_path, &metadata).unwrap();
+    std::fs::write(&payload_path, payload).unwrap();
+
+    sedx_isolated(home.path())
+        .args(["backup", "prune", "--keep-days", "7", "--force"])
+        .assert()
+        .success()
+        .stdout("Pruned 0 backups.\n");
+
+    assert_eq!(read_file(&metadata_path), metadata);
+    assert_eq!(std::fs::read(&payload_path).unwrap(), payload);
+}
+
+#[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "input.txt", "legacy bar\n");

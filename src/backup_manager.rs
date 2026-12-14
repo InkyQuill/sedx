@@ -3,11 +3,13 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
+use regex::Regex;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufReader, BufWriter, copy as io_copy};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 const MAX_BACKUPS: usize = 50;
@@ -71,9 +73,33 @@ fn restore_file(src: &Path, dst: &Path) -> Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub id: String,
+    #[serde(deserialize_with = "deserialize_backup_timestamp")]
     pub timestamp: Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
+}
+
+fn deserialize_backup_timestamp<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Keep incomplete ISO 8601 dates (such as times without seconds) out of
+    // pruning. Sedx 1.2.0 treated those records as unreadable.
+    static DATE_TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\A(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])\z",
+        )
+        .expect("valid backup timestamp pattern")
+    });
+
+    let value = String::deserialize(deserializer)?;
+    let value = value.trim();
+    if !DATE_TIME.is_match(value) {
+        return Err(de::Error::custom(
+            "expected a complete backup timestamp with seconds and a UTC offset",
+        ));
+    }
+    value.parse().map_err(de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
