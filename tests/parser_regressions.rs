@@ -383,6 +383,48 @@ fn grouped_substitution_with_literal_separator_works_in_both_file_modes() {
 }
 
 #[test]
+fn top_level_text_commands_preserve_braces_before_a_separator() {
+    let home = TempDir::new().unwrap();
+    for (text_command, expected) in [
+        (r"a\{marker}", "foo\n{marker}\n"),
+        (r"i\{marker}", "{marker}\nfoo\n"),
+        (r"c\{marker}", "{marker}\n"),
+    ] {
+        let script = format!("{text_command};:done");
+        assert_eq!(parse_sed_expression(&script).unwrap().len(), 2);
+        common::sedx_isolated(home.path())
+            .arg(text_command)
+            .write_stdin("foo\n")
+            .assert()
+            .success()
+            .stdout(expected)
+            .stderr(predicate::str::is_empty());
+
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            common::sedx_isolated(home.path())
+                .args([mode, &script])
+                .arg(&path)
+                .assert()
+                .success()
+                .stderr(predicate::str::is_empty());
+            assert_eq!(common::read_file(&path), expected);
+        }
+    }
+}
+
+#[test]
+fn closing_brace_ends_a_group_after_a_text_command() {
+    let commands = parse_sed_expression(r"{a\marker};p").unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Group { commands, .. }, Command::Print { .. }]
+            if matches!(commands.as_slice(), [Command::Append { text, .. }] if text == "marker")
+    ));
+    assert!(parse_sed_expression("p}").is_err());
+}
+
+#[test]
 fn substitution_requires_a_separator_before_the_next_command() {
     let home = TempDir::new().unwrap();
     for script in ["s/foo/bar/ d", "{s/foo/bar/ d}", "{s@foo@bar@g d}"] {

@@ -138,8 +138,12 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };
-            let end = input.len() - trailing.len()
-                + find_unescaped(trailing, |ch| ch == ';' || ch == '}').unwrap_or(trailing.len());
+            // At the top level, braces in text command arguments are literal.
+            let brace_is_separator = depth != 0 || !matches!(ch, 'i' | 'a' | 'c');
+            let separator = find_unescaped(trailing, |ch| {
+                ch == ';' || (brace_is_separator && ch == '}')
+            });
+            let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
             commands.push(parse_command_at(&input[..end], pos, ch)?);
             input = &input[end..];
         }
