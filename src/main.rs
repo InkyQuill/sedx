@@ -274,12 +274,24 @@ fn execute_command(
     }
 
     if interactive {
-        print!("\nApply changes to {} file(s)? [y/N] ", file_paths.len());
-        io::stdout().flush()?;
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        let prompt_output: &mut dyn Write = if json {
+            stdout.flush()?;
+            &mut stderr
+        } else {
+            &mut stdout
+        };
+        write!(
+            prompt_output,
+            "\nApply changes to {} file(s)? [y/N] ",
+            file_paths.len()
+        )?;
+        prompt_output.flush()?;
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Operation cancelled.");
+            writeln!(prompt_output, "Operation cancelled.")?;
             return Ok(ExitCode::SUCCESS);
         }
     }
