@@ -354,7 +354,7 @@ impl DiffFormatter {
                 output.push_str(&format!("ID: {}\n", backup.id.yellow()));
                 output.push_str(&format!(
                     "  Time: {}\n",
-                    backup.timestamp.format("%Y-%m-%d %H:%M:%S")
+                    backup.timestamp.strftime("%Y-%m-%d %H:%M:%S")
                 ));
                 output.push_str(&format!("  Command: {}\n", backup.expression.cyan()));
                 output.push_str(&format!("  Files: {}\n", backup.files.len()));
@@ -362,7 +362,7 @@ impl DiffFormatter {
                 output.push_str(&format!("ID: {}\n", backup.id));
                 output.push_str(&format!(
                     "  Time: {}\n",
-                    backup.timestamp.format("%Y-%m-%d %H:%M:%S")
+                    backup.timestamp.strftime("%Y-%m-%d %H:%M:%S")
                 ));
                 output.push_str(&format!("  Command: {}\n", backup.expression));
                 output.push_str(&format!("  Files: {}\n", backup.files.len()));
@@ -394,14 +394,14 @@ mod tests {
     use super::*;
     use crate::backup_manager::{BackupMetadata, FileBackup};
     use crate::file_processor::{ChangeType, FileDiff, LineChange};
-    use chrono::Utc;
+    use jiff::{SignedDuration, Timestamp};
     use std::path::PathBuf;
 
     // Helper function to create a test backup metadata
     fn create_test_backup(id: &str, expression: &str, files: Vec<&str>) -> BackupMetadata {
         BackupMetadata {
             id: id.to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             expression: expression.to_string(),
             files: files
                 .into_iter()
@@ -666,8 +666,8 @@ mod tests {
         let mut backup2 = create_test_backup("backup-new", "s/new/old/", vec!["file2.txt"]);
 
         // Manually set timestamps to ensure ordering
-        backup1.timestamp = Utc::now() - chrono::Duration::days(1);
-        backup2.timestamp = Utc::now();
+        backup1.timestamp = Timestamp::now() - SignedDuration::from_hours(24);
+        backup2.timestamp = Timestamp::now();
 
         let result = DiffFormatter::format_history(vec![backup1, backup2]);
 
@@ -680,7 +680,7 @@ mod tests {
     fn test_format_history_with_no_files() {
         let backup = BackupMetadata {
             id: "backup-empty".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             expression: "s/nochange/nochange/".to_string(),
             files: vec![],
         };
