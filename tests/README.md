@@ -2,6 +2,8 @@
 
 ## Running Tests
 
+Run these commands from the repository root.
+
 ```bash
 # Run all tests (unit + integration)
 cargo test
@@ -15,6 +17,7 @@ cargo test --test backup_rollback
 cargo test --test streaming
 cargo test --test regex_flavors
 cargo test --test errors
+cargo test --test property_tests
 
 # Opt-in slow tests (e.g. 100 MB streaming)
 cargo test -- --ignored
@@ -32,8 +35,25 @@ cargo test -- --ignored
 | `streaming.rs` | Large file streaming (constant-memory processing) |
 | `regex_flavors.rs` | PCRE/ERE/BRE regex mode behaviour |
 | `errors.rs` | Error handling: bad expressions, missing files, permissions |
+| `property_tests.rs` | Generated checks for parser and processor behavior |
 
-## Shell Tools (not tests)
+## Recheck compatibility
+
+Use the CLI test suites for quiet mode, multiple expressions, multiline
+commands, and backup behavior. When comparing an older script, keep a small
+fixture with the original input and compare bytes on stdout or disk. Run
+compatible expressions with both `--streaming` and `--no-streaming`.
+For a Unicode smoke check, this expression should print `MODIFIED こんにちは`.
+
+```bash
+printf 'Hello こんにちは\n' | cargo run --locked -- 's/(Hello|こんにちは)/MODIFIED/'
+```
+
+Historical phase reports are available in Git. For current command behavior
+and migration caveats, see the [specification](../docs/SPECIFICATION.md#sed-commands)
+and the [migration guide](../docs/MIGRATION_GUIDE.md#compatibility-limits).
+
+## Shell Tools
 
 Performance and profiling tools live in `tests/tools/`:
 

@@ -1,6 +1,6 @@
 # `prefer-sedx-over-sed` — a Claude skill for the `sedx` tool
 
-A small [Claude Code skill](https://docs.claude.com/en/docs/claude-code/skills)
+A small [Claude Code skill](https://code.claude.com/docs/en/skills)
 that tells the model to prefer the `sedx` CLI over GNU/BSD `sed` for
 file-editing work whenever `sedx` is installed.
 
@@ -26,14 +26,16 @@ curl -fsSL https://raw.githubusercontent.com/InkyQuill/sedx/main/contrib/claude-
 wget -qO- https://raw.githubusercontent.com/InkyQuill/sedx/main/contrib/claude-skill/install.sh | sh
 ```
 
-Pin to a specific release with `SEDX_SKILL_REF`:
+Set `SEDX_SKILL_REF` to a tag or commit that contains the skill:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/InkyQuill/sedx/main/contrib/claude-skill/install.sh \
-  | SEDX_SKILL_REF=v1.0.0 sh
+  | SEDX_SKILL_REF=v1.2.0 sh
 ```
 
 ### From a checked-out repo
+
+Run these commands from the repository root.
 
 ```bash
 ./contrib/claude-skill/install.sh              # user-level (default)
@@ -53,36 +55,11 @@ manually into `%USERPROFILE%\.claude\skills\`.
 
 ## What the skill does
 
-When Claude is about to write a shell command like:
-
-```bash
-sed -i 's/foo/bar/g' config.toml
-sed '/pattern/d' file.txt
-sed -E 's/(a|b)/X/' file.txt
-```
-
-…and `sedx` is available, the skill nudges Claude to prefer:
-
-```bash
-sedx 's/foo/bar/g' config.toml       # automatic backup, rollback-able
-sedx '/pattern/d' file.txt
-sedx -E 's/(a|b)/X/' file.txt
-```
-
-It also suggests `sedx --dry-run '…' file` as a preview step for any
-non-trivial substitution, and points at `sedx rollback` if something
-goes wrong.
-
-It stays out of the way when:
-
-- `sed` is being used for pure line extraction (`sed -n '10,20p'`) —
-  prefer `sel` in that case.
-- The script uses unsupported GNU-sed extensions (`y///`, `l`, `\U`/`\L`
-  in replacements, `\<`/`\>`, `-z`, `-s`).
-- `sedx` is not on `PATH`.
-
-See [`prefer-sedx-over-sed/SKILL.md`](prefer-sedx-over-sed/SKILL.md) for
-the full translation table, flavor notes, and caveats.
+The skill checks that `sedx` is available and chooses a mode based on the
+requested output. It demonstrates preview, in-place apply with backup, restore
+by ID, and stdout via stdin for commands that must leave the input intact.
+See the [skill source](prefer-sedx-over-sed/SKILL.md) for the complete example and
+compatibility notes.
 
 ## Requirements
 
