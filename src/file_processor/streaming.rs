@@ -1260,7 +1260,7 @@ impl StreamProcessor {
                     .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
                 Ok(re.is_match(line))
             }
-            (Pattern(start_pat), Pattern(end_pat)) => {
+            (Pattern(start_pat), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
                 self.check_pattern_range(line, start_pat, Some(end_pat), range_key)
             }
             (Pattern(start_pat), LastLine) => {
@@ -1269,10 +1269,10 @@ impl StreamProcessor {
             (Pattern(start_pat), LineNumber(end_line)) => {
                 self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)
             }
-            (LineNumber(start_line), Pattern(end_pat)) => {
+            (LineNumber(start_line), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
                 self.check_mixed_line_to_pattern(line, *start_line, end_pat, range_key)
             }
-            (FirstLine, Pattern(end_pat)) => {
+            (FirstLine, Pattern(end_pat) | RangeEndPattern(end_pat)) => {
                 self.check_mixed_line_to_pattern(line, 0, end_pat, range_key)
             }
             (Pattern(start_pat), Relative { base: _, offset }) => {
@@ -1285,9 +1285,10 @@ impl StreamProcessor {
                 let end = start.saturating_add_signed(*offset);
                 Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
             }
-            (LastLine, LastLine | LineNumber(_) | Pattern(_) | Relative { .. }) => {
-                Ok(self.current_is_last_line)
-            }
+            (
+                LastLine,
+                LastLine | LineNumber(_) | Pattern(_) | RangeEndPattern(_) | Relative { .. },
+            ) => Ok(self.current_is_last_line),
             (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
             (Step { start, step }, _) | (_, Step { start, step }) => {
                 Ok(self.check_stepping(*start, *step))

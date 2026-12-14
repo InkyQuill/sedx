@@ -37,7 +37,7 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
                 context.line_number == *n
             }
         }
-        Address::Pattern(pattern) => Regex::new(pattern)
+        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => Regex::new(pattern)
             .map(|re| re.is_match(context.line))
             .unwrap_or(false),
         Address::FirstLine => context.line_number == 1,
@@ -60,7 +60,7 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
 
 fn validate_address_pattern(address: &Address) -> Result<()> {
     match address {
-        Address::Pattern(pattern) => {
+        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => {
             Regex::new(pattern).with_context(|| format!("Invalid regex address /{pattern}/"))?;
         }
         Address::Negated(inner) | Address::Relative { base: inner, .. } => {

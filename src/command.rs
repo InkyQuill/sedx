@@ -166,6 +166,9 @@ pub enum Address {
     /// Regex pattern match (e.g., /foo/)
     Pattern(String),
 
+    /// Regex after the comma of an explicit address range (e.g., /end/ in /start/,/end/).
+    RangeEndPattern(String),
+
     /// First line (special address "0")
     FirstLine,
 

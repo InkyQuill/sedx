@@ -1,5 +1,6 @@
 use crate::command::Address;
 use crate::parser::errors::format_parse_error;
+use crate::parser::io::is_inside_pattern_address;
 use anyhow::{Result, anyhow, bail};
 
 /// Parse an optional address range (e.g., "1,5", "/foo/", "10", etc.)
@@ -12,7 +13,10 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
         return Ok(None); // No address = applies to all lines
     }
 
-    if let Some(comma_pos) = addr_part.find(',') {
+    if let Some((comma_pos, _)) = addr_part
+        .match_indices(',')
+        .find(|&(pos, _)| !is_inside_pattern_address(addr_part, pos))
+    {
         // Range: addr1,addr2
         let start = &addr_part[..comma_pos];
         let end = &addr_part[comma_pos + 1..];
@@ -46,7 +50,7 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
 
         // Normal range
         let start_addr = parse_address(start)?;
-        let end_addr = parse_address(end)?;
+        let end_addr = parse_address_with_pattern(end, Address::RangeEndPattern)?;
         return Ok(Some((start_addr, end_addr)));
     }
 
@@ -56,6 +60,13 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
 }
 
 pub fn parse_address(addr: &str) -> Result<Address> {
+    parse_address_with_pattern(addr, Address::Pattern)
+}
+
+fn parse_address_with_pattern(
+    addr: &str,
+    pattern_address: fn(String) -> Address,
+) -> Result<Address> {
     let addr = addr.trim();
 
     // Empty address (not valid in our context)
@@ -65,7 +76,7 @@ pub fn parse_address(addr: &str) -> Result<Address> {
 
     // Check for negation operator (! as suffix)
     if let Some(inner_addr) = addr.strip_suffix('!') {
-        let parsed = parse_address(inner_addr)?;
+        let parsed = parse_address_with_pattern(inner_addr, pattern_address)?;
         return Ok(Address::Negated(Box::new(parsed)));
     }
 
@@ -132,7 +143,7 @@ pub fn parse_address(addr: &str) -> Result<Address> {
     // Pattern: /pattern/
     if addr.starts_with('/') && addr.ends_with('/') {
         let pattern = &addr[1..addr.len() - 1];
-        return Ok(Address::Pattern(pattern.to_string()));
+        return Ok(pattern_address(pattern.to_string()));
     }
 
     // Pattern missing closing slash
