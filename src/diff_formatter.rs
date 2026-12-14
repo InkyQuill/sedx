@@ -116,7 +116,12 @@ impl DiffFormatter {
             return output;
         }
 
-        // Regular diff mode
+        Self::format_file_changes(diff, context_size)
+    }
+
+    pub fn format_file_changes(diff: &FileDiff, context_size: usize) -> String {
+        let use_color = Self::should_use_color();
+        let mut output = String::new();
         if use_color {
             output.push_str(&format!("{}\n", diff.file_path.bold().cyan()));
         } else {
@@ -134,7 +139,7 @@ impl DiffFormatter {
 
         for (line_num, content, change_type) in lines_to_show {
             // Special handling for "..." placeholder
-            if content == "..." {
+            if line_num == 0 && content == "..." {
                 if use_color {
                     output.push_str(&format!("{}\n", "...".dimmed()));
                 } else {

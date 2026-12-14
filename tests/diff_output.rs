@@ -251,6 +251,71 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
 }
 
 #[test]
+fn streaming_quiet_print_preview_reports_the_file_rewrite() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let original = "éz\nbz\n";
+
+    for (expression, selected, deleted) in [
+        ("/é/p", &["éz"][..], &[(2, "bz")][..]),
+        ("/x/p", &[][..], &[(1, "éz"), (2, "bz")][..]),
+    ] {
+        let file = write_file(dir, "input.txt", original);
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--dry-run", "--json", expression])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let report = &json["files"][0];
+        assert_eq!(report["printed_lines"], serde_json::json!(selected));
+        assert_eq!(report["summary"]["deleted"], deleted.len());
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), deleted.len());
+        for (change, &(line_number, content)) in changes.iter().zip(deleted) {
+            assert_eq!(change["change_type"], "deleted");
+            assert_eq!(change["line_number"], line_number);
+            assert_eq!(change["content"], content);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+
+        sedx_isolated(dir)
+            .args(["--streaming", "-n", "--dry-run", expression])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("L2: - bz"))
+            .stdout(predicate::str::contains(format!(
+                "{} deleted",
+                deleted.len()
+            )));
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+
+        sedx_isolated(dir)
+            .args(["--streaming", "-n", "--interactive", expression])
+            .arg(&file)
+            .write_stdin("n\n")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("L2: - bz"))
+            .stdout(predicate::str::contains("Apply changes to 1 file(s)?"))
+            .stdout(predicate::str::contains("Operation cancelled."));
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+
+        sedx_isolated(dir)
+            .args(["--streaming", "-n", "--interactive", expression])
+            .arg(&file)
+            .write_stdin("y\n")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("L2: - bz"));
+        let expected: String = selected.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+    }
+}
+
+#[test]
 fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

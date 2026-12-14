@@ -248,8 +248,6 @@ fn execute_command(
         }
     }
 
-    // The usual streaming diff describes commands acting on pattern space.
-    // Quiet printing can change the file even when no command changes that space.
     let has_changes = !streaming_rewrites.is_empty()
         || diffs
             .iter()
@@ -272,12 +270,14 @@ fn execute_command(
                 );
             }
             for diff in &diffs {
-                print!(
-                    "{}",
+                let formatted = if quiet_print && diff.is_streaming && (dry_run || interactive) {
+                    diff_formatter::DiffFormatter::format_file_changes(diff, context)
+                } else {
                     diff_formatter::DiffFormatter::format_diff_with_context(
-                        diff, context, expression
+                        diff, context, expression,
                     )
-                );
+                };
+                print!("{formatted}");
             }
         }
     }

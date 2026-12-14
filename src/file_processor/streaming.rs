@@ -116,19 +116,16 @@ impl StreamProcessor {
         self.sub_engine.validate_patterns(&self.commands)?;
 
         let mut reader = BufReader::new(input_file);
-        let diff = {
+        let mut diff = {
             let writer = BufWriter::new(temp_file.as_file());
             self.process_reader_to_writer(&mut reader, writer, &file_path.to_string_lossy())?
         };
 
         let output_changed = if compare_output {
-            let output_file = temp_file.reopen()?;
-            if reader.get_ref().metadata()?.len() != output_file.metadata()?.len() {
-                true
-            } else {
-                reader.rewind()?;
-                !streams_match(reader, BufReader::new(output_file))?
-            }
+            diff.changes.clear();
+            reader.rewind()?;
+            diff.changes = compare_rewrite_lines(reader, BufReader::new(temp_file.reopen()?))?;
+            !diff.changes.is_empty()
         } else {
             false
         };
@@ -1137,20 +1134,49 @@ impl StreamProcessor {
     }
 }
 
-fn streams_match(mut input: impl BufRead, mut output: impl BufRead) -> Result<bool> {
-    loop {
-        let input_bytes = input.fill_buf()?;
-        let output_bytes = output.fill_buf()?;
-        let count = input_bytes.len().min(output_bytes.len());
-        if count == 0 {
-            return Ok(input_bytes.is_empty() && output_bytes.is_empty());
-        }
-        if input_bytes[..count] != output_bytes[..count] {
-            return Ok(false);
-        }
-        input.consume(count);
-        output.consume(count);
+fn compare_rewrite_lines(
+    mut input: impl BufRead,
+    mut output: impl BufRead,
+) -> Result<Vec<LineChange>> {
+    let mut changes = Vec::new();
+    let mut original = Vec::new();
+    let mut rewritten = Vec::new();
+
+    // Compare by line position so the preview needs no whole-file alignment.
+    // Keep endings in the comparison to detect newline-only rewrites.
+    for line_number in 1.. {
+        original.clear();
+        rewritten.clear();
+        input.read_until(b'\n', &mut original)?;
+        output.read_until(b'\n', &mut rewritten)?;
+        let (change_type, content, old_content) = match (original.is_empty(), rewritten.is_empty())
+        {
+            (true, true) => break,
+            (true, false) => (ChangeType::Added, &rewritten, None),
+            (false, true) => (ChangeType::Deleted, &original, None),
+            (false, false) if original == rewritten => continue,
+            (false, false) => (
+                ChangeType::Modified,
+                &rewritten,
+                Some(rewrite_line_text(&original)),
+            ),
+        };
+        changes.push(LineChange {
+            line_number,
+            change_type,
+            content: rewrite_line_text(content),
+            old_content,
+        });
     }
+    Ok(changes)
+}
+
+fn rewrite_line_text(line: &[u8]) -> String {
+    let content = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    String::from_utf8_lossy(content).into_owned()
 }
 
 #[cfg(test)]
