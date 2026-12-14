@@ -539,13 +539,8 @@ impl StreamProcessor {
                         }
                     }
                     Command::ClearPatternSpace { range } => {
-                        let should_apply = range.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        });
-                        if should_apply {
-                            line_changed = line_changed || !processed_line.is_empty();
-                            processed_line.clear();
-                        }
+                        line_changed |=
+                            self.clear_pattern_space(range.as_ref(), &mut processed_line);
                     }
                     Command::Group { range, .. } => {
                         let should_apply = match &range {
@@ -921,6 +916,12 @@ impl StreamProcessor {
                                             line_changed = true;
                                         }
                                     }
+                                    Command::ClearPatternSpace { range } => {
+                                        line_changed |= self.clear_pattern_space(
+                                            range.as_ref(),
+                                            &mut processed_line,
+                                        );
+                                    }
                                     _ => {
                                         // Ignore other commands in streaming group for now
                                     }
@@ -1209,6 +1210,16 @@ impl StreamProcessor {
         } else {
             (self.current_line - start).is_multiple_of(step)
         }
+    }
+
+    fn clear_pattern_space(&self, address: Option<&Address>, line: &mut String) -> bool {
+        if line.is_empty()
+            || !address.is_none_or(|address| self.address_matches_current(address, line))
+        {
+            return false;
+        }
+        line.clear();
+        true
     }
 
     fn address_matches_current(&self, address: &Address, line: &str) -> bool {
