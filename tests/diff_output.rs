@@ -564,6 +564,63 @@ fn streaming_quiet_print_applies_once_for_aliases_of_the_same_path() {
 }
 
 #[test]
+fn streaming_quiet_print_rejects_changes_made_while_confirming() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    for edited in ["new paragraph\na\nb\nc\n", "a\nx\nc\n"] {
+        let home = TempDir::new().unwrap();
+        let dir = home.path();
+        let first = write_file(dir, "first.txt", "d\ne\nf\n");
+        let second = write_file(dir, "second.txt", "a\nb\nc\n");
+        let backups = dir.join("backups");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sedx"))
+            .env("SEDX_HOME", dir)
+            .env("NO_COLOR", "1")
+            .args([
+                "--streaming",
+                "-n",
+                "--interactive",
+                "--json",
+                "--backup-dir",
+            ])
+            .arg(&backups)
+            .arg("2p")
+            .args([&first, &second])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut prompt = Vec::new();
+        stderr.read_until(b']', &mut prompt).unwrap();
+        assert!(String::from_utf8_lossy(&prompt).contains("Apply changes to 2 file(s)? [y/N]"));
+        std::fs::write(&second, edited).unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let mut error = String::new();
+        std::io::Read::read_to_string(&mut stderr, &mut error).unwrap();
+        assert!(error.contains("second.txt changed after preview"));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["files"][0]["printed_lines"],
+            serde_json::json!(["e"])
+        );
+        assert_eq!(
+            report["files"][1]["printed_lines"],
+            serde_json::json!(["b"])
+        );
+        assert_eq!(std::fs::read(&first).unwrap(), b"d\ne\nf\n");
+        assert_eq!(std::fs::read(&second).unwrap(), edited.as_bytes());
+        assert!(!backups.exists());
+    }
+}
+
+#[test]
 fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

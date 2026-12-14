@@ -20,7 +20,7 @@ use diff_formatter::{DiffFormatter, JsonChanges};
 use logger::init_debug_logging;
 use parser::Parser;
 use regex_error::EnhancedRegexError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -187,6 +187,7 @@ fn execute_command(
     let mut diffs = Vec::new();
     let mut streaming_files = HashSet::new();
     let mut streaming_rewrites = HashSet::new();
+    let mut prepared_rewrites = HashMap::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
@@ -217,7 +218,30 @@ fn execute_command(
                     .with_print_line_to_stdout(!json)
                     .with_dry_run(true);
             if quiet_print {
-                let preview = if json {
+                let preview = if interactive && !dry_run {
+                    (|| {
+                        let mut json_changes = json.then(JsonChanges::new).transpose()?;
+                        let mut text_changes = Vec::new();
+                        let (mut diff, prepared) =
+                            sp.prepare_file_rewrite(file_path, |change| {
+                                if let Some(changes) = &mut json_changes {
+                                    changes.push(&change)?;
+                                } else {
+                                    text_changes.push(change);
+                                }
+                                Ok(())
+                            })?;
+                        if let Some(changes) = &mut json_changes {
+                            changes.finish()?;
+                        }
+                        diff.changes = text_changes;
+                        let changed = prepared.is_some();
+                        if let Some(prepared) = prepared {
+                            prepared_rewrites.insert(file_path, prepared);
+                        }
+                        Ok((diff, changed, json_changes))
+                    })()
+                } else if json {
                     let mut changes =
                         JsonChanges::new().context("Failed to buffer JSON changes")?;
                     sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))
@@ -336,6 +360,12 @@ fn execute_command(
             writeln!(prompt_output, "Operation cancelled.")?;
             return Ok(ExitCode::SUCCESS);
         }
+        // Check the whole selection before any backup or rewrite.
+        for path in &files_to_apply {
+            if let Some(prepared) = prepared_rewrites.get_mut(path) {
+                prepared.verify(path)?;
+            }
+        }
     }
 
     let backup_id = if no_backup || files_to_apply.is_empty() {
@@ -350,7 +380,9 @@ fn execute_command(
     };
 
     for file_path in &files_to_apply {
-        if streaming_files.contains(file_path) {
+        if let Some(prepared) = prepared_rewrites.remove(file_path) {
+            prepared.apply(file_path)?;
+        } else if streaming_files.contains(file_path) {
             let sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)

@@ -8,9 +8,52 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+
+/// An interactive preview's source snapshot and the exact rewrite it displayed.
+pub struct PreparedRewrite {
+    original: File,
+    rewritten: NamedTempFile,
+}
+
+impl PreparedRewrite {
+    pub fn verify(&mut self, path: &Path) -> Result<()> {
+        self.original.rewind()?;
+        let mut original = BufReader::new(&self.original);
+        let mut current = BufReader::new(
+            File::open(path)
+                .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
+        );
+        loop {
+            let before = original.fill_buf()?;
+            let now = current.fill_buf()?;
+            let count = before.len().min(now.len());
+            if before[..count] != now[..count] || count == 0 && before.len() != now.len() {
+                anyhow::bail!("{} changed after preview. Run sedx again.", path.display());
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            original.consume(count);
+            current.consume(count);
+        }
+    }
+
+    pub fn apply(mut self, path: &Path) -> Result<()> {
+        self.verify(path)?;
+        persist_rewrite(self.rewritten, path)
+    }
+}
+
+fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
+    preserve_perms_after(path, || {
+        file.persist(path)
+            .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+        Ok(())
+    })
+}
 
 fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
     for command in commands {
@@ -135,6 +178,44 @@ impl StreamProcessor {
         self.process_streaming_internal(file_path, Some(&mut on_change))
     }
 
+    pub fn prepare_file_rewrite(
+        &mut self,
+        path: &Path,
+        mut on_change: impl FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let mut original = tempfile::tempfile_in(parent)?;
+        io::copy(&mut File::open(path)?, &mut original)?;
+        original.rewind()?;
+        let rewritten = NamedTempFile::new_in(parent)?;
+        self.sub_engine.validate_patterns(&self.commands)?;
+        let (diff, changed) =
+            self.compare_file_rewrite(path, &original, &rewritten, &mut on_change)?;
+        Ok((
+            diff,
+            changed.then_some(PreparedRewrite {
+                original,
+                rewritten,
+            }),
+        ))
+    }
+
+    fn compare_file_rewrite(
+        &mut self,
+        path: &Path,
+        input: impl io::Read + Seek,
+        rewritten: &NamedTempFile,
+        on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, bool)> {
+        let mut reader = BufReader::new(input);
+        let writer = BufWriter::new(rewritten.as_file());
+        let diff = self.process_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        reader.rewind()?;
+        let changed =
+            compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
+        Ok((diff, changed))
+    }
+
     fn process_streaming_internal(
         &mut self,
         file_path: &Path,
@@ -148,27 +229,18 @@ impl StreamProcessor {
             .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
         self.sub_engine.validate_patterns(&self.commands)?;
 
-        let mut reader = BufReader::new(input_file);
-        let writer = BufWriter::new(temp_file.as_file());
-        let source_name = file_path.to_string_lossy();
         if let Some(on_change) = on_change {
-            // The rewrite comparison supplies the diff for this preview.
-            let diff = self.process_stream(&mut reader, writer, &source_name, false)?;
-            reader.rewind()?;
-            let changed =
-                compare_rewrite_lines(reader, BufReader::new(temp_file.reopen()?), on_change)?;
-            return Ok((diff, changed));
+            return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
         }
 
-        let diff = self.process_reader_to_writer(&mut reader, writer, &source_name)?;
+        let diff = self.process_reader_to_writer(
+            BufReader::new(input_file),
+            BufWriter::new(temp_file.as_file()),
+            &file_path.to_string_lossy(),
+        )?;
 
         if !self.dry_run {
-            preserve_perms_after(file_path, || {
-                temp_file.persist(file_path).with_context(|| {
-                    format!("Failed to persist temp file to {}", file_path.display())
-                })?;
-                Ok(())
-            })?;
+            persist_rewrite(temp_file, file_path)?;
         }
 
         Ok((diff, false))
