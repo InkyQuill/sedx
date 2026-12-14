@@ -384,13 +384,12 @@ impl BackupManager {
         let seconds = days
             .checked_mul(86_400)
             .context("Backup retention in days is out of range")?;
-        let cutoff = now
-            .checked_sub(SignedDuration::from_secs(seconds))
-            .context("Backup retention cutoff is out of range")?;
+        // The retention period can reach back beyond the earliest representable timestamp.
+        let retention = SignedDuration::from_secs(seconds);
         let mut removed = 0;
 
         for backup in self.list_backups()? {
-            if backup.timestamp < cutoff {
+            if now.duration_since(backup.timestamp) > retention {
                 let backup_dir = self.backups_dir.join(&backup.id);
                 fs::remove_dir_all(&backup_dir).with_context(|| {
                     format!("Failed to remove old backup: {}", backup_dir.display())

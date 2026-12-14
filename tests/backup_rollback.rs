@@ -153,6 +153,25 @@ fn backup_prune_keep_days_removes_old_backups() {
 }
 
 #[test]
+fn backup_prune_keep_days_preserves_legacy_backup_for_large_retention() {
+    let home = TempDir::new().unwrap();
+    let metadata = include_str!("fixtures/backup-v1.2.0/operation.json");
+    let legacy: Value = serde_json::from_str(metadata).unwrap();
+    let legacy_dir = backups_dir(home.path()).join(legacy["id"].as_str().unwrap());
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let metadata_path = legacy_dir.join("operation.json");
+    std::fs::write(&metadata_path, metadata).unwrap();
+
+    sedx_isolated(home.path())
+        .args(["backup", "prune", "--keep-days", "5000000"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Pruned 0 backups."));
+
+    assert_eq!(read_file(&metadata_path), metadata);
+}
+
+#[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "input.txt", "legacy bar\n");
