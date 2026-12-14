@@ -1,7 +1,7 @@
 use crate::cli::RegexFlavor;
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use regex::Regex;
 use std::fs;
 use std::path::Path;
@@ -56,6 +56,64 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
             context.line_number >= *start && (context.line_number - *start).is_multiple_of(*step)
         }
     }
+}
+
+fn validate_address_pattern(address: &Address) -> Result<()> {
+    match address {
+        Address::Pattern(pattern) => {
+            Regex::new(pattern).with_context(|| format!("Invalid regex address /{pattern}/"))?;
+        }
+        Address::Negated(inner) | Address::Relative { base: inner, .. } => {
+            validate_address_pattern(inner)?;
+        }
+        Address::LineNumber(_) | Address::FirstLine | Address::LastLine | Address::Step { .. } => {}
+    }
+    Ok(())
+}
+
+fn validate_command_address_patterns(command: &Command) -> Result<()> {
+    let range = match command {
+        Command::Substitution { range, .. }
+        | Command::Group { range, .. }
+        | Command::Hold { range }
+        | Command::HoldAppend { range }
+        | Command::Get { range }
+        | Command::GetAppend { range }
+        | Command::Exchange { range }
+        | Command::Next { range }
+        | Command::NextAppend { range }
+        | Command::PrintFirstLine { range }
+        | Command::DeleteFirstLine { range }
+        | Command::Branch { range, .. }
+        | Command::Test { range, .. }
+        | Command::TestFalse { range, .. } => range.as_ref(),
+        Command::Delete { range } | Command::Print { range } | Command::Change { range, .. } => {
+            Some(range)
+        }
+        Command::Insert { address, .. } | Command::Append { address, .. } => {
+            return validate_address_pattern(address);
+        }
+        Command::Quit { address }
+        | Command::QuitWithoutPrint { address }
+        | Command::ReadFile { range: address, .. }
+        | Command::WriteFile { range: address, .. }
+        | Command::ReadLine { range: address, .. }
+        | Command::WriteFirstLine { range: address, .. }
+        | Command::PrintLineNumber { range: address }
+        | Command::PrintFilename { range: address }
+        | Command::ClearPatternSpace { range: address } => {
+            return address.as_ref().map_or(Ok(()), validate_address_pattern);
+        }
+        Command::Label { .. } => None,
+    };
+
+    if let Some((start, end)) = range {
+        validate_address_pattern(start)?;
+        if end != start {
+            validate_address_pattern(end)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -162,9 +220,10 @@ impl SubstitutionEngine {
         Self { regex_flavor }
     }
 
-    /// Validate substitutions before reading lines, including on empty input.
+    /// Validate address and substitution patterns before processing any file lines.
     pub fn validate_patterns(&self, commands: &[Command]) -> Result<()> {
         for command in commands {
+            validate_command_address_patterns(command)?;
             match command {
                 Command::Substitution { pattern, flags, .. } => {
                     compile_regex_with_context(pattern, self.regex_flavor, flags.case_insensitive)?;

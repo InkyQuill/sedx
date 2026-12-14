@@ -19,34 +19,64 @@ fn unparseable_expression_exits_nonzero_with_hint() {
 
 #[test]
 fn invalid_regex_in_streaming_file_exits_nonzero() {
-    assert_invalid_file_regex("--streaming", "éz\nbz\n");
+    assert_invalid_file_regex("--streaming", "éz\nbz\n", "s/[é/X/", "Regex Error");
 }
 
 #[test]
 fn invalid_regex_in_in_memory_file_exits_nonzero() {
-    assert_invalid_file_regex("--no-streaming", "éz\nbz\n");
+    assert_invalid_file_regex("--no-streaming", "éz\nbz\n", "s/[é/X/", "Regex Error");
 }
 
 #[test]
 fn invalid_regex_in_empty_streaming_file_exits_nonzero() {
-    assert_invalid_file_regex("--streaming", "");
+    assert_invalid_file_regex("--streaming", "", "s/[é/X/", "Regex Error");
 }
 
 #[test]
 fn invalid_regex_in_empty_in_memory_file_exits_nonzero() {
-    assert_invalid_file_regex("--no-streaming", "");
+    assert_invalid_file_regex("--no-streaming", "", "s/[é/X/", "Regex Error");
 }
 
-fn assert_invalid_file_regex(mode: &str, original: &str) {
+#[test]
+fn invalid_regex_address_in_streaming_file_exits_nonzero() {
+    assert_invalid_file_regex(
+        "--streaming",
+        "éz\nbz\n",
+        "/[é/s/z/X/",
+        "Invalid regex address",
+    );
+}
+
+#[test]
+fn invalid_regex_address_in_in_memory_file_exits_nonzero() {
+    assert_invalid_file_regex(
+        "--no-streaming",
+        "éz\nbz\n",
+        "/[é/s/z/X/",
+        "Invalid regex address",
+    );
+}
+
+#[test]
+fn invalid_regex_address_in_empty_streaming_file_exits_nonzero() {
+    assert_invalid_file_regex("--streaming", "", "/[é/s/z/X/", "Invalid regex address");
+}
+
+#[test]
+fn invalid_regex_address_in_empty_in_memory_file_exits_nonzero() {
+    assert_invalid_file_regex("--no-streaming", "", "/[é/s/z/X/", "Invalid regex address");
+}
+
+fn assert_invalid_file_regex(mode: &str, original: &str, expression: &str, diagnostic: &str) {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "input.txt", original);
 
     let result = sedx_isolated(home.path())
-        .args([mode, "--json", "s/[é/X/"])
+        .args([mode, "--json", expression])
         .arg(&file)
         .assert()
         .failure()
-        .stderr(predicate::str::contains("Regex Error"))
+        .stderr(predicate::str::contains(diagnostic))
         .stderr(predicate::str::contains("[é"));
 
     let json: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
