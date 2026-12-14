@@ -203,6 +203,7 @@ pub enum MixedRangeState {
     LookingForPattern,
     InRangeUntilLine { target_line: usize },
     InRangeUntilPattern { end_pattern: String },
+    Finished,
 }
 
 #[derive(Clone, PartialEq)]

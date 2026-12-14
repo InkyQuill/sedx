@@ -214,6 +214,7 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
     for (expression, expected_file, expected_prints) in [
         ("s/b/B/;p", "éz\nBz\n", &["éz", "Bz"][..]),
         ("/é/p", "éz\n", &["éz"][..]),
+        ("0p", "éz\n", &["éz"][..]),
         ("/b/,$p", "bz\n", &["bz"][..]),
         ("1,+1p", "éz\nbz\n", &["éz", "bz"][..]),
         ("2!p", "éz\n", &["éz"][..]),
@@ -282,6 +283,12 @@ fn streaming_quiet_print_keeps_command_ranges_independent() {
     let dir = home.path();
 
     for (expression, expected_file, expected_prints) in [
+        ("1,/b/p", "a\nb\n", &["a", "b"][..]),
+        (
+            "{1,/b/p;2,/d/p;}",
+            "a\nb\nb\nc\nd\n",
+            &["a", "b", "b", "c", "d"][..],
+        ),
         ("/c/,$p", "c\nd\ne\n", &["c", "d", "e"][..]),
         ("/z/,$p", "", &[][..]),
         ("2,+2p", "b\nc\nd\n", &["b", "c", "d"][..]),

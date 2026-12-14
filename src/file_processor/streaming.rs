@@ -1153,7 +1153,7 @@ impl StreamProcessor {
                 let end_re = Regex::new(end_pattern)
                     .with_context(|| format!("Invalid regex pattern: {}", end_pattern))?;
                 if end_re.is_match(line) {
-                    *state = MixedRangeState::LookingForPattern;
+                    *state = MixedRangeState::Finished;
                 }
                 true
             }
@@ -1224,7 +1224,7 @@ impl StreamProcessor {
         use Address::*;
 
         match (&range.0, &range.1) {
-            (start @ Negated(_), end) if start == end => {
+            (start @ (FirstLine | Negated(_)), end) if start == end => {
                 Ok(self.address_matches_current(start, line))
             }
             (Pattern(start_pat), Pattern(end_pat)) if start_pat == end_pat => {
