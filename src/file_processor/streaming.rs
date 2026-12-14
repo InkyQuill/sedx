@@ -33,6 +33,7 @@ pub struct StreamProcessor {
     sub_engine: SubstitutionEngine,
     // Suppress automatic output (-n flag)
     no_default_output: bool,
+    print_line_to_stdout: bool,
 }
 
 impl StreamProcessor {
@@ -50,6 +51,7 @@ impl StreamProcessor {
             dry_run: false,
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
+            print_line_to_stdout: true,
         }
     }
 
@@ -71,6 +73,11 @@ impl StreamProcessor {
 
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    pub fn with_print_line_to_stdout(mut self, enabled: bool) -> Self {
+        self.print_line_to_stdout = enabled;
         self
     }
 
@@ -767,7 +774,9 @@ impl StreamProcessor {
             }
 
             if print_line {
-                println!("{}", processed_line);
+                if self.print_line_to_stdout {
+                    println!("{}", processed_line);
+                }
                 printed_lines.push(processed_line.clone());
             }
 
