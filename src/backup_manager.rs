@@ -87,19 +87,32 @@ where
     // pruning. Sedx 1.2.0 treated those records as unreadable.
     static DATE_TIME: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\A(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])\z",
+            r"\A(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9}(?P<excess>[0-9]+)?)?(?P<offset>[Zz]|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9]| UTC)\z",
         )
         .expect("valid backup timestamp pattern")
     });
 
     let value = String::deserialize(deserializer)?;
     let value = value.trim();
-    if !DATE_TIME.is_match(value) {
+    let Some(parts) = DATE_TIME.captures(value) else {
         return Err(de::Error::custom(
             "expected a complete backup timestamp with seconds and a UTC offset",
         ));
+    };
+
+    // Sedx 1.2.0 accepted the UTC suffix and discarded fractional digits
+    // beyond nanosecond precision.
+    let excess = parts.name("excess");
+    let offset = &parts["offset"];
+    if excess.is_none() && offset != " UTC" {
+        return value.parse().map_err(de::Error::custom);
     }
-    value.parse().map_err(de::Error::custom)
+
+    let date_time_end = excess.map_or(value.len() - offset.len(), |digits| digits.start());
+    let offset = if offset == " UTC" { "Z" } else { offset };
+    format!("{}{offset}", &value[..date_time_end])
+        .parse()
+        .map_err(de::Error::custom)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

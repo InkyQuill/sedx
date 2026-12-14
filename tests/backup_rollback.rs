@@ -197,6 +197,57 @@ fn backup_prune_keep_days_preserves_legacy_backup_with_missing_seconds() {
 }
 
 #[test]
+fn legacy_backups_with_edited_timestamps_sort_and_restore() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input.txt", "legacy bar\n");
+    let fixture = include_str!("fixtures/backup-v1.2.0/operation.json");
+    let archive = include_bytes!("fixtures/backup-v1.2.0/input.txt.gz");
+
+    for (id, timestamp) in [
+        ("5-utc", "2020-01-01T00:00:00 UTC"),
+        ("4-earlier", "2020-01-01T00:00:00.123456788Z"),
+        ("2-fraction", "2020-01-01T00:00:00.1234567890Z"),
+        ("3-same", "2020-01-01T00:00:00.123456789Z"),
+        ("6-truncated", "2020-01-01T00:00:00.1234567899Z"),
+        ("1-later", "2020-01-01T00:00:00.123456790Z"),
+    ] {
+        let dir = backups_dir(home.path()).join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("input.txt.gz");
+        std::fs::write(&payload, archive).unwrap();
+        let mut metadata: Value = serde_json::from_str(fixture).unwrap();
+        metadata["id"] = Value::from(id);
+        metadata["timestamp"] = Value::from(timestamp);
+        metadata["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+        metadata["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
+        std::fs::write(dir.join("operation.json"), metadata.to_string()).unwrap();
+    }
+
+    sedx_isolated(home.path())
+        .args(["backup", "list"])
+        .assert()
+        .success()
+        .stdout("5-utc\n4-earlier\n2-fraction\n3-same\n6-truncated\n1-later\n");
+
+    for (id, canonical) in [
+        ("5-utc", "2020-01-01T00:00:00Z"),
+        ("2-fraction", "2020-01-01T00:00:00.123456789Z"),
+    ] {
+        sedx_isolated(home.path())
+            .args(["backup", "show", id])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(canonical));
+        std::fs::write(&file, b"legacy bar\n").unwrap();
+        sedx_isolated(home.path())
+            .args(["backup", "restore", id])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
+    }
+}
+
+#[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "input.txt", "legacy bar\n");
