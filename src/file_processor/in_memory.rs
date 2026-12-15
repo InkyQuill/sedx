@@ -485,7 +485,8 @@ impl FileProcessor {
             writer.write_all(new_text.as_bytes())?;
             return Ok((report, None));
         }
-        if effects.preserves_input(self.no_default_output, preview_selection) {
+        let preserve_input = effects.preserves_input(self.no_default_output);
+        if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
         preserve_file_ending(
@@ -508,7 +509,8 @@ impl FileProcessor {
             .map(|line| (line.line_number, line.content, line.change_type))
             .collect();
 
-        let rewrite = (content != new_text).then_some((content, new_text));
+        let rewrite = (!preserve_input && !preview_selection && content != new_text)
+            .then_some((content, new_text));
         Ok((report, rewrite))
     }
 
@@ -526,7 +528,7 @@ impl FileProcessor {
             effects.quit_added_lf && !self.no_default_output,
         );
         if !self.dry_run
-            && !effects.preserves_input(self.no_default_output, false)
+            && !effects.preserves_input(self.no_default_output)
             && content != new_content
         {
             path_policy::open_output(file_path, false)?
@@ -1135,7 +1137,6 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::Append { text, .. } => {
-                ranges.effects.edited = true;
                 state.appended_after.push(text.clone());
                 Ok(CycleResult::Continue)
             }
@@ -1319,6 +1320,7 @@ impl FileProcessor {
         ranges: &mut CommandRanges,
         output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
+        ranges.effects.input_read = true;
         ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
         if !self.no_default_output {
             output_kinds.push(CycleOutput::Default(
@@ -1358,6 +1360,7 @@ impl FileProcessor {
         ranges: &mut CommandRanges,
         output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
+        ranges.effects.input_read = true;
         if let Some(next) = state.line_iter.read_next() {
             output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
             state.output_lines.append(&mut state.appended_after);

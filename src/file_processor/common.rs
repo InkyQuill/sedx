@@ -417,15 +417,20 @@ pub(super) struct FileEffects {
     pub edited: bool,
     pub selected: bool,
     pub metadata: bool,
+    pub input_read: bool,
     pub quit: bool,
     pub quit_added_lf: bool,
 }
 
 impl FileEffects {
-    pub fn preserves_input(self, quiet: bool, preview_selection: bool) -> bool {
-        !self.edited
-            && !(quiet && self.selected)
-            && ((quiet && self.metadata) || (self.quit && !preview_selection))
+    pub fn preserves_input(self, quiet: bool) -> bool {
+        !self.edited && !(quiet && self.selected) && (self.quit || quiet && self.metadata)
+    }
+
+    pub fn reports_selection(self, preview_selection: bool) -> bool {
+        // Metadata alone has no selection. Explicit input reads still report
+        // the physical lines that quiet mode suppresses.
+        preview_selection && (!self.metadata || self.input_read)
     }
 }
 

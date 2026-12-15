@@ -135,6 +135,9 @@ struct Case {
     quiet: bool,
     gnu: Observation,
     file: Bytes,
+    // SedX keeps positional files intact when quit discards all pending edits.
+    #[serde(default)]
+    preserves_input: bool,
     #[serde(default)]
     printed: Vec<String>,
     sedx_error: Option<String>,
@@ -413,7 +416,7 @@ fn compatibility_matrix() {
     for case in &cases {
         assert!(ids.insert(&case.id), "duplicate case {}", case.id);
         let context = case.context();
-        let expected_file = if case.gnu.status != 0 {
+        let expected_file = if case.gnu.status != 0 || case.preserves_input {
             Some(&case.input)
         } else if case.printed.is_empty() {
             Some(&case.gnu.stdout)
@@ -816,7 +819,7 @@ fn queued_append_reports_the_separator_written_before_it() {
         changes.push(json!({"line_number": 2, "change_type": "added",
                             "content": "M", "old_content": null}));
         text.push_str("L2: + M\n");
-        for script in [r"1a\M", r"1a\M;n", r"1a\M;N", r"1a\M;N;q"] {
+        for script in [r"1a\M", r"1a\M;n", r"1a\M;N", r"1a\M;N;q", r"1a\M;1q"] {
             check_record_reports(
                 script,
                 false,
@@ -854,7 +857,7 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
     // file mode q only stops execution, so there is no file change to report.
     for mode in ["--streaming", "--no-streaming"] {
         for dialect in ["-B", "-E"] {
-            for input in ["a", "a\r", "a\n", "a\r\n", "a\nb", "a\r\nb"] {
+            for input in ["a", "a\r", "a\n", "a\r\n", "a\nb", "a\r\nb", "a\r\nb\n"] {
                 for (script, printed, read_only) in [
                     ("q", vec![], true),
                     ("1{q;}", vec![], true),
@@ -866,6 +869,8 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                     ("s/a/A/;s/A/a/;q", vec![], false),
                     ("h;q", vec![], false),
                     ("Q;d", vec![], false),
+                    (r"1a\M;1Q", vec![], false),
+                    (r"1{1a\M;Q;}", vec![], false),
                     ("1{q;};1d", vec![], false),
                     (
                         "=;p;q;1d",
@@ -883,7 +888,7 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                         .stdout;
                         assert_eq!(
                             stdout,
-                            if script.starts_with('Q') {
+                            if script.contains('Q') {
                                 Vec::new()
                             } else {
                                 format!("{}\n", input.split('\n').next().unwrap()).into_bytes()
@@ -950,13 +955,21 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
 fn quiet_metadata_is_separate_from_file_selection() {
     for mode in ["--streaming", "--no-streaming"] {
         for dialect in ["-B", "-E"] {
-            for (script, input, printed, selected) in [
-                ("=", "a\r", vec!["1"], None),
-                ("2=", "a\r", vec![], None),
-                ("1=", "a\r\nb", vec!["1"], None),
-                ("1{=;}", "a\r\nb", vec!["1"], None),
-                ("=;1q", "a\r\nb", vec!["1"], None),
-                ("=;2p", "a\r\nb", vec!["1", "2", "b"], Some("b")),
+            for (script, input, printed, selected, suppressed) in [
+                ("=", "a\r", vec!["1"], None, 0),
+                ("2=", "a\r", vec![], None, 0),
+                ("1=", "a\r\nb", vec!["1"], None, 0),
+                ("1{=;}", "a\r\nb", vec!["1"], None, 0),
+                ("=;1q", "a\r\nb", vec!["1"], None, 0),
+                ("q", "a\r\nb", vec![], None, 2),
+                ("1{q;}", "a\r\nb", vec![], None, 2),
+                ("1Q", "a\r\nb", vec![], None, 2),
+                ("n;=", "a\r\nb", vec!["2"], None, 2),
+                ("N;=", "a\r\nb", vec!["2"], None, 2),
+                ("1{n;=;q;}", "a\nb\na", vec!["2"], None, 3),
+                ("1{N;=;Q;}", "a\nb\na", vec!["2"], None, 3),
+                ("1{=;9n;}", "a\r\nb", vec!["1"], None, 0),
+                ("=;2p", "a\r\nb", vec!["1", "2", "b"], Some("b"), 1),
             ] {
                 let dir = tempdir().unwrap();
                 let args = [mode, dialect, "-n", "--no-context", "-e", script];
@@ -976,16 +989,35 @@ fn quiet_metadata_is_separate_from_file_selection() {
                     let file = &report["files"][0];
                     assert_eq!(file["is_streaming"], mode == "--streaming");
                     assert_eq!(file["printed_lines"], json!(printed));
-                    assert_eq!(file["summary"]["total"], usize::from(selected.is_some()));
-                    let changes = match selected {
-                        Some(_) => json!([{"line_number": 1, "change_type": "deleted",
-                            "content": "a\r", "old_content": null}]),
-                        None => json!([]),
-                    };
-                    assert_eq!(file["changes"], changes, "{mode} {script}");
+                    assert_eq!(file["summary"]["total"], suppressed);
+                    let changes: Vec<_> = input
+                        .split('\n')
+                        .take(suppressed)
+                        .enumerate()
+                        .map(|(index, content)| {
+                            json!({
+                                "line_number": index + 1, "change_type": "deleted",
+                                "content": content, "old_content": null
+                            })
+                        })
+                        .collect();
+                    assert_eq!(file["changes"], json!(changes), "{mode} {script}");
                 }
                 let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
-                assert_eq!(text.contains("L1: - "), selected.is_some(), "{text:?}");
+                let deletions: Vec<_> = text
+                    .split('\n')
+                    .filter(|line| line.starts_with('L') && line.contains(": - "))
+                    .collect();
+                let expected: Vec<_> = input
+                    .split('\n')
+                    .take(suppressed)
+                    .enumerate()
+                    .map(|(index, content)| format!("L{}: - {content}", index + 1))
+                    .collect();
+                assert_eq!(deletions, expected, "{mode} {script}: {text:?}");
+                for line in printed {
+                    assert!(text.split('\n').any(|entry| entry == line), "{text:?}");
+                }
                 assert_eq!(
                     fs::read(dir.path().join("preview")).unwrap(),
                     input.as_bytes()

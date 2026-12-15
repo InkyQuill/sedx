@@ -326,8 +326,8 @@ fn execute_command(
                 })()
             } else {
                 sp.with_read_only_selection_preview()
-                    .process_streaming_forced(file_path)
-                    .map(|diff| (diff, false, None))
+                    .preview_file_rewrite(file_path)
+                    .map(|(diff, _)| (diff, false, None))
             }
         } else {
             let mut fp =
@@ -387,7 +387,7 @@ fn execute_command(
                     io::copy(&mut output.take(length), &mut io::stdout().lock())?;
                     println!();
                 }
-                if (dry_run || interactive) && can_rewrite && !diff.changes.is_empty() {
+                if (dry_run || interactive) && report_changes && !diff.changes.is_empty() {
                     for line in &diff.printed_lines {
                         println!("{line}");
                     }

@@ -189,11 +189,13 @@ fn write_appended_lines(
     writer: &mut OutputWriter<impl Write>,
     changes: &mut Vec<LineChange>,
     appended_after: &mut Vec<&str>,
+    effects: &mut FileEffects,
 ) -> Result<()> {
     for text in appended_after.drain(..) {
         writer
             .emit_added(text, changes)
             .context("Failed to write appended text")?;
+        effects.edited = true;
     }
     Ok(())
 }
@@ -364,6 +366,7 @@ impl StreamProcessor {
         self
     }
 
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
         self.process_streaming_internal(file_path, None)
             .map(|(diff, _)| diff)
@@ -442,9 +445,8 @@ impl StreamProcessor {
         let edits = self.pattern_edits.take();
         let changes = self.change_records.take();
         let mut diff = result?;
-        if self
-            .effects
-            .preserves_input(self.no_default_output, self.preview_selection)
+        let preserve_input = self.effects.preserves_input(self.no_default_output);
+        if preserve_input && !self.effects.reports_selection(self.preview_selection)
             || self.preserve_filename_only_input
                 && !contains_input_read(&self.commands)
                 && rewritten.as_file().metadata()?.len() == 0
@@ -483,7 +485,7 @@ impl StreamProcessor {
             diff.changes.clear();
             compare_rewrite_lines(reader, output, edit_records, Some(on_change))?;
         }
-        Ok((diff, true))
+        Ok((diff, !preserve_input && !self.preview_selection))
     }
 
     fn process_streaming_internal(
@@ -509,10 +511,7 @@ impl StreamProcessor {
             self.process_reader_to_writer(&mut reader, writer, &source_name)
         }?;
 
-        if self
-            .effects
-            .preserves_input(self.no_default_output, self.preview_selection)
-        {
+        if self.effects.preserves_input(self.no_default_output) {
             diff.changes.clear();
             return Ok((diff, false));
         }
@@ -781,7 +780,6 @@ impl StreamProcessor {
                     Command::Append { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
-                        self.effects.edited = true;
                         appended_after.push(text.as_str());
                     }
                     Command::Change { text, range } => {
@@ -877,6 +875,7 @@ impl StreamProcessor {
                                     .emit(&processed_line, pattern_terminated)
                                     .with_context(|| "Failed to write next output line")?;
                             }
+                            self.effects.input_read = true;
                             match lines.next() {
                                 Some(next_result) => {
                                     let next_line = next_result.with_context(|| {
@@ -920,6 +919,7 @@ impl StreamProcessor {
                                         &mut writer,
                                         &mut changes,
                                         &mut appended_after,
+                                        &mut self.effects,
                                     )?;
                                     pattern_output_line = None;
                                     output_start = writer.next_line;
@@ -942,6 +942,7 @@ impl StreamProcessor {
                             )?,
                         };
                         if should_apply {
+                            self.effects.input_read = true;
                             match lines.next() {
                                 Some(next_result) => {
                                     let next_line = next_result.with_context(|| {
@@ -954,6 +955,7 @@ impl StreamProcessor {
                                         &mut writer,
                                         &mut changes,
                                         &mut appended_after,
+                                        &mut self.effects,
                                     )?;
                                     current_original_line.push('\n');
                                     let next_content = source_line_content(&next_line);
@@ -1213,7 +1215,12 @@ impl StreamProcessor {
                     report_replacement_source,
                 )?;
             }
-            write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
+            write_appended_lines(
+                &mut writer,
+                &mut changes,
+                &mut appended_after,
+                &mut self.effects,
+            )?;
 
             if should_quit_after_line {
                 if flush_on_quit && writer.pending_lf {
@@ -1235,11 +1242,7 @@ impl StreamProcessor {
                         },
                     )?;
                 }
-                if collect_changes
-                    && !self
-                        .effects
-                        .preserves_input(self.no_default_output, self.preview_selection)
-                {
+                if collect_changes && !self.effects.preserves_input(self.no_default_output) {
                     self.flush_buffer_to_changes(&mut changes);
                     for remaining in lines.by_ref() {
                         let original = remaining
