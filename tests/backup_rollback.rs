@@ -68,6 +68,96 @@ fn rollback_restores_exact_original_bytes() {
 }
 
 #[test]
+fn script_outputs_protect_inputs_during_preview_and_backup() {
+    let original = "1\n2\n3\n";
+    let later_text = "4\n5\n";
+    let edited = "X\n2\n3\n";
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for destination in ["input", "./input", "later", "alias"] {
+                for (selection, write) in [("6", "w"), ("6,7", "W")] {
+                    let home = TempDir::new().unwrap();
+                    let dir = home.path();
+                    let input = write_file(dir, "input", original);
+                    let later = write_file(dir, "later", later_text);
+                    let alias = dir.join("alias");
+                    std::fs::hard_link(&input, &alias).unwrap();
+                    let unused = format!("{selection}{write} {destination}");
+                    let selected = format!("1{{{write} {destination}\n}}");
+                    let command = |script: &str| {
+                        let mut cmd = sedx_isolated(dir);
+                        cmd.current_dir(dir)
+                            .args([mode, dialect, "--json", "-e", script]);
+                        cmd
+                    };
+                    let mut files = vec!["input"];
+                    if destination == "later" {
+                        files.push("later");
+                    }
+                    let pristine = || {
+                        assert_eq!(read_file(&input), original);
+                        assert_eq!(read_file(&alias), original);
+                        assert_eq!(read_file(&later), later_text);
+                    };
+                    command(&selected)
+                        .arg("--dry-run")
+                        .args(&files)
+                        .assert()
+                        .success();
+                    pristine();
+                    command(&selected)
+                        .args(["-e", "s/1/X/"])
+                        .args(&files)
+                        .assert()
+                        .failure()
+                        .stderr(predicate::str::contains(
+                            "Script output refers to an input file",
+                        ));
+                    pristine();
+
+                    let unchanged = command(&unused).args(&files).assert().success();
+                    let report: Value =
+                        serde_json::from_slice(&unchanged.get_output().stdout).unwrap();
+                    for file in report["files"].as_array().unwrap() {
+                        assert_eq!(file["changes"], serde_json::json!([]));
+                        assert_eq!(file["is_streaming"], false);
+                    }
+                    pristine();
+                    command(&unused)
+                        .args(["--interactive", "-e", "s/1/X/"])
+                        .args(&files)
+                        .write_stdin("n\n")
+                        .assert()
+                        .success()
+                        .stderr(predicate::str::contains("Operation cancelled"));
+                    pristine();
+                    assert!(!backups_dir(dir).exists());
+
+                    let applied = command(&unused)
+                        .args(["--interactive", "-e", "s/1/X/"])
+                        .args(&files)
+                        .write_stdin("y\n")
+                        .assert()
+                        .success();
+                    let report: Value =
+                        serde_json::from_slice(&applied.get_output().stdout).unwrap();
+                    assert_eq!(report["files"][0]["changes"][0]["line_number"], 1);
+                    assert_eq!(read_file(&input), edited);
+                    assert_eq!(read_file(&alias), edited);
+                    assert_eq!(read_file(&later), later_text);
+                    sedx_isolated(dir)
+                        .args(["rollback", &newest_backup_id(dir)])
+                        .assert()
+                        .success();
+                    assert_eq!(read_file(&input), original);
+                    assert_eq!(read_file(&later), later_text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rollback_ignores_abandoned_staging_directory() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "a", "foo\r\n");

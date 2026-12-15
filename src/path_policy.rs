@@ -132,12 +132,47 @@ pub(crate) fn open_input(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn open_output(path: &Path, create: bool) -> Result<File> {
+    let file = open_untruncated_output(path, create)?;
+    truncate_output(&file, path)?;
+    Ok(file)
+}
+
+pub(crate) fn open_untruncated_output(path: &Path, create: bool) -> Result<File> {
     validate_operand(path)?;
-    let file = open_checked(path, OpenOptions::new().write(true).create(create))?;
+    open_checked(path, OpenOptions::new().write(true).create(create))
+}
+
+pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
     // Verify the opened object before truncating, including on Windows.
     file.set_len(0)
-        .with_context(|| format!("Cannot truncate {}", path.display()))?;
-    Ok(file)
+        .with_context(|| format!("Cannot truncate {}", path.display()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FileIdentity(u64, u64);
+
+impl FileIdentity {
+    #[cfg(unix)]
+    pub(crate) fn of(file: &File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        Ok(Self(metadata.dev(), metadata.ino()))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn of(file: &File) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The borrowed handle and the writable information buffer are valid for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("Cannot identify file");
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok(Self(u64::from(info.dwVolumeSerialNumber), index))
+    }
 }
 
 fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File> {

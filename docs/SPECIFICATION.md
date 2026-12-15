@@ -53,7 +53,7 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
 
-`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Only explicit `--dry-run` suppresses auxiliary writes during preview. Backups cover positional input files.
+`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Separate auxiliary outputs are prepared even when the script selects no lines. An output that refers to a positional input, including through a hard link, is left intact. If the script selects a write to that destination, applying the script fails before editing the inputs. Explicit `--dry-run` suppresses auxiliary writes. Backups cover positional input files.
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 

@@ -8,9 +8,10 @@ use crate::file_processor::common::{
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Iterator for input lines with lookahead support
@@ -397,10 +398,40 @@ fn render_records(records: &[Emission]) -> Result<String> {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct WriteOutputs(Arc<Mutex<HashMap<String, WriteOutput>>>);
+pub(crate) struct WriteOutputs {
+    outputs: Arc<Mutex<HashMap<String, WriteOutput>>>,
+    inputs: Arc<HashSet<path_policy::FileIdentity>>,
+}
+
+impl WriteOutputs {
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn for_files(commands: &[Command], paths: &[PathBuf]) -> Result<Self> {
+        let mut entries = Vec::new();
+        flatten_commands(commands, &mut entries);
+        let mut outputs = Self::default();
+        if entries.iter().any(|(cmd, _)| {
+            matches!(
+                cmd,
+                Command::WriteFile { .. } | Command::WriteFirstLine { .. }
+            )
+        }) {
+            let mut inputs = HashSet::new();
+            for path in paths {
+                if path_policy::validate_operand(path)?.is_some() {
+                    inputs.insert(path_policy::FileIdentity::of(&path_policy::open_input(
+                        path,
+                    )?)?);
+                }
+            }
+            outputs.inputs = Arc::new(inputs);
+        }
+        Ok(outputs)
+    }
+}
 
 struct WriteOutput {
-    writer: BufWriter<std::fs::File>,
+    identity: path_policy::FileIdentity,
+    writer: BufWriter<File>,
     pending_lf: bool,
 }
 
@@ -521,15 +552,16 @@ impl FileProcessor {
         read_only_output: Option<&mut dyn Write>,
         preview_selection: bool,
     ) -> Result<(FileDiff, Option<RewriteBytes>)> {
+        let input = path_policy::open_input(file_path)?;
         let content = self
-            .read_input(path_policy::open_input(file_path)?)
+            .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
         let (output, effects) = self.apply_source(
             &content,
-            Some(&filename),
+            Some((file_path, &input)),
             read_only_output.is_none().then_some(&mut edits),
         )?;
         let mut report = FileDiff {
@@ -578,12 +610,12 @@ impl FileProcessor {
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
+        let input = path_policy::open_input(file_path)?;
         let content = self
-            .read_input(path_policy::open_input(file_path)?)
+            .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
-        let (result, effects) =
-            self.apply_source(&content, Some(&file_path.to_string_lossy()), None)?;
+        let (result, effects) = self.apply_source(&content, Some((file_path, &input)), None)?;
         let mut new_content = render_records(&result)?;
         preserve_file_ending(
             &content,
@@ -634,7 +666,7 @@ impl FileProcessor {
     fn apply_source(
         &mut self,
         content: &str,
-        filename: Option<&str>,
+        input: Option<(&Path, &File)>,
         edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
         let (lines, endings) = content
@@ -648,7 +680,7 @@ impl FileProcessor {
                 endings,
                 current: 0,
             },
-            filename,
+            input,
             edits,
         )
     }
@@ -656,7 +688,7 @@ impl FileProcessor {
     fn apply_cycles(
         &mut self,
         lines: LineIterator,
-        filename: Option<&str>,
+        input: Option<(&Path, &File)>,
         mut edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
         path_policy::validate_script(&self.commands)?;
@@ -665,20 +697,49 @@ impl FileProcessor {
         let commands = self.commands.clone();
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
+        let mut input_outputs = HashSet::new();
         if !self.dry_run {
-            let mut outputs = self.write_outputs.0.lock().expect("script outputs lock");
+            let mut outputs = self
+                .write_outputs
+                .outputs
+                .lock()
+                .expect("script outputs lock");
+            let mut current_input = None;
             for (cmd, _) in &entries {
                 if let Command::WriteFile { filename, .. }
                 | Command::WriteFirstLine { filename, .. } = cmd
-                    && let Entry::Vacant(entry) = outputs.entry(filename.clone())
                 {
-                    entry.insert(WriteOutput {
-                        writer: BufWriter::new(path_policy::open_output(
-                            Path::new(filename),
-                            true,
-                        )?),
-                        pending_lf: false,
-                    });
+                    if current_input.is_none()
+                        && let Some((_, file)) = input
+                    {
+                        current_input = Some(path_policy::FileIdentity::of(file)?);
+                    }
+                    let is_input = |identity| {
+                        current_input == Some(identity)
+                            || self.write_outputs.inputs.contains(&identity)
+                    };
+                    match outputs.entry(filename.clone()) {
+                        Entry::Occupied(entry) => {
+                            if is_input(entry.get().identity) {
+                                input_outputs.insert(filename.as_str());
+                            }
+                        }
+                        Entry::Vacant(entry) => {
+                            let path = Path::new(filename);
+                            let file = path_policy::open_untruncated_output(path, true)?;
+                            let identity = path_policy::FileIdentity::of(&file)?;
+                            if is_input(identity) {
+                                input_outputs.insert(filename.as_str());
+                                continue;
+                            }
+                            path_policy::truncate_output(&file, path)?;
+                            entry.insert(WriteOutput {
+                                identity,
+                                writer: BufWriter::new(file),
+                                pending_lf: false,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -692,13 +753,14 @@ impl FileProcessor {
                 _ => None,
             })
             .collect();
+        let filename = input.map(|(path, _)| path.to_string_lossy());
         let mut state = CycleState::new(
             self.hold_space.clone(),
             Vec::new(),
             if self.sub_engine.byte_mode() {
-                sed_regex::store(filename.unwrap_or("(stdin)").as_bytes())
+                sed_regex::store(filename.as_deref().unwrap_or("(stdin)").as_bytes())
             } else {
-                filename.unwrap_or("(stdin)").to_owned()
+                filename.as_deref().unwrap_or("(stdin)").to_owned()
             },
         );
         state.line_iter = lines;
@@ -778,6 +840,12 @@ impl FileProcessor {
                             }
                         }
                         CycleResult::Continue
+                    }
+                    Command::WriteFile { filename, .. }
+                    | Command::WriteFirstLine { filename, .. }
+                        if input_outputs.contains(filename.as_str()) =>
+                    {
+                        anyhow::bail!("Script output refers to an input file: {filename}");
                     }
                     _ => self.apply_command_to_cycle(
                         cmd,
@@ -1203,7 +1271,11 @@ impl FileProcessor {
                 } else {
                     record.text.as_bytes()
                 };
-                let mut outputs = self.write_outputs.0.lock().expect("script outputs lock");
+                let mut outputs = self
+                    .write_outputs
+                    .outputs
+                    .lock()
+                    .expect("script outputs lock");
                 let output = outputs.get_mut(filename).expect("prepared script output");
                 write_record(
                     &mut output.writer,
