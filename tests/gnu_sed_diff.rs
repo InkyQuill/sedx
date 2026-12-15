@@ -1731,3 +1731,254 @@ fn invalid_utf8_survives_preview_edit_and_rollback() {
         assert_eq!(fs::read(&file).unwrap(), input);
     }
 }
+
+#[test]
+fn rejects_malformed_addresses_before_writing() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let file = dir.join("input");
+    let input = b"1\n2\n3\n";
+    fs::write(&file, input).unwrap();
+
+    for address in [
+        "0p",
+        "0,2p",
+        "0,0p",
+        "+1p",
+        "~2p",
+        "1,!p",
+        "1,,2p",
+        "1!,2p",
+        "1,2! !p",
+        "1,+-2p",
+        "1,-2p",
+        "1,\n2p",
+        "1,\u{b}2p",
+        "1,\u{a0}2p",
+        "1\u{b}p",
+        "1\u{a0}p",
+        "1,2q",
+    ] {
+        let script = format!("s/1/X/;{address}");
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let output = run(
+                    Command::new(program).args(dialect.gnu_flag()).args([
+                        "--sandbox",
+                        "-e",
+                        &script,
+                    ]),
+                    dir,
+                    "C",
+                    input,
+                )
+                .unwrap();
+                assert_eq!(output.status.code(), Some(1), "{script:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{script:?}: {output:?}");
+                assert!(!output.stderr.is_empty(), "{script:?}: {output:?}");
+            }
+            for mode in MODES {
+                let mut cmd = common::sedx_isolated(&dir.join("state"));
+                cmd.args([dialect.sedx_flag(), "-e", &script]);
+                if let Some(flag) = mode.flag() {
+                    cmd.args([flag, "--force", "--no-backup", "input"]);
+                }
+                let output = run(&mut cmd, dir, "C", input).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{script:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{script:?}: {output:?}");
+                assert!(!output.stderr.is_empty(), "{script:?}: {output:?}");
+                assert_eq!(fs::read(&file).unwrap(), input);
+            }
+        }
+    }
+}
+
+#[test]
+fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
+    let cases: Vec<Case> = serde_json::from_str(CORPUS).unwrap();
+    for mode in ["--streaming", "--no-streaming"] {
+        for (case_id, changed_lines) in [
+            ("range-14", &["4"][..]),
+            ("range-16", &["1", "2", "3", "4", "5", "6"][..]),
+        ] {
+            let case = cases.iter().find(|case| case.id == case_id).unwrap();
+            let dir = tempdir().unwrap();
+            let dir = dir.path();
+            let input = dir.join("input");
+            fs::write(&input, &case.input.0).unwrap();
+            let args = [
+                mode,
+                "--json",
+                "--no-context",
+                "-B",
+                "-e",
+                &case.gnu_script,
+                "input",
+            ];
+            let preview = contract_command(dir, &[&["--dry-run"][..], &args].concat());
+            assert_eq!(fs::read(&input).unwrap(), case.input.0);
+            let backups = dir.join("state/.sedx/backups");
+            assert!(!backups.exists());
+
+            let applied = contract_command(dir, &args);
+            let doc: Value = serde_json::from_slice(&applied.stdout).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&preview.stdout).unwrap(),
+                doc
+            );
+            let report = &doc["files"][0];
+            assert_eq!(report["is_streaming"], mode == "--streaming");
+            assert_eq!(report["printed_lines"], json!([]));
+            let changes = report["changes"].as_array().unwrap();
+            assert_eq!(changes.len(), 6);
+            for (index, change) in changes.iter().enumerate() {
+                let number = index + 1;
+                let original = number.to_string();
+                let expected = if changed_lines.contains(&original.as_str()) {
+                    json!({"line_number": number, "change_type": "modified", "content": "X", "old_content": original})
+                } else {
+                    json!({"line_number": number, "change_type": "deleted", "content": original, "old_content": null})
+                };
+                assert_eq!(*change, expected, "{mode} {case_id}");
+            }
+            assert_eq!(fs::read(&input).unwrap(), case.file.0);
+
+            let operations: Vec<_> = fs::read_dir(backups)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(operations.len(), 1);
+            let metadata: Value = serde_json::from_slice(
+                &fs::read(operations[0].path().join("operation.json")).unwrap(),
+            )
+            .unwrap();
+            contract_command(dir, &["rollback", metadata["id"].as_str().unwrap()]);
+            assert_eq!(fs::read(&input).unwrap(), case.input.0);
+        }
+    }
+}
+
+#[test]
+fn branch_to_a_nested_label_visits_the_inner_range_only() {
+    // At line 1 the jump enters the group below its address check. The
+    // equal numeric endpoints close on that visit and stay closed at line 4.
+    let script = "1b inside;4{:inside;1,1p;}";
+    let input = b"1\n2\n3\n4\n5\n6\n";
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let output = contract_command_with_input(dir, &["-B", "-n", "-e", script], input);
+    assert_eq!(output.stdout, b"1\n");
+    for flag in ["--no-streaming", "--streaming"] {
+        fs::write(dir.join("input"), input).unwrap();
+        let output = contract_command(
+            dir,
+            &[
+                flag,
+                "-B",
+                "-n",
+                "--force",
+                "--no-backup",
+                "--json",
+                "-e",
+                script,
+                "input",
+            ],
+        );
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["files"][0]["is_streaming"], false);
+        assert_eq!(doc["files"][0]["printed_lines"], json!(["1"]));
+        assert_eq!(fs::read(dir.join("input")).unwrap(), b"1\n");
+    }
+}
+
+#[test]
+fn ranged_file_write_and_read_have_one_effect_per_selected_visit() {
+    let input = b"1\n2\n3\n4\n5\n6\n";
+    let written = b"1\n2\n3\n4\n5\n";
+    let expected = [input.as_slice(), b"queued\n"].concat();
+    let script = "1~2,4{w side\n};6r queued";
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let side = dir.join("side");
+    fs::write(dir.join("queued"), b"queued\n").unwrap();
+
+    fs::write(&side, b"").unwrap();
+    let output = contract_command_with_input(dir, &["-B", "-e", script], input);
+    assert_eq!(output.stdout, expected);
+    assert_eq!(fs::read(&side).unwrap(), written);
+
+    for flag in ["--no-streaming", "--streaming"] {
+        fs::write(dir.join("input"), input).unwrap();
+        fs::write(&side, b"").unwrap();
+        let output = contract_command(
+            dir,
+            &[
+                flag,
+                "-B",
+                "--force",
+                "--no-backup",
+                "--json",
+                "-e",
+                script,
+                "input",
+            ],
+        );
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(doc["files"][0]["is_streaming"], false);
+        assert_eq!(fs::read(dir.join("input")).unwrap(), expected);
+        assert_eq!(fs::read(&side).unwrap(), written);
+        let read_back = contract_command_with_input(dir, &["-B", "-e", "0r side"], b"end\n");
+        assert_eq!(read_back.stdout, [written.as_slice(), b"end\n"].concat());
+    }
+}
+
+#[test]
+fn explicit_equal_numeric_range_closes_before_branch_reentry() {
+    // At the second visit to the print command, the input line number is
+    // still 1 and the pattern space has changed to ONE.
+    let dir = tempdir().unwrap();
+    for (script, expected) in [
+        (":again;1,1p;/^1$/{s/1/ONE/;b again;}", &b"1\n"[..]),
+        (":again;1p;/^1$/{s/1/ONE/;b again;}", &b"1\nONE\n"[..]),
+    ] {
+        let output =
+            contract_command_with_input(dir.path(), &["-B", "-n", "-e", script], b"1\n2\n");
+        assert_eq!(output.stdout, expected, "{script}");
+    }
+}
+
+#[test]
+fn open_range_resets_between_file_operands() {
+    let script = "/OPEN/,/CLOSE/c\\X";
+    let first = b"before\nOPEN\nitem\n";
+    let second = b"outside\nOPEN\nitem\nCLOSE\n";
+    for mode in ["--streaming", "--no-streaming"] {
+        let dir = tempdir().unwrap();
+        let dir = dir.path();
+        fs::write(dir.join("first"), first).unwrap();
+        fs::write(dir.join("second"), second).unwrap();
+
+        let output = contract_command(
+            dir,
+            &[
+                mode,
+                "-B",
+                "--force",
+                "--no-backup",
+                "--json",
+                "-e",
+                script,
+                "first",
+                "second",
+            ],
+        );
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        for file in doc["files"].as_array().unwrap() {
+            assert_eq!(file["is_streaming"], mode == "--streaming");
+            assert_eq!(file["printed_lines"], json!([]));
+        }
+        assert_eq!(fs::read(dir.join("first")).unwrap(), b"before\n");
+        assert_eq!(fs::read(dir.join("second")).unwrap(), b"outside\nX\n");
+    }
+}

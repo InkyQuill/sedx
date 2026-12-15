@@ -472,72 +472,77 @@ fn streaming_preference_falls_back_for_branches_and_file_io() {
 }
 
 #[test]
-fn stepped_change_uses_the_last_match_before_the_endpoint_or_eof() {
+fn stepped_change_emits_only_when_the_range_closes() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
+    // GNU sed 4.10, LC_ALL=C: each step can open a continuous range.
     let input = "1\n2\n3\n4\n5\n6\n7\n";
+    let deleted = "deleted";
+    let modified = "modified";
+    let ends_on_five = &[
+        (1, deleted),
+        (2, deleted),
+        (3, deleted),
+        (4, deleted),
+        (5, modified),
+        (7, modified),
+    ][..];
+    let ends_on_four = &[
+        (1, deleted),
+        (2, deleted),
+        (3, deleted),
+        (4, modified),
+        (5, modified),
+        (7, modified),
+    ][..];
+    let open_through_eof = (1..=7).map(|line| (line, deleted)).collect::<Vec<_>>();
     for (script, expected_edits, expected_output) in [
+        (r"1~2,5c\X", ends_on_five, "X\n6\nX\n"),
+        ("{ { 1~2,5c\\X\n} }", ends_on_five, "X\n6\nX\n"),
+        (r"1~2,4c\X", ends_on_four, "X\nX\n6\nX\n"),
+        ("{ { 1~2,4c\\X\n} }", ends_on_four, "X\nX\n6\nX\n"),
         (
-            r"1~2,5c\X",
-            &[(1, "deleted"), (3, "deleted"), (5, "modified")][..],
-            "2\n4\nX\n6\n7\n",
-        ),
-        (
-            "{ { 1~2,5c\\X\n} }",
-            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
-            "2\n4\nX\n6\n7\n",
-        ),
-        (
-            r"1~2,4c\X",
-            &[(1, "deleted"), (3, "modified")],
-            "2\nX\n4\n5\n6\n7\n",
-        ),
-        (
-            "{ { 1~2,4c\\X\n} }",
-            &[(1, "deleted"), (3, "modified")],
-            "2\nX\n4\n5\n6\n7\n",
-        ),
-        (r"2~5,6c\X", &[(2, "modified")], "1\nX\n3\n4\n5\n6\n7\n"),
-        (r"5~2,4c\X", &[], input),
-        (
-            r"1~2,10c\X",
+            r"2~5,6c\X",
             &[
-                (1, "deleted"),
-                (3, "deleted"),
-                (5, "deleted"),
-                (7, "modified"),
+                (2, deleted),
+                (3, deleted),
+                (4, deleted),
+                (5, deleted),
+                (6, modified),
+                (7, modified),
             ],
-            "2\n4\n6\nX\n",
+            "1\nX\nX\n",
         ),
         (
-            "{ { 2~2,10c\\X\n} }",
-            &[(2, "deleted"), (4, "deleted"), (6, "modified")],
-            "1\n3\n5\nX\n7\n",
+            r"5~2,4c\X",
+            &[(5, modified), (7, modified)],
+            "1\n2\n3\n4\nX\n6\nX\n",
         ),
+        (r"1~2,10c\X", open_through_eof.as_slice(), ""),
+        ("{ { 2~2,10c\\X\n} }", &open_through_eof[1..], "1\n"),
         (
             r"2~2,$c\X",
-            &[(2, "deleted"), (4, "deleted"), (6, "modified")],
-            "1\n3\n5\nX\n7\n",
+            &[
+                (2, deleted),
+                (3, deleted),
+                (4, deleted),
+                (5, deleted),
+                (6, deleted),
+                (7, modified),
+            ],
+            "1\nX\n",
         ),
-        (
-            "1,5{ 1~2,10c\\X\n}",
-            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
-            "2\n4\nX\n6\n7\n",
-        ),
-        (
-            "1,5{ 1~2,$c\\X\n}",
-            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
-            "2\n4\nX\n6\n7\n",
-        ),
+        ("1,5{ 1~2,10c\\X\n}", &open_through_eof[..5], "6\n7\n"),
+        ("1,5{ 1~2,$c\\X\n}", &open_through_eof[..5], "6\n7\n"),
         (
             "1,6{ 2,4{ 1~2,$c\\X\n} }; 6,7{ 1~2,$c\\Y\n}",
-            &[(3, "modified"), (7, "modified")],
-            "1\n2\nX\n4\n5\n6\nY\n",
+            &[(3, deleted), (4, deleted), (7, modified)],
+            "1\n2\n5\n6\nY\n",
         ),
         (
             "/^[135]$/{ 1~2,$c\\X\n}",
-            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
-            "2\n4\nX\n6\n7\n",
+            &[(1, deleted), (3, deleted), (5, deleted)],
+            "2\n4\n6\n7\n",
         ),
     ] {
         let file = write_file(dir, "input", input);
@@ -590,7 +595,7 @@ fn grouped_stepped_change_preserves_quiet_print_order() {
     assert_eq!(report["is_streaming"], true);
     assert_eq!(
         report["printed_lines"],
-        serde_json::json!(["1", "2", "2", "3", "4", "4", "5", "6", "6", "7", "7"])
+        serde_json::json!(["1", "2", "3", "4", "5", "6", "6", "7", "7"])
     );
     assert_eq!(read_file(&file), input);
 
@@ -599,11 +604,11 @@ fn grouped_stepped_change_preserves_quiet_print_order() {
         .arg(&file)
         .assert()
         .success();
-    assert_eq!(read_file(&file), "1\n2\n2\n3\n4\n4\n5\nX\n6\n6\n7\n7\n");
+    assert_eq!(read_file(&file), "1\n2\n3\n4\n5\n6\n6\n7\n7\n");
 }
 
 #[test]
-fn stepped_change_counts_an_unterminated_final_line_from_a_reader() {
+fn stepped_change_leaves_the_range_open_at_unterminated_eof() {
     let parser = Parser::new(RegexFlavor::PCRE);
     let commands = parser.parse(r"1~2,10c\X").unwrap();
     let mut processor = StreamProcessor::new(commands);
@@ -613,7 +618,7 @@ fn stepped_change_counts_an_unterminated_final_line_from_a_reader() {
         .process_reader_to_writer(&b"1\n2\n3"[..], &mut output, "reader")
         .unwrap();
 
-    assert_eq!(output, b"2\nX\n");
+    assert!(output.is_empty());
 }
 
 #[test]

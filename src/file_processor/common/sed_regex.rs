@@ -94,7 +94,7 @@ pub(super) struct Engine {
 #[derive(Clone, Default)]
 pub struct PreviousRegex(Arc<Mutex<History>>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct History {
     last: Option<Selected>,
     prepared_addresses: HashSet<AddressOccurrence>,
@@ -126,14 +126,6 @@ impl PreviousRegex {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    // Lookahead must leave incoming search and capture state intact.
-    pub(in crate::file_processor) fn scan<T>(previous: Self, scan: impl FnOnce() -> T) -> T {
-        let history = previous.lock().clone();
-        let result = scan();
-        *previous.lock() = history;
-        result
     }
 }
 
@@ -213,10 +205,6 @@ impl Engine {
             *self.previous.lock() = History::default();
         }
         state.error = None;
-    }
-
-    pub(super) fn previous_regex(&self) -> PreviousRegex {
-        self.previous.clone()
     }
 
     pub(super) fn check(&self) -> Result<()> {

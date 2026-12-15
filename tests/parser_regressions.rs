@@ -275,7 +275,7 @@ fn custom_delimiter_address_does_not_confuse_write_command_detection() {
 #[test]
 fn nested_groups_keep_command_order_and_semicolon_delimiters() {
     let print = Command::Print {
-        range: (Address::LineNumber(1), Address::LastLine),
+        range: (Address::Any, Address::Any),
     };
     assert_eq!(
         parse_sed_expression("{p;{s;foo;bar;;p};p};p").unwrap(),

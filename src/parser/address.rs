@@ -10,54 +10,73 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
     parse_range(addr_part, false)
 }
 
+enum ParsedAddress {
+    Single(Address),
+    Pair(Address, Address),
+}
+
 pub(super) fn parse_range(addr_part: &str, sed: bool) -> Result<Option<(Address, Address)>> {
-    let addr_part = addr_part.trim_start();
+    Ok(
+        parse_address_list(addr_part, sed, false)?.map(|address| match address {
+            ParsedAddress::Single(address) => (address.clone(), address),
+            ParsedAddress::Pair(start, end) if start == end => {
+                (start, Address::RangeEnd(Box::new(end)))
+            }
+            ParsedAddress::Pair(start, end) => (start, end),
+        }),
+    )
+}
+
+// The public command representation has single address fields for several
+// commands that GNU sed permits to take a pair.
+pub(super) fn parse_address_field(
+    input: &str,
+    sed: bool,
+    allow_zero: bool,
+) -> Result<Option<Address>> {
+    Ok(
+        parse_address_list(input, sed, allow_zero)?.map(|address| match address {
+            ParsedAddress::Single(address) => address,
+            ParsedAddress::Pair(start, end) => Address::Pair(Box::new(start), Box::new(end)),
+        }),
+    )
+}
+
+fn parse_address_list(
+    addr_part: &str,
+    sed: bool,
+    allow_zero: bool,
+) -> Result<Option<ParsedAddress>> {
+    let addr_part = addr_part.trim_start_matches(|c| address_space(c, sed));
 
     if addr_part.is_empty() {
         return Ok(None); // No address = applies to all lines
     }
 
     if let (_, Some(comma_pos)) = scan_prefix(addr_part, sed)? {
-        // Range: addr1,addr2
-        let start = &addr_part[..comma_pos];
-        let end = addr_part[comma_pos + 1..].trim_start();
-
-        // Chunk 8: Check if end has relative offset (+N or -N)
-        if end.starts_with('+') || end.starts_with('-') {
-            // Relative range: /pattern/,+5 or 10,+3
-            let start_addr = parse_address_for(start, sed)?;
-
-            // Parse the offset
-            let offset_str = end[1..].trim_end(); // Skip +/-
-            let offset: isize = offset_str.parse().map_err(|_| {
-                anyhow!(
-                    "{}",
-                    format_parse_error(
-                        end,
-                        None,
-                        &format!("invalid relative offset '{}'", end),
-                        Some("Relative offset format: start,+N or start,-N\nExample: /pattern/,+5  - 5 lines after pattern\n         10,-3       - 3 lines before line 10"),
-                    )
-                )
-            })?;
-
-            let end_addr = Address::Relative {
-                base: Box::new(start_addr.clone()),
-                offset,
-            };
-
-            return Ok(Some((start_addr, end_addr)));
+        let start = parse_address_with_pattern(&addr_part[..comma_pos], false, sed)?;
+        let end = addr_part[comma_pos + 1..].trim_start_matches(|c| address_space(c, sed));
+        if matches!(start, Address::Negated(_)) {
+            bail!("negation must follow the address range");
         }
-
-        // Normal range
-        let start_addr = parse_address_for(start, sed)?;
-        let end_addr = parse_address_with_pattern(end, true, sed)?;
-        return Ok(Some((start_addr, end_addr)));
+        if end.starts_with('!') {
+            bail!("missing second address before negation");
+        }
+        let end = parse_address_with_pattern(end, true, sed)?;
+        if matches!(start, Address::FirstLine) && unnegated(&end).pattern().is_none() {
+            bail!("line address 0 requires a regular expression as its second address");
+        }
+        return Ok(Some(ParsedAddress::Pair(start, end)));
     }
 
     // Single address
-    let addr = parse_address_for(addr_part, sed)?;
-    Ok(Some((addr.clone(), addr)))
+    let addr = parse_address_with_pattern(addr_part, false, sed)?;
+    if matches!(unnegated(&addr), Address::FirstLine)
+        && (!allow_zero || !matches!(addr, Address::FirstLine))
+    {
+        bail!("invalid usage of line address 0");
+    }
+    Ok(Some(ParsedAddress::Single(addr)))
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -66,12 +85,16 @@ pub fn parse_address(addr: &str) -> Result<Address> {
 }
 
 pub(super) fn parse_address_for(addr: &str, sed: bool) -> Result<Address> {
-    parse_address_with_pattern(addr, false, sed)
+    let address = parse_address_with_pattern(addr, false, sed)?;
+    if matches!(unnegated(&address), Address::FirstLine) {
+        bail!("invalid usage of line address 0");
+    }
+    Ok(address)
 }
 
 fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<Address> {
     // Trailing whitespace may be the closing delimiter of a pattern address.
-    let addr = addr.trim_start();
+    let addr = addr.trim_start_matches(|c| address_space(c, sed));
 
     // Empty address (not valid in our context)
     if addr.is_empty() {
@@ -84,7 +107,8 @@ fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<
         let source = &field[..close];
         let sed_source = super::unquote_field(source, delimiter, true);
         let suffix = &field[close + delimiter.len_utf8()..];
-        let rest = suffix.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, 'I' | 'M'));
+        let rest =
+            suffix.trim_start_matches(|c: char| address_space(c, sed) || matches!(c, 'I' | 'M'));
         let modifiers = suffix[..suffix.len() - rest.len()].trim();
         let address =
             if sed || !modifiers.is_empty() || delimiter.is_ascii() && source != sed_source {
@@ -103,26 +127,56 @@ fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<
             };
         (address, rest)
     } else {
-        let inner = addr.trim_end_matches(|ch: char| ch == '!' || ch.is_whitespace());
-        (parse_non_pattern_address(inner)?, &addr[inner.len()..])
+        let inner = addr.trim_end_matches(|ch: char| ch == '!' || address_space(ch, sed));
+        let address = if inner.is_empty() && addr.starts_with('!') {
+            Address::Any
+        } else {
+            parse_non_pattern_address(inner, range_end, sed)?
+        };
+        (address, &addr[inner.len()..])
     };
+    negate(address, suffix)
+}
+
+fn unnegated(mut address: &Address) -> &Address {
+    while let Address::Negated(inner) = address {
+        address = inner;
+    }
+    address
+}
+
+fn negate(address: Address, suffix: &str) -> Result<Address> {
     if !suffix.chars().all(|ch| ch == '!' || ch.is_whitespace()) {
         bail!(
             "unexpected trailing content after pattern address: {}",
             suffix.trim()
         );
     }
-    let count = suffix.matches('!').count();
-    if count > super::MAX_NESTING {
-        bail!("too many address negations");
+    match suffix.matches('!').count() {
+        0 => Ok(address),
+        1 => Ok(Address::Negated(Box::new(address))),
+        _ => bail!("multiple address negations"),
     }
-    Ok((0..count).fold(address, |inner, _| Address::Negated(Box::new(inner))))
 }
 
-fn parse_non_pattern_address(addr: &str) -> Result<Address> {
-    // Special address: 0 (for first-match substitution)
-    if addr == "0" {
-        return Ok(Address::FirstLine);
+fn parse_non_pattern_address(addr: &str, range_end: bool, sed: bool) -> Result<Address> {
+    if let Some(prefix @ ('+' | '~')) = addr.chars().next() {
+        let digits = addr[1..].trim_start_matches(|c| address_space(c, sed));
+        let step = if digits.is_empty() {
+            0
+        } else {
+            parse_sed_number(digits)?
+        };
+        if step == 0 {
+            return Ok(Address::Any);
+        }
+        if !range_end {
+            bail!("invalid relative address {addr:?}");
+        }
+        return Ok(match prefix {
+            '+' => Address::Offset(step),
+            _ => Address::NextMultiple(step),
+        });
     }
 
     // Special address: $ (last line)
@@ -132,52 +186,24 @@ fn parse_non_pattern_address(addr: &str) -> Result<Address> {
 
     // Chunk 8: Stepping address: 1~2 (every 2nd line starting from line 1)
     if let Some(tilde_pos) = addr.find('~') {
-        let start_str = &addr[..tilde_pos];
-        let step_str = &addr[tilde_pos + 1..];
+        let start_str = addr[..tilde_pos].trim_end_matches(|c| address_space(c, sed));
+        let step_str = addr[tilde_pos + 1..].trim_start_matches(|c| address_space(c, sed));
 
-        let start: usize = start_str.parse().map_err(|_| {
-            anyhow!(
-                "{}",
-                format_parse_error(
-                    addr,
-                    Some(tilde_pos),
-                    &format!("invalid step start '{}'", start_str),
-                    Some("Step format: start~step\nExample: 1~2  - every 2nd line starting from line 1\n         10~5 - every 5th line starting from line 10"),
-                )
-            )
-        })?;
-        let step: usize = step_str.parse().map_err(|_| {
-            anyhow!(
-                "{}",
-                format_parse_error(
-                    addr,
-                    Some(tilde_pos + 1),
-                    &format!("invalid step value '{}'", step_str),
-                    Some("Step format: start~step\nThe step value must be a positive integer.\nExample: 1~2 or 10~5"),
-                )
-            )
-        })?;
-
-        if step == 0 {
-            bail!(
-                "{}",
-                format_parse_error(
-                    addr,
-                    Some(tilde_pos + 1),
-                    "step value cannot be zero",
-                    Some(
-                        "Use a positive integer for the step value.\nExample: 1~1 (every line) or 1~2 (every other line)"
-                    ),
-                )
-            );
-        }
-
-        return Ok(Address::Step { start, step });
+        let start = parse_sed_number(start_str)?;
+        let step = if step_str.is_empty() {
+            0
+        } else {
+            parse_sed_number(step_str)?
+        };
+        return Ok(if step == 0 {
+            numeric_address(start, range_end)
+        } else {
+            Address::Step { start, step }
+        });
     }
 
-    // Line number
-    if let Ok(num) = addr.parse::<usize>() {
-        return Ok(Address::LineNumber(num));
+    if !addr.is_empty() && addr.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(numeric_address(parse_sed_number(addr)?, range_end));
     }
 
     // Pattern missing opening slash
@@ -206,6 +232,35 @@ fn parse_non_pattern_address(addr: &str) -> Result<Address> {
             ),
         )
     ))
+}
+
+fn numeric_address(number: usize, range_end: bool) -> Address {
+    match (number, range_end) {
+        (0, false) => Address::FirstLine,
+        _ => Address::LineNumber(number),
+    }
+}
+
+fn parse_sed_number(digits: &str) -> Result<usize> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid address number {digits:?}");
+    }
+    Ok(digits
+        .bytes()
+        .fold(0_usize, |number, digit| {
+            number
+                .saturating_mul(10)
+                .saturating_add(usize::from(digit - b'0'))
+        })
+        .min(isize::MAX as usize))
+}
+
+fn address_space(ch: char, sed: bool) -> bool {
+    if sed {
+        matches!(ch, ' ' | '\t')
+    } else {
+        ch.is_whitespace()
+    }
 }
 
 // Scan the address prefix and record its first structural comma.
@@ -237,12 +292,12 @@ pub(super) fn scan_prefix_with_modifiers(
             }
             pos = input.len()
                 - input[pos..]
-                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, 'I' | 'M'))
+                    .trim_start_matches(|c: char| address_space(c, sed) || matches!(c, 'I' | 'M'))
                     .len();
         } else if ch == '\\' {
             bail!("missing custom delimiter after backslash in pattern address");
-        } else if ch.is_ascii_digit() || ch.is_whitespace() || "$~!,+-".contains(ch) {
-            if ch == '!' && sed {
+        } else if ch.is_ascii_digit() || address_space(ch, sed) || "$~!,+-".contains(ch) {
+            if ch == '!' {
                 if negated {
                     bail!("multiple address negations");
                 }

@@ -2,7 +2,7 @@
 mod locale_regex;
 pub(crate) mod sed_regex;
 use crate::cli::RegexFlavor;
-use crate::command::{Address, AddressPattern, Command, SubstitutionFlags};
+use crate::command::{Address, AddressPattern, Command, CommandAddress, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -43,6 +43,10 @@ fn matches_address_with(
     match_pattern: &impl Fn(AddressPattern<'_>, &str) -> bool,
 ) -> bool {
     match address {
+        Address::Any => true,
+        Address::Offset(_) | Address::Pair(..) => false,
+        Address::RangeEnd(inner) => matches_address_with(inner, context, match_pattern),
+        Address::NextMultiple(step) => *step == 0 || context.line_number.is_multiple_of(*step),
         Address::LineNumber(n) => {
             if *n == 0 {
                 context.line_number == 0
@@ -64,16 +68,22 @@ fn matches_address_with(
                 Address::LineNumber(n) => *n as isize,
                 _ => context.line_number as isize,
             };
-            base_line + *offset == context.line_number as isize
+            base_line.saturating_add(*offset) == context.line_number as isize
         }
         Address::Step { start, step } => {
-            context.line_number >= *start && (context.line_number - *start).is_multiple_of(*step)
+            *step != 0
+                && context.line_number >= *start
+                && (context.line_number - *start).is_multiple_of(*step)
         }
     }
 }
 
 fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> Result<()> {
     match address {
+        Address::Pair(start, end) => {
+            validate_address_pattern(engine, start)?;
+            validate_address_pattern(engine, end)?;
+        }
         Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
             let pattern = address.pattern().expect("regex address");
             if engine.byte_mode() {
@@ -91,59 +101,31 @@ fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> R
                 engine.address_regex(pattern.source)?;
             }
         }
-        Address::Negated(inner) | Address::Relative { base: inner, .. } => {
+        Address::Negated(inner)
+        | Address::RangeEnd(inner)
+        | Address::Relative { base: inner, .. } => {
             validate_address_pattern(engine, inner)?;
         }
-        Address::LineNumber(_) | Address::FirstLine | Address::LastLine | Address::Step { .. } => {}
+        Address::LineNumber(_)
+        | Address::FirstLine
+        | Address::LastLine
+        | Address::Step { .. }
+        | Address::Any
+        | Address::Offset(_)
+        | Address::NextMultiple(_) => {}
     }
     Ok(())
 }
 
 fn validate_command_address_patterns(engine: &SubstitutionEngine, command: &Command) -> Result<()> {
-    let range = match command {
-        Command::Substitution { range, .. }
-        | Command::Group { range, .. }
-        | Command::Hold { range }
-        | Command::HoldAppend { range }
-        | Command::Get { range }
-        | Command::GetAppend { range }
-        | Command::Exchange { range }
-        | Command::Next { range }
-        | Command::NextAppend { range }
-        | Command::PrintFirstLine { range }
-        | Command::DeleteFirstLine { range }
-        | Command::Branch { range, .. }
-        | Command::Test { range, .. }
-        | Command::TestFalse { range, .. } => range.as_ref(),
-        Command::Delete { range } | Command::Print { range } | Command::Change { range, .. } => {
-            Some(range)
-        }
-        Command::Insert { address, .. } | Command::Append { address, .. } => {
-            return validate_address_pattern(engine, address);
-        }
-        Command::Quit { address }
-        | Command::QuitWithoutPrint { address }
-        | Command::ReadFile { range: address, .. }
-        | Command::WriteFile { range: address, .. }
-        | Command::ReadLine { range: address, .. }
-        | Command::WriteFirstLine { range: address, .. }
-        | Command::PrintLineNumber { range: address }
-        | Command::PrintFilename { range: address }
-        | Command::ClearPatternSpace { range: address } => {
-            return address
-                .as_ref()
-                .map_or(Ok(()), |address| validate_address_pattern(engine, address));
-        }
-        Command::Label { .. } => None,
-    };
-
-    if let Some((start, end)) = range {
-        validate_address_pattern(engine, start)?;
-        if end != start {
-            validate_address_pattern(engine, end)?;
+    match command.address() {
+        CommandAddress::Any => Ok(()),
+        CommandAddress::Single(address) => validate_address_pattern(engine, address),
+        CommandAddress::Range(start, end) => {
+            validate_address_pattern(engine, start)?;
+            validate_address_pattern(engine, end)
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -466,15 +448,11 @@ impl PatternEdit {
     }
 }
 
-pub(super) fn negated_step_end(range: &(Address, Address)) -> Option<&Address> {
-    match range {
-        (Address::Step { .. }, Address::Negated(end))
-            if matches!(end.as_ref(), Address::LineNumber(_) | Address::LastLine) =>
-        {
-            Some(end)
-        }
-        _ => None,
-    }
+pub(super) fn reports_replacement_source(command: &Command) -> bool {
+    matches!(
+        command.address(),
+        CommandAddress::Range(Address::Step { .. }, _)
+    )
 }
 
 /// File-writing effects observed during execution, independent of stdout.
@@ -617,24 +595,147 @@ pub struct FileDiff {
     pub is_streaming: bool, // True if processed in streaming mode (all_lines may be empty)
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub struct MixedRangeKey {
-    pub command_index: usize,
-    pub group_command_index: Option<usize>,
+pub(super) fn flatten_commands<'a>(
+    commands: &'a [Command],
+    entries: &mut Vec<(&'a Command, usize)>,
+) {
+    for command in commands {
+        let index = entries.len();
+        entries.push((command, 0));
+        if let Command::Group { commands, .. } = command {
+            flatten_commands(commands, entries);
+        }
+        entries[index].1 = entries.len();
+    }
 }
 
-#[derive(Clone, PartialEq)]
-pub enum MixedRangeState {
-    LookingForPattern,
-    InRangeUntilLine { target_line: usize },
-    InRangeUntilPattern,
-    Finished,
+#[derive(Clone, Copy, Default)]
+pub(super) enum RangeState {
+    #[default]
+    Initial,
+    Open {
+        target: Option<usize>,
+    },
+    Closed,
 }
 
-#[derive(Clone, PartialEq)]
-pub enum PatternRangeState {
-    LookingForStart,
-    InRange,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RangeMatch {
+    Outside,
+    /// The command is selected and its range is still open.
+    Inside,
+    /// The command is selected with a closed range or no range at all.
+    End,
+}
+
+impl RangeMatch {
+    fn single(selected: bool) -> Self {
+        if selected { Self::End } else { Self::Outside }
+    }
+}
+
+impl RangeState {
+    pub(super) fn visit(
+        &mut self,
+        address: CommandAddress<'_>,
+        engine: &SubstitutionEngine,
+        context: &AddressContext<'_>,
+    ) -> RangeMatch {
+        let (start, mut end) = match address {
+            CommandAddress::Any => return RangeMatch::End,
+            CommandAddress::Single(address) => {
+                return RangeMatch::single(engine.matches_address(address, context));
+            }
+            CommandAddress::Range(start, end) => (start, end),
+        };
+        let mut negated = false;
+        while let Address::Negated(inner) = end {
+            end = inner;
+            negated = !negated;
+        }
+        let selected = self.visit_range(start, end, engine, context);
+        if selected == negated {
+            RangeMatch::Outside
+        } else if matches!(self, Self::Open { .. }) {
+            RangeMatch::Inside
+        } else {
+            RangeMatch::End
+        }
+    }
+
+    fn visit_range(
+        &mut self,
+        start: &Address,
+        end: &Address,
+        engine: &SubstitutionEngine,
+        context: &AddressContext<'_>,
+    ) -> bool {
+        let line = context.line_number;
+        if let (Address::LineNumber(first), Address::Relative { offset, .. }) = (start, end)
+            && *offset < 0
+        {
+            if line < first.saturating_add_signed(*offset) || line > *first {
+                *self = Self::Closed;
+                return false;
+            }
+            *self = if line == *first {
+                Self::Closed
+            } else {
+                Self::Open { target: None }
+            };
+            return true;
+        }
+
+        let mut opened_now = false;
+        if !matches!(self, Self::Open { .. }) {
+            let opens = match start {
+                Address::LineNumber(first) => matches!(self, Self::Initial) && line >= *first,
+                // The special 0,/regex/ range starts open before the first visit.
+                Address::FirstLine => matches!(self, Self::Initial),
+                _ => engine.matches_address(start, context),
+            };
+            if !opens {
+                return false;
+            }
+            let target = match end {
+                Address::Relative { offset, .. } => Some(line.saturating_add_signed(*offset)),
+                Address::Offset(offset) => Some(line.saturating_add(*offset)),
+                Address::NextMultiple(step) if *step != 0 => {
+                    Some(line.saturating_add(step - line % step))
+                }
+                _ => None,
+            };
+            *self = Self::Open { target };
+            opened_now = !matches!(start, Address::FirstLine);
+        }
+
+        if let Address::LineNumber(last) = end {
+            if line >= *last {
+                *self = Self::Closed;
+            }
+            // On a fresh opening past the end, include this visit only if
+            // the start itself matches (as opposed to a skipped numeric start).
+            return line <= *last
+                || opened_now && !matches!(start, Address::LineNumber(first) if line != *first);
+        }
+
+        let Self::Open { target } = *self else {
+            unreachable!("range is open");
+        };
+        let closes = match end {
+            Address::Relative { offset, .. } => {
+                (!opened_now || *offset <= 0) && target.is_some_and(|target| line >= target)
+            }
+            Address::Offset(_) => !opened_now && target.is_some_and(|target| line >= target),
+            Address::NextMultiple(_) => target.is_none_or(|target| !opened_now && line >= target),
+            _ if end.pattern().is_some() && opened_now => false,
+            _ => engine.matches_address(end, context),
+        };
+        if closes {
+            *self = Self::Closed;
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -679,10 +780,6 @@ impl SubstitutionEngine {
 
     pub(super) fn set_previous_regex(&mut self, previous: PreviousRegex) {
         self.sed = sed_regex::Engine::with_previous(previous);
-    }
-
-    pub(super) fn previous_regex(&self) -> PreviousRegex {
-        self.sed.previous_regex()
     }
 
     pub(super) fn byte_mode(&self) -> bool {

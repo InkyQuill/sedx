@@ -1,9 +1,10 @@
 use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit, Record,
-    SelectedPrefix, SubstitutionEngine, contains_input_read, diff_line_changes, negated_step_end,
-    original_line_text, output_line_text, source_line_content, write_record,
+    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
+    RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
+    diff_line_changes, flatten_commands, original_line_text, output_line_text,
+    reports_replacement_source, source_line_content, write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -178,35 +179,6 @@ impl CycleState {
 }
 
 #[derive(Clone, Copy)]
-enum RangeState {
-    Open(usize),
-    Finished,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RangeMatch {
-    Outside,
-    Inside,
-    End,
-}
-
-impl RangeMatch {
-    fn single(matches: bool) -> Self {
-        if matches { Self::End } else { Self::Outside }
-    }
-
-    fn interval(line: usize, start: usize, end: usize) -> Self {
-        if !(start..=end).contains(&line) {
-            Self::Outside
-        } else if line == end {
-            Self::End
-        } else {
-            Self::Inside
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 enum CycleOutput {
     Default(bool, usize, usize),
     Insert,
@@ -218,8 +190,6 @@ enum CycleOutput {
 
 #[derive(Default)]
 struct CommandRanges {
-    path: Vec<usize>,
-    states: HashMap<Vec<usize>, RangeState>,
     pattern_start: usize,
     output_start: usize,
     discards_pattern: bool,
@@ -376,7 +346,6 @@ pub struct FileProcessor {
     // Cycle-based architecture
     no_default_output: bool, // -n flag: suppress automatic output
     // Phase 5: Flow control support
-    label_registry: HashMap<String, usize>, // Maps label names to command indices
     // Phase 5: File I/O support
     dry_run: bool,
     write_handles: HashMap<String, BufWriter<std::fs::File>>, // File handles for w/W commands
@@ -420,26 +389,32 @@ fn render_records(records: &[Record<String>]) -> Result<String> {
 
 type RewriteBytes = (Vec<u8>, Vec<u8>);
 
+fn branch_to(
+    label: Option<&str>,
+    labels: &HashMap<&str, usize>,
+    end: usize,
+) -> Result<CycleResult> {
+    let target = match label {
+        Some(name) => *labels
+            .get(name)
+            .with_context(|| format!("Undefined label: {name}"))?,
+        None => end,
+    };
+    Ok(CycleResult::Branch(target))
+}
+
 impl FileProcessor {
     pub fn with_regex_flavor(
         mut commands: Vec<Command>,
         regex_flavor: crate::cli::RegexFlavor,
     ) -> Self {
         store_literals(&mut commands, regex_flavor);
-        let mut label_registry = HashMap::new();
-        for (i, cmd) in commands.iter().enumerate() {
-            if let Command::Label { name, .. } = cmd {
-                label_registry.insert(name.clone(), i);
-            }
-        }
-
         Self {
             commands,
             printed_lines: Vec::new(),
             hold_space: String::new(),
             hold_terminated: true,
             no_default_output: false,
-            label_registry,
             dry_run: false,
             write_handles: HashMap::new(),
             read_positions: HashMap::new(),
@@ -631,6 +606,17 @@ impl FileProcessor {
         self.sub_engine.reset_search();
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
+        let mut entries = Vec::new();
+        flatten_commands(&commands, &mut entries);
+        let mut states = vec![RangeState::default(); entries.len()];
+        let labels: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, (cmd, _))| match cmd {
+                Command::Label { name } => Some((name.as_str(), pc)),
+                _ => None,
+            })
+            .collect();
         let mut state = CycleState::new(
             self.hold_space.clone(),
             Vec::new(),
@@ -671,32 +657,41 @@ impl FileProcessor {
             state.output_lines.clear();
             state.output_sources.clear();
 
-            let num_commands = commands.len();
-            let mut pc: usize = 0;
-            while pc < num_commands {
-                let cmd = &commands[pc];
-
-                if let Command::Label { .. } = cmd {
-                    pc += 1;
-                    continue;
-                }
-
-                ranges.path.clear();
-                ranges.path.push(pc);
-                let selection = self.select_command(cmd, &state, &mut ranges);
+            let mut pc = 0;
+            while let Some(&(cmd, end_index)) = entries.get(pc) {
+                let context = AddressContext {
+                    line: &state.pattern_space,
+                    line_number: state.line_num,
+                    total_lines: Some(state.line_iter.total_lines()),
+                    is_last_line: false,
+                };
+                let selection = states[pc].visit(cmd.address(), &self.sub_engine, &context);
                 self.sub_engine.check_search()?;
                 if selection == RangeMatch::Outside {
-                    pc += 1;
+                    pc = end_index;
                     continue;
                 }
 
-                let result = self.apply_command_to_cycle(
-                    cmd,
-                    &mut state,
-                    &mut ranges,
-                    selection,
-                    &mut output_kinds,
-                )?;
+                let result = match cmd {
+                    Command::Branch { label, .. } => {
+                        branch_to(label.as_deref(), &labels, entries.len())?
+                    }
+                    Command::Test { label, .. } if std::mem::take(&mut state.substitution_made) => {
+                        branch_to(label.as_deref(), &labels, entries.len())?
+                    }
+                    Command::TestFalse { label, .. }
+                        if !std::mem::take(&mut state.substitution_made) =>
+                    {
+                        branch_to(label.as_deref(), &labels, entries.len())?
+                    }
+                    _ => self.apply_command_to_cycle(
+                        cmd,
+                        &mut state,
+                        &mut ranges,
+                        selection,
+                        &mut output_kinds,
+                    )?,
+                };
 
                 match result {
                     CycleResult::Continue => {
@@ -968,193 +963,6 @@ impl FileProcessor {
         reported_filename
     }
 
-    fn select_command(
-        &self,
-        cmd: &Command,
-        state: &CycleState,
-        ranges: &mut CommandRanges,
-    ) -> RangeMatch {
-        let matches = match cmd {
-            Command::Substitution { range, .. }
-            | Command::Next { range }
-            | Command::NextAppend { range }
-            | Command::Hold { range }
-            | Command::HoldAppend { range }
-            | Command::Get { range }
-            | Command::GetAppend { range }
-            | Command::Exchange { range }
-            | Command::Group { range, .. }
-            | Command::PrintFirstLine { range }
-            | Command::DeleteFirstLine { range }
-            | Command::Branch { range, .. }
-            | Command::Test { range, .. }
-            | Command::TestFalse { range, .. } => {
-                return range.as_ref().map_or(RangeMatch::End, |(start, end)| {
-                    self.check_range_inclusive(state, ranges, start, end)
-                });
-            }
-            Command::Delete { range }
-            | Command::Print { range }
-            | Command::Change { range, .. } => {
-                return self.check_range_inclusive(state, ranges, &range.0, &range.1);
-            }
-            Command::Insert { address, .. } | Command::Append { address, .. } => {
-                self.address_matches_cycle(address, state)
-            }
-            Command::Quit { address } | Command::QuitWithoutPrint { address } => match address {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-            Command::Label { .. } => true,
-            Command::ReadFile { range, .. }
-            | Command::WriteFile { range, .. }
-            | Command::ReadLine { range, .. }
-            | Command::WriteFirstLine { range, .. } => match range {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-            Command::PrintLineNumber { range, .. }
-            | Command::PrintFilename { range, .. }
-            | Command::ClearPatternSpace { range, .. } => match range {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-        };
-        RangeMatch::single(matches)
-    }
-
-    fn address_matches_cycle(&self, addr: &Address, state: &CycleState) -> bool {
-        let total_lines = state.line_iter.total_lines();
-        self.sub_engine.matches_address(
-            addr,
-            &AddressContext {
-                line: &state.pattern_space,
-                line_number: state.line_num,
-                total_lines: Some(total_lines),
-                is_last_line: state.line_num == total_lines,
-            },
-        )
-    }
-
-    fn check_range_inclusive(
-        &self,
-        state: &CycleState,
-        ranges: &mut CommandRanges,
-        start: &Address,
-        end: &Address,
-    ) -> RangeMatch {
-        // A single address is stored twice. An explicit regex end has its own variant.
-        if start == end {
-            return RangeMatch::single(self.address_matches_cycle(start, state));
-        }
-
-        // A trailing bang negates the selection after both boundaries are evaluated.
-        let mut end = end;
-        let mut negated = false;
-        while let Address::Negated(inner) = end {
-            end = inner;
-            negated = !negated;
-        }
-        let selection = self.select_range(state, ranges, start, end);
-        if negated {
-            RangeMatch::single(selection == RangeMatch::Outside)
-        } else {
-            selection
-        }
-    }
-
-    fn select_range(
-        &self,
-        state: &CycleState,
-        ranges: &mut CommandRanges,
-        start: &Address,
-        end: &Address,
-    ) -> RangeMatch {
-        let line = state.line_num;
-        // Fixed intervals can be evaluated independently on each visit.
-        if let Address::LineNumber(start) = *start {
-            match end {
-                Address::LineNumber(end) => {
-                    return RangeMatch::interval(line, start, start.max(*end));
-                }
-                Address::LastLine => {
-                    return RangeMatch::interval(line, start, state.line_iter.total_lines());
-                }
-                Address::Relative { offset, .. } => {
-                    let end = start.saturating_add_signed(*offset);
-                    return RangeMatch::interval(line, start.min(end), start.max(end));
-                }
-                _ => {}
-            }
-        }
-
-        let single_opening = matches!(start, Address::LineNumber(_) | Address::FirstLine);
-        let mut opened_at = match ranges.states.get(ranges.path.as_slice()).copied() {
-            Some(RangeState::Finished) => return RangeMatch::Outside,
-            Some(RangeState::Open(start_line)) => Some(start_line),
-            None => None,
-        };
-
-        // A command can be skipped on the exact line where a numeric boundary falls.
-        let fixed_end = |start_line: usize| match end {
-            Address::LineNumber(end) => Some(*end),
-            Address::Relative { offset, .. } => Some(start_line.saturating_add_signed(*offset)),
-            _ => None,
-        };
-        if opened_at.and_then(fixed_end).is_some_and(|end| line > end) {
-            if single_opening {
-                ranges
-                    .states
-                    .insert(ranges.path.clone(), RangeState::Finished);
-                return RangeMatch::Outside;
-            }
-            ranges.states.remove(ranges.path.as_slice());
-            // GNU sed closes a stepped range on the first visit past a
-            // skipped numeric endpoint without testing the start again.
-            if matches!(start, Address::Step { .. }) && matches!(end, Address::LineNumber(_)) {
-                return RangeMatch::Outside;
-            }
-            opened_at = None;
-        }
-
-        if opened_at.is_none() {
-            let opens = match start {
-                Address::LineNumber(start) => line >= *start,
-                Address::FirstLine => true,
-                _ => self.address_matches_cycle(start, state),
-            };
-            if !opens {
-                return RangeMatch::Outside;
-            }
-        }
-
-        let closes = match end {
-            Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
-                (opened_at.is_some_and(|start_line| line > start_line)
-                    || matches!(start, Address::FirstLine))
-                    && self.address_matches_cycle(end, state)
-            }
-            _ => fixed_end(opened_at.unwrap_or(line))
-                .map_or_else(|| self.address_matches_cycle(end, state), |end| line >= end),
-        };
-        if closes {
-            if single_opening {
-                ranges
-                    .states
-                    .insert(ranges.path.clone(), RangeState::Finished);
-            } else {
-                ranges.states.remove(ranges.path.as_slice());
-            }
-            return RangeMatch::End;
-        }
-        if opened_at.is_none() {
-            ranges
-                .states
-                .insert(ranges.path.clone(), RangeState::Open(line));
-        }
-        RangeMatch::Inside
-    }
-
     fn apply_command_to_cycle(
         &mut self,
         cmd: &Command,
@@ -1194,11 +1002,11 @@ impl FileProcessor {
                 state.appended_after.push(text.clone());
                 Ok(CycleResult::Continue)
             }
-            Command::Change { text, range } => {
+            Command::Change { text, .. } => {
                 ranges.discards_pattern = true;
                 if selection == RangeMatch::End {
                     output_kinds.push(CycleOutput::Change {
-                        report_source: negated_step_end(range).is_some(),
+                        report_source: reports_replacement_source(cmd),
                     });
                     state.output_lines.push(text.clone());
                 }
@@ -1253,66 +1061,11 @@ impl FileProcessor {
                 state.appended_after.clear();
                 Ok(CycleResult::Quit(0))
             }
-            Command::Label { .. } => Ok(CycleResult::Continue),
-            Command::Branch { label, .. } => match label {
-                Some(name) => {
-                    if let Some(&pc) = self.label_registry.get(name) {
-                        Ok(CycleResult::Branch(pc))
-                    } else {
-                        anyhow::bail!("Undefined label: {}", name)
-                    }
-                }
-                None => Ok(CycleResult::Branch(self.commands.len())),
-            },
-            Command::Test { label, .. } => {
-                if state.substitution_made {
-                    match label {
-                        Some(name) => {
-                            if let Some(&pc) = self.label_registry.get(name) {
-                                Ok(CycleResult::Branch(pc))
-                            } else {
-                                anyhow::bail!("Undefined label: {}", name)
-                            }
-                        }
-                        None => Ok(CycleResult::Branch(self.commands.len())),
-                    }
-                } else {
-                    Ok(CycleResult::Continue)
-                }
-            }
-            Command::TestFalse { label, .. } => {
-                if !state.substitution_made {
-                    match label {
-                        Some(name) => {
-                            if let Some(&pc) = self.label_registry.get(name) {
-                                Ok(CycleResult::Branch(pc))
-                            } else {
-                                anyhow::bail!("Undefined label: {}", name)
-                            }
-                        }
-                        None => Ok(CycleResult::Branch(self.commands.len())),
-                    }
-                } else {
-                    Ok(CycleResult::Continue)
-                }
-            }
-            Command::Group { commands, .. } => {
-                for (index, inner) in commands.iter().enumerate() {
-                    ranges.path.push(index);
-                    let selection = self.select_command(inner, state, ranges);
-                    self.sub_engine.check_search()?;
-                    let result = if selection == RangeMatch::Outside {
-                        CycleResult::Continue
-                    } else {
-                        self.apply_command_to_cycle(inner, state, ranges, selection, output_kinds)?
-                    };
-                    ranges.path.pop();
-                    if result != CycleResult::Continue {
-                        return Ok(result);
-                    }
-                }
-                Ok(CycleResult::Continue)
-            }
+            Command::Label { .. }
+            | Command::Group { .. }
+            | Command::Branch { .. }
+            | Command::Test { .. }
+            | Command::TestFalse { .. } => Ok(CycleResult::Continue),
             Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
                 if self.dry_run {
                     return Ok(CycleResult::Continue);
@@ -1337,10 +1090,15 @@ impl FileProcessor {
                 writer.flush()?;
                 Ok(CycleResult::Continue)
             }
-            Command::ReadFile { filename, .. } => {
+            Command::ReadFile { filename, range } => {
                 let content = self.read_input(path_policy::open_input(Path::new(filename))?)?;
                 for line in content.lines() {
-                    state.appended_after.push(line.to_string());
+                    if matches!(range, Some(Address::FirstLine)) {
+                        output_kinds.push(CycleOutput::Insert);
+                        state.output_lines.push(line.to_owned());
+                    } else {
+                        state.appended_after.push(line.to_owned());
+                    }
                 }
                 Ok(CycleResult::Continue)
             }

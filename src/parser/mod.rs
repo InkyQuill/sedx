@@ -156,7 +156,7 @@ fn parse_commands<'a>(
     let sed = uses_sed_regex(parser);
     let mut commands = Vec::new();
     loop {
-        input = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
+        input = input.trim_start_matches(|ch: char| script_space(ch, sed) || ch == ';');
         if input.is_empty() {
             if depth != 0 {
                 bail!("group command is missing closing '}}'");
@@ -250,13 +250,32 @@ pub fn parse_single_command(cmd: &str) -> Result<Command> {
     commands.pop().ok_or_else(|| anyhow!("Empty command"))
 }
 
+fn script_space(ch: char, sed: bool) -> bool {
+    if sed {
+        ch.is_ascii_whitespace() || ch == '\u{b}'
+    } else {
+        ch.is_whitespace()
+    }
+}
+
 fn parse_command_at(
     cmd: &str,
     pos: usize,
     char_at_pos: char,
     parser: Option<&Parser>,
 ) -> Result<Command> {
-    if "dpqQhHgGxnNPD=Fz".contains(char_at_pos) && !cmd[pos + 1..].trim().is_empty() {
+    let sed = uses_sed_regex(parser);
+    if "dpqQhHgGxnNPD=Fz".contains(char_at_pos)
+        && !cmd[pos + 1..]
+            .trim_matches(|ch: char| {
+                if sed {
+                    matches!(ch, ' ' | '\t' | '\n')
+                } else {
+                    ch.is_whitespace()
+                }
+            })
+            .is_empty()
+    {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
     // A substitution delimiter may be whitespace, including at the end of the command.
@@ -265,7 +284,6 @@ fn parse_command_at(
     } else {
         cmd.trim_end()
     };
-    let sed = uses_sed_regex(parser);
     match char_at_pos {
         's' => substitution::parse_substitution_at(cmd, pos, parser),
         'i' => commands::parse_insert_at(cmd, pos, sed),

@@ -1,16 +1,15 @@
 use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
 use crate::cli::RegexFlavor;
-use crate::command::AddressPattern;
-use crate::command::{Address, Command};
+use crate::command::Command;
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, MixedRangeKey, MixedRangeState,
-    Origins, PatternEdit, PatternRangeState, Record, SelectedPrefix, SubstitutionEngine,
-    contains_input_read, deleted_line, negated_step_end, original_line_text, output_line_text,
-    source_line_content, write_record,
+    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
+    RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
+    deleted_line, flatten_commands, original_line_text, output_line_text,
+    reports_replacement_source, source_line_content, write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
@@ -205,71 +204,6 @@ fn record_selected_pattern(
     Ok(())
 }
 
-fn flatten_commands<'a>(
-    commands: &'a [Command],
-    entries: &mut Vec<(&'a Command, MixedRangeKey, usize)>,
-    group: Option<(usize, usize)>,
-) {
-    for (command_index, command) in commands.iter().enumerate() {
-        let index = entries.len();
-        let key = match group {
-            Some((command_index, start)) => MixedRangeKey {
-                command_index,
-                group_command_index: Some(index - start),
-            },
-            None => MixedRangeKey {
-                command_index,
-                group_command_index: None,
-            },
-        };
-        entries.push((command, key, 0));
-        if let Command::Group { commands, .. } = command {
-            flatten_commands(
-                commands,
-                entries,
-                group.or(Some((command_index, index + 1))),
-            );
-        }
-        entries[index].2 = entries.len();
-    }
-}
-
-fn has_stepped_change(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Change { range, .. } => is_bounded_step(range),
-        Command::Group { commands, .. } => has_stepped_change(commands),
-        _ => false,
-    })
-}
-
-fn is_bounded_step(range: &(Address, Address)) -> bool {
-    matches!(
-        range,
-        (
-            Address::Step { .. },
-            Address::LineNumber(_) | Address::LastLine
-        )
-    )
-}
-
-#[derive(Default)]
-struct SteppedChanges {
-    last_selected: HashMap<MixedRangeKey, usize>,
-    finding_endpoints: bool,
-}
-
-impl SteppedChanges {
-    fn ends_here(&mut self, key: MixedRangeKey, line: usize) -> bool {
-        if self.finding_endpoints {
-            self.last_selected.insert(key, line);
-            false
-        } else {
-            self.last_selected.get(&key) == Some(&line)
-        }
-    }
-}
-
-/// Processor for streaming large files with constant memory usage
 pub struct StreamProcessor {
     commands: Vec<Command>,
     hold_space: String,
@@ -282,10 +216,6 @@ pub struct StreamProcessor {
     context_size: usize,
     // State for reading context after a change
     context_lines_to_read: usize,
-    // Each command owns its range state, even when its addresses repeat.
-    pattern_range_states: HashMap<MixedRangeKey, PatternRangeState>,
-    // Mixed range states for tracking complex ranges
-    mixed_range_states: HashMap<MixedRangeKey, MixedRangeState>,
     // Dry run mode: if true, don't persist changes to disk
     dry_run: bool,
     // Substitution engine for centralized escape processing
@@ -313,8 +243,6 @@ impl StreamProcessor {
             context_buffer: VecDeque::new(),
             context_size: 2,
             context_lines_to_read: 0,
-            pattern_range_states: HashMap::new(),
-            mixed_range_states: HashMap::new(),
             dry_run: false,
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
@@ -476,7 +404,7 @@ impl StreamProcessor {
             self.change_records = Some(BufWriter::new(tempfile::tempfile_in(parent)?));
         }
         self.pattern_edits = Some(edits);
-        let result = self.process_seekable_stream(
+        let result = self.process_stream(
             &mut reader,
             writer,
             &path.to_string_lossy(),
@@ -545,11 +473,7 @@ impl StreamProcessor {
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(temp_file.as_file());
         let source_name = file_path.to_string_lossy();
-        let mut diff = if has_stepped_change(&self.commands) {
-            self.process_seekable_stream(&mut reader, writer, &source_name, self.collect_changes)
-        } else {
-            self.process_reader_to_writer(&mut reader, writer, &source_name)
-        }?;
+        let mut diff = self.process_reader_to_writer(&mut reader, writer, &source_name)?;
 
         if self.effects.preserves_input(self.no_default_output) {
             diff.changes.clear();
@@ -592,73 +516,11 @@ impl StreamProcessor {
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
         &mut self,
-        mut reader: R,
+        reader: R,
         writer: W,
         source_name: &str,
     ) -> Result<FileDiff> {
-        self.sub_engine.validate_patterns(&self.commands)?;
-        if has_stepped_change(&self.commands) {
-            // A non-seekable reader needs a disk copy for the lookahead pass.
-            let mut input = tempfile::tempfile()?;
-            io::copy(&mut reader, &mut input)?;
-            input.rewind()?;
-            return self.process_seekable_stream(
-                BufReader::new(input),
-                writer,
-                source_name,
-                self.collect_changes,
-            );
-        }
-        self.process_stream(
-            reader,
-            writer,
-            source_name,
-            self.collect_changes,
-            &mut SteppedChanges::default(),
-        )
-    }
-
-    fn process_seekable_stream(
-        &mut self,
-        mut reader: impl BufRead + Seek,
-        writer: impl Write,
-        source_name: &str,
-        collect_changes: bool,
-    ) -> Result<FileDiff> {
-        self.sub_engine.validate_patterns(&self.commands)?;
-        let mut stepped_changes = SteppedChanges::default();
-        if has_stepped_change(&self.commands) {
-            // Group addresses can depend on the pattern space and prior cycles.
-            // Find the last visit to each stepped change using the same execution
-            // path, while discarding output and retaining only one line per command.
-            let initial_hold_space = self.hold_space.clone();
-            let initial_hold_terminated = self.hold_terminated;
-            let initial_hold_origins = self.hold_origins.clone();
-            stepped_changes.finding_endpoints = true;
-            let previous = self.sub_engine.previous_regex();
-            let scan = PreviousRegex::scan(previous, || {
-                self.process_stream(
-                    &mut reader,
-                    io::sink(),
-                    source_name,
-                    false,
-                    &mut stepped_changes,
-                )
-            });
-            self.hold_space = initial_hold_space;
-            self.hold_terminated = initial_hold_terminated;
-            self.hold_origins = initial_hold_origins;
-            scan?;
-            reader.rewind()?;
-            stepped_changes.finding_endpoints = false;
-        }
-        self.process_stream(
-            reader,
-            writer,
-            source_name,
-            collect_changes,
-            &mut stepped_changes,
-        )
+        self.process_stream(reader, writer, source_name, self.collect_changes)
     }
 
     fn spool_changes(&mut self, changes: &mut Vec<LineChange>) -> Result<()> {
@@ -679,16 +541,13 @@ impl StreamProcessor {
         writer: W,
         source_name: &str,
         collect_changes: bool,
-        stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
+        self.sub_engine.validate_patterns(&self.commands)?;
         self.effects = FileEffects::default();
         self.context_lines_to_read = 0;
         self.context_buffer.clear();
-        self.pattern_range_states.clear();
-        self.mixed_range_states.clear();
-        let mut negated_step_changes = HashMap::new();
-        let track_edits = self.pattern_edits.is_some() && !stepped_changes.finding_endpoints;
+        let track_edits = self.pattern_edits.is_some();
         self.sub_engine.reset_search();
         let byte_mode = self.sub_engine.byte_mode();
         let mut writer = OutputWriter {
@@ -701,10 +560,11 @@ impl StreamProcessor {
         };
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
-        let mut printed_lines = (!stepped_changes.finding_endpoints).then(Vec::new);
+        let mut printed_lines = Vec::new();
         let commands = self.commands.clone(); // Clone once per stream
         let mut entries = Vec::new();
-        flatten_commands(&commands, &mut entries, None);
+        flatten_commands(&commands, &mut entries);
+        let mut range_states = vec![RangeState::default(); entries.len()];
 
         let mut lines = std::iter::from_fn(|| read_source_line(&mut reader, byte_mode)).peekable();
         let mut reported_filename = false;
@@ -742,73 +602,38 @@ impl StreamProcessor {
             let mut pattern_output_line = None;
 
             let mut next_index = 0;
-            while let Some(&(cmd, range_key, end_index)) = entries.get(next_index) {
+            while let Some(&(cmd, end_index)) = entries.get(next_index) {
+                let context = AddressContext {
+                    line: &processed_line,
+                    line_number: self.current_line,
+                    total_lines: None,
+                    is_last_line: self.current_is_last_line,
+                };
+                let selection =
+                    range_states[next_index].visit(cmd.address(), &self.sub_engine, &context);
+                self.sub_engine.check_search()?;
                 next_index += 1;
+                if selection == RangeMatch::Outside {
+                    next_index = end_index;
+                    continue;
+                }
                 match cmd {
                     Command::Substitution {
                         pattern,
                         replacement,
                         flags,
-                        range,
+                        ..
                     } => {
-                        let should_apply = match range {
-                            Some(range) => self.should_apply_command_with_range(
-                                &processed_line,
-                                range,
-                                range_key,
-                            )?,
-                            None => true,
-                        };
-
-                        if should_apply {
-                            let (result, matched) = self.sub_engine.apply_with_origins(
-                                &processed_line,
-                                pattern,
-                                replacement,
-                                flags,
-                                &mut pattern_origins,
-                            )?;
-                            processed_line = result;
-
-                            if matched && flags.print {
-                                self.emit_explicit_print(
-                                    &mut writer,
-                                    &mut printed_lines,
-                                    Record {
-                                        text: &processed_line,
-                                        terminated: pattern_terminated,
-                                    },
-                                    &pattern_origins,
-                                )?;
-                            }
-                        }
-                    }
-                    Command::Delete {
-                        range: (start, end),
-                    } => {
-                        let range = (start.clone(), end.clone());
-                        let should_delete = self.should_apply_command_with_range(
+                        let (result, matched) = self.sub_engine.apply_with_origins(
                             &processed_line,
-                            &range,
-                            range_key,
+                            pattern,
+                            replacement,
+                            flags,
+                            &mut pattern_origins,
                         )?;
+                        processed_line = result;
 
-                        if should_delete {
-                            skip_line = true;
-                            break;
-                        }
-                    }
-                    Command::Print {
-                        range: (start, end),
-                    } => {
-                        let range = (start.clone(), end.clone());
-                        let should_print = self.should_apply_command_with_range(
-                            &processed_line,
-                            &range,
-                            range_key,
-                        )?;
-
-                        if should_print {
+                        if matched && flags.print {
                             self.emit_explicit_print(
                                 &mut writer,
                                 &mut printed_lines,
@@ -820,348 +645,215 @@ impl StreamProcessor {
                             )?;
                         }
                     }
-                    Command::Insert { text, address }
-                        if self.address_matches_current(address, &processed_line) =>
-                    {
+                    Command::Delete { .. } => {
+                        skip_line = true;
+                        break;
+                    }
+                    Command::Print { .. } => {
+                        self.emit_explicit_print(
+                            &mut writer,
+                            &mut printed_lines,
+                            Record {
+                                text: &processed_line,
+                                terminated: pattern_terminated,
+                            },
+                            &pattern_origins,
+                        )?;
+                    }
+                    Command::Insert { text, .. } => {
                         self.emit_added(&mut writer, &mut changes, text)
                             .context("Failed to write inserted text")?;
                     }
-                    Command::Append { text, address }
-                        if self.address_matches_current(address, &processed_line) =>
-                    {
+                    Command::Append { text, .. } => {
                         appended_after.push(text.as_str());
                     }
-                    Command::Change { text, range } => {
-                        let negated_step_end = negated_step_end(range);
-                        let should_apply = if let Some(end) = negated_step_end {
-                            !self.step_start_range_contains(
-                                &range.0,
-                                end,
-                                &processed_line,
-                                negated_step_changes.entry(range_key).or_insert(false),
-                            )
-                        } else {
-                            self.should_apply_command_with_range(&processed_line, range, range_key)?
-                        };
-                        if should_apply {
-                            if self.range_ends_here(
-                                range,
-                                range_key,
-                                &processed_line,
-                                stepped_changes,
-                            ) {
-                                replacement_position = writer.next_line;
-                                report_replacement_source = negated_step_end.is_some();
-                                let replacement_line = writer.report_line();
-                                writer
-                                    .emit(text, true)
-                                    .with_context(|| "Failed to write changed line")?;
-                                change_replacement = replacement_line.map(|line| {
-                                    (
-                                        line,
-                                        text,
-                                        is_bounded_step(range) || negated_step_end.is_some(),
-                                    )
-                                });
-                            }
-                            skip_line = true;
-                            break;
+                    Command::Change { text, .. } => {
+                        if selection == RangeMatch::End {
+                            replacement_position = writer.next_line;
+                            report_replacement_source = reports_replacement_source(cmd);
+                            let replacement_line = writer.report_line();
+                            writer
+                                .emit(text, true)
+                                .context("Failed to write changed line")?;
+                            change_replacement = replacement_line
+                                .map(|line| (line, text, report_replacement_source));
                         }
+                        skip_line = true;
+                        break;
                     }
-                    Command::Quit { address }
-                        if address.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        }) =>
-                    {
+                    Command::Quit { .. } => {
                         should_quit_after_line = true;
                         flush_on_quit = true;
                         break;
                     }
-                    Command::QuitWithoutPrint { address }
-                        if address.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        }) =>
-                    {
+                    Command::QuitWithoutPrint { .. } => {
                         should_quit_after_line = true;
                         skip_line = true;
                         appended_after.clear();
                         break;
                     }
-                    Command::DeleteFirstLine { range } => {
-                        let applies = match range {
-                            Some(range) => self.should_apply_command_with_range(
-                                &processed_line,
-                                range,
-                                range_key,
-                            )?,
-                            None => true,
+                    Command::DeleteFirstLine { .. } => {
+                        let Some(offset) = processed_line.find('\n') else {
+                            skip_line = true;
+                            break;
                         };
-                        if applies {
-                            let Some(offset) = processed_line.find('\n') else {
-                                skip_line = true;
-                                break;
-                            };
-                            processed_line.drain(..=offset);
-                            pattern_origins.discard_prefix(offset + 1);
-                            next_index = 0;
-                        }
+                        processed_line.drain(..=offset);
+                        pattern_origins.discard_prefix(offset + 1);
+                        next_index = 0;
                     }
-                    Command::Next { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            self.effects.edited |= processed_line != current_original_line
-                                || original_bytes.ends_with('\n') != pattern_terminated;
-                            if !self.no_default_output {
-                                pattern_output_line = writer.next_line;
-                                writer
-                                    .emit(&processed_line, pattern_terminated)
-                                    .with_context(|| "Failed to write next output line")?;
-                            }
-                            self.effects.input_read = true;
-                            match lines.next() {
-                                Some(next_result) => {
-                                    let next_line = next_result.with_context(|| {
-                                        format!("Failed to read line from {}", source_name)
-                                    })?;
-                                    if collect_changes && !self.no_default_output {
-                                        self.record_line_change(
-                                            &mut changes,
-                                            PatternPosition {
-                                                original_bytes: &original_bytes,
-                                                terminated: pattern_terminated,
-                                                origins: &pattern_origins,
-                                                input_end: line_num,
-                                                output_start: pattern_output_line,
-                                            },
-                                            current_original_line,
-                                            processed_line,
-                                        );
-                                    }
-                                    record_selected_pattern(
-                                        &mut self.pattern_edits,
-                                        &mut writer,
-                                        input_start..line_num,
-                                        output_start,
-                                        None,
-                                        false,
-                                    )?;
-                                    input_start = line_num;
-                                    line_num += 1;
-                                    self.current_line = line_num;
-                                    self.current_is_last_line = lines.peek().is_none();
-                                    original_bytes = next_line;
-                                    pattern_terminated = original_bytes.ends_with('\n');
-                                    pattern_origins = Origins::input(line_num - 1);
-                                    processed_line =
-                                        source_line_content(&original_bytes).to_owned();
-                                    current_original_line = processed_line.clone();
-                                    unchanged_cycles = false;
-                                    self.write_appended_lines(
-                                        &mut writer,
-                                        &mut changes,
-                                        &mut appended_after,
-                                    )?;
-                                    pattern_output_line = None;
-                                    output_start = writer.next_line;
-                                }
-                                None => {
-                                    suppress_default_output = true;
-                                    terminate_after_line = true;
-                                    break;
-                                }
-                            }
+                    Command::Next { .. } => {
+                        self.effects.edited |= processed_line != current_original_line
+                            || original_bytes.ends_with('\n') != pattern_terminated;
+                        if !self.no_default_output {
+                            pattern_output_line = writer.next_line;
+                            writer
+                                .emit(&processed_line, pattern_terminated)
+                                .with_context(|| "Failed to write next output line")?;
                         }
-                    }
-                    Command::NextAppend { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            self.effects.input_read = true;
-                            match lines.next() {
-                                Some(next_result) => {
-                                    let next_line = next_result.with_context(|| {
-                                        format!("Failed to read line from {}", source_name)
-                                    })?;
-                                    line_num += 1;
-                                    self.current_line = line_num;
-                                    self.current_is_last_line = lines.peek().is_none();
-                                    self.write_appended_lines(
-                                        &mut writer,
+                        self.effects.input_read = true;
+                        match lines.next() {
+                            Some(next_result) => {
+                                let next_line = next_result.with_context(|| {
+                                    format!("Failed to read line from {}", source_name)
+                                })?;
+                                if collect_changes && !self.no_default_output {
+                                    self.record_line_change(
                                         &mut changes,
-                                        &mut appended_after,
-                                    )?;
-                                    current_original_line.push('\n');
-                                    let next_content = source_line_content(&next_line);
-                                    current_original_line.push_str(next_content);
-                                    processed_line.push('\n');
-                                    pattern_origins.append(
-                                        processed_line.len(),
-                                        &Origins::input(line_num - 1),
+                                        PatternPosition {
+                                            original_bytes: &original_bytes,
+                                            terminated: pattern_terminated,
+                                            origins: &pattern_origins,
+                                            input_end: line_num,
+                                            output_start: pattern_output_line,
+                                        },
+                                        current_original_line,
+                                        processed_line,
                                     );
-                                    processed_line.push_str(next_content);
-                                    pattern_terminated = next_line.ends_with('\n');
-                                    original_bytes.push_str(&next_line);
                                 }
-                                None => {
-                                    terminate_after_line = true;
-                                    break;
-                                }
+                                record_selected_pattern(
+                                    &mut self.pattern_edits,
+                                    &mut writer,
+                                    input_start..line_num,
+                                    output_start,
+                                    None,
+                                    false,
+                                )?;
+                                input_start = line_num;
+                                line_num += 1;
+                                self.current_line = line_num;
+                                self.current_is_last_line = lines.peek().is_none();
+                                original_bytes = next_line;
+                                pattern_terminated = original_bytes.ends_with('\n');
+                                pattern_origins = Origins::input(line_num - 1);
+                                processed_line = source_line_content(&original_bytes).to_owned();
+                                current_original_line = processed_line.clone();
+                                unchanged_cycles = false;
+                                self.write_appended_lines(
+                                    &mut writer,
+                                    &mut changes,
+                                    &mut appended_after,
+                                )?;
+                                pattern_output_line = None;
+                                output_start = writer.next_line;
+                            }
+                            None => {
+                                suppress_default_output = true;
+                                terminate_after_line = true;
+                                break;
                             }
                         }
                     }
-                    Command::PrintFirstLine { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            let first_line = Record {
-                                text: processed_line.as_str(),
-                                terminated: pattern_terminated,
+                    Command::NextAppend { .. } => {
+                        self.effects.input_read = true;
+                        match lines.next() {
+                            Some(next_result) => {
+                                let next_line = next_result.with_context(|| {
+                                    format!("Failed to read line from {}", source_name)
+                                })?;
+                                line_num += 1;
+                                self.current_line = line_num;
+                                self.current_is_last_line = lines.peek().is_none();
+                                self.write_appended_lines(
+                                    &mut writer,
+                                    &mut changes,
+                                    &mut appended_after,
+                                )?;
+                                current_original_line.push('\n');
+                                let next_content = source_line_content(&next_line);
+                                current_original_line.push_str(next_content);
+                                processed_line.push('\n');
+                                pattern_origins
+                                    .append(processed_line.len(), &Origins::input(line_num - 1));
+                                processed_line.push_str(next_content);
+                                pattern_terminated = next_line.ends_with('\n');
+                                original_bytes.push_str(&next_line);
                             }
-                            .first();
-                            self.emit_explicit_print(
-                                &mut writer,
-                                &mut printed_lines,
-                                first_line,
-                                &pattern_origins,
-                            )?;
+                            None => {
+                                terminate_after_line = true;
+                                break;
+                            }
                         }
                     }
-                    Command::PrintLineNumber { range } => {
-                        let should_apply = range.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        });
-                        if should_apply {
-                            self.effects.metadata = true;
-                            let line_number = self.current_line.to_string();
-                            self.record_print(&mut printed_lines, &line_number);
+                    Command::PrintFirstLine { .. } => {
+                        let first_line = Record {
+                            text: processed_line.as_str(),
+                            terminated: pattern_terminated,
                         }
+                        .first();
+                        self.emit_explicit_print(
+                            &mut writer,
+                            &mut printed_lines,
+                            first_line,
+                            &pattern_origins,
+                        )?;
                     }
-                    Command::PrintFilename { range } => {
-                        let should_apply = range.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        });
-                        if should_apply {
-                            self.effects.metadata = true;
-                            reported_filename = true;
-                            let name = if byte_mode {
-                                sed_regex::store(source_name.as_bytes())
-                            } else {
-                                source_name.to_owned()
-                            };
-                            self.record_print(&mut printed_lines, &name);
-                        }
+                    Command::PrintLineNumber { .. } => {
+                        self.effects.metadata = true;
+                        let line_number = self.current_line.to_string();
+                        self.record_print(&mut printed_lines, &line_number);
                     }
-                    Command::Hold { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
+                    Command::PrintFilename { .. } => {
+                        self.effects.metadata = true;
+                        reported_filename = true;
+                        let name = if byte_mode {
+                            sed_regex::store(source_name.as_bytes())
+                        } else {
+                            source_name.to_owned()
                         };
-                        if should_apply {
-                            self.hold_space.clone_from(&processed_line);
-                            self.hold_terminated = pattern_terminated;
-                            self.hold_origins.clone_from(&pattern_origins);
-                        }
+                        self.record_print(&mut printed_lines, &name);
                     }
-                    Command::HoldAppend { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            self.hold_space.push('\n');
-                            self.hold_origins
-                                .append(self.hold_space.len(), &pattern_origins);
-                            self.hold_space.push_str(&processed_line);
-                            self.hold_terminated = pattern_terminated;
-                        }
+                    Command::Hold { .. } => {
+                        self.hold_space.clone_from(&processed_line);
+                        self.hold_terminated = pattern_terminated;
+                        self.hold_origins.clone_from(&pattern_origins);
                     }
-                    Command::Get { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            processed_line.clone_from(&self.hold_space);
-                            pattern_terminated = self.hold_terminated;
-                            pattern_origins.clone_from(&self.hold_origins);
-                        }
+                    Command::HoldAppend { .. } => {
+                        self.hold_space.push('\n');
+                        self.hold_origins
+                            .append(self.hold_space.len(), &pattern_origins);
+                        self.hold_space.push_str(&processed_line);
+                        self.hold_terminated = pattern_terminated;
                     }
-                    Command::GetAppend { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            processed_line.push('\n');
-                            pattern_origins.append(processed_line.len(), &self.hold_origins);
-                            processed_line.push_str(&self.hold_space);
-                            pattern_terminated = self.hold_terminated;
-                        }
+                    Command::Get { .. } => {
+                        processed_line.clone_from(&self.hold_space);
+                        pattern_terminated = self.hold_terminated;
+                        pattern_origins.clone_from(&self.hold_origins);
                     }
-                    Command::Exchange { range } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
-                                &processed_line,
-                                &(start.clone(), end.clone()),
-                                range_key,
-                            )?,
-                        };
-                        if should_apply {
-                            std::mem::swap(&mut processed_line, &mut self.hold_space);
-                            std::mem::swap(&mut pattern_origins, &mut self.hold_origins);
-                            std::mem::swap(&mut pattern_terminated, &mut self.hold_terminated);
-                        }
+                    Command::GetAppend { .. } => {
+                        processed_line.push('\n');
+                        pattern_origins.append(processed_line.len(), &self.hold_origins);
+                        processed_line.push_str(&self.hold_space);
+                        pattern_terminated = self.hold_terminated;
                     }
-                    Command::ClearPatternSpace { range } => {
-                        self.clear_pattern_space(range.as_ref(), &mut processed_line);
+                    Command::Exchange { .. } => {
+                        std::mem::swap(&mut processed_line, &mut self.hold_space);
+                        std::mem::swap(&mut pattern_origins, &mut self.hold_origins);
+                        std::mem::swap(&mut pattern_terminated, &mut self.hold_terminated);
                     }
-                    Command::Group { range, .. } => {
-                        if let Some(range) = range
-                            && !self.should_apply_command_with_range(
-                                &processed_line,
-                                range,
-                                range_key,
-                            )?
-                        {
-                            next_index = end_index;
-                        }
+                    Command::ClearPatternSpace { .. } => {
+                        processed_line.clear();
                     }
+                    Command::Group { .. } => {}
                     _ => {
                         // Ignore other commands in streaming for now
                     }
@@ -1335,7 +1027,7 @@ impl StreamProcessor {
             file_path: source_name.to_string(),
             changes,
             all_lines: Vec::new(),
-            printed_lines: printed_lines.unwrap_or_default(),
+            printed_lines,
             is_streaming: true,
         })
     }
@@ -1437,7 +1129,7 @@ impl StreamProcessor {
     fn emit_explicit_print(
         &mut self,
         writer: &mut OutputWriter<impl Write>,
-        printed_lines: &mut Option<Vec<String>>,
+        printed_lines: &mut Vec<String>,
         record: Record<&str>,
         origins: &Origins,
     ) -> Result<()> {
@@ -1459,315 +1151,12 @@ impl StreamProcessor {
         Ok(())
     }
 
-    fn record_print(&self, printed_lines: &mut Option<Vec<String>>, line: &str) {
-        if let Some(printed_lines) = printed_lines {
-            let display = display_text(line, self.sub_engine.byte_mode());
-            if self.print_line_to_stdout {
-                println!("{}", display);
-            }
-            printed_lines.push(display);
+    fn record_print(&self, printed_lines: &mut Vec<String>, line: &str) {
+        let display = display_text(line, self.sub_engine.byte_mode());
+        if self.print_line_to_stdout {
+            println!("{}", display);
         }
-    }
-
-    fn check_pattern_range(
-        &mut self,
-        line: &str,
-        start_pat: AddressPattern<'_>,
-        end_pat: Option<AddressPattern<'_>>,
-        range_key: MixedRangeKey,
-    ) -> Result<bool> {
-        let state = self
-            .pattern_range_states
-            .entry(range_key)
-            .or_insert(PatternRangeState::LookingForStart);
-
-        let in_range = match state {
-            PatternRangeState::LookingForStart => {
-                if self.sub_engine.matches_pattern(start_pat, line)? {
-                    *state = PatternRangeState::InRange;
-                    true
-                } else {
-                    false
-                }
-            }
-            PatternRangeState::InRange => {
-                let ends_here = match end_pat {
-                    Some(pattern) => self.sub_engine.matches_pattern(pattern, line)?,
-                    None => self.current_is_last_line,
-                };
-                if ends_here {
-                    *state = PatternRangeState::LookingForStart;
-                }
-                true
-            }
-        };
-
-        Ok(in_range)
-    }
-
-    fn check_mixed_pattern_to_line(
-        &mut self,
-        line: &str,
-        start_pat: AddressPattern<'_>,
-        end_line: usize,
-        range_key: MixedRangeKey,
-    ) -> Result<bool> {
-        let state = self
-            .mixed_range_states
-            .entry(range_key)
-            .or_insert(MixedRangeState::LookingForPattern);
-
-        // An enclosing group can skip the exact closing line.
-        if matches!(state, MixedRangeState::InRangeUntilLine { target_line } if self.current_line > *target_line)
-        {
-            *state = MixedRangeState::LookingForPattern;
-        }
-        let in_range = match state {
-            MixedRangeState::LookingForPattern
-                if self.sub_engine.matches_pattern(start_pat, line)? =>
-            {
-                if self.current_line < end_line {
-                    *state = MixedRangeState::InRangeUntilLine {
-                        target_line: end_line,
-                    };
-                }
-                true
-            }
-            MixedRangeState::LookingForPattern => false,
-            MixedRangeState::InRangeUntilLine { target_line } => {
-                if self.current_line >= *target_line {
-                    *state = MixedRangeState::LookingForPattern;
-                }
-                true
-            }
-            _ => false,
-        };
-
-        Ok(in_range)
-    }
-
-    fn check_mixed_line_to_pattern(
-        &mut self,
-        line: &str,
-        start_line: usize,
-        end_pat: AddressPattern<'_>,
-        range_key: MixedRangeKey,
-    ) -> Result<bool> {
-        let state = self.mixed_range_states.entry(range_key).or_insert_with(|| {
-            if start_line == 0 {
-                // A zero-start range is already open when the first line is read.
-                MixedRangeState::InRangeUntilPattern
-            } else {
-                MixedRangeState::LookingForPattern
-            }
-        });
-
-        let in_range = match state {
-            MixedRangeState::LookingForPattern if self.current_line >= start_line => {
-                *state = MixedRangeState::InRangeUntilPattern;
-                true
-            }
-            MixedRangeState::LookingForPattern => false,
-            MixedRangeState::InRangeUntilPattern => {
-                if self.sub_engine.matches_pattern(end_pat, line)? {
-                    *state = MixedRangeState::Finished;
-                }
-                true
-            }
-            _ => false,
-        };
-
-        Ok(in_range)
-    }
-
-    fn check_relative_range(
-        &mut self,
-        line: &str,
-        pattern: AddressPattern<'_>,
-        offset: isize,
-        range_key: MixedRangeKey,
-    ) -> Result<bool> {
-        if let Some(&MixedRangeState::InRangeUntilLine { target_line }) =
-            self.mixed_range_states.get(&range_key)
-        {
-            if self.current_line >= target_line {
-                self.mixed_range_states.remove(&range_key);
-            }
-            if self.current_line <= target_line {
-                return Ok(true);
-            }
-        }
-
-        if !self.sub_engine.matches_pattern(pattern, line)? {
-            return Ok(false);
-        }
-
-        let target_line = self.current_line.saturating_add_signed(offset);
-        if target_line > self.current_line {
-            self.mixed_range_states
-                .insert(range_key, MixedRangeState::InRangeUntilLine { target_line });
-        }
-        Ok(true)
-    }
-
-    fn check_stepping(&self, start: usize, step: usize) -> bool {
-        if self.current_line < start {
-            false
-        } else {
-            (self.current_line - start).is_multiple_of(step)
-        }
-    }
-
-    fn step_start_range_contains(
-        &self,
-        start: &Address,
-        end: &Address,
-        line: &str,
-        open: &mut bool,
-    ) -> bool {
-        let past_end = matches!(end, Address::LineNumber(end) if self.current_line > *end);
-        if *open && past_end {
-            // A group can skip the closing line. GNU sed closes the active
-            // range on this visit and only looks for a start on a later visit.
-            *open = false;
-            return false;
-        }
-        let selected = *open || self.address_matches_current(start, line);
-        *open = selected && !past_end && !self.address_matches_current(end, line);
-        selected
-    }
-
-    fn clear_pattern_space(&self, address: Option<&Address>, line: &mut String) -> bool {
-        if line.is_empty()
-            || !address.is_none_or(|address| self.address_matches_current(address, line))
-        {
-            return false;
-        }
-        line.clear();
-        true
-    }
-
-    fn address_matches_current(&self, address: &Address, line: &str) -> bool {
-        self.sub_engine.matches_address(
-            address,
-            &AddressContext {
-                line,
-                line_number: self.current_line,
-                total_lines: None,
-                is_last_line: self.current_is_last_line,
-            },
-        )
-    }
-
-    // Called after selection. A regex may match the opening line too, so
-    // testing the end address again would emit a change prematurely.
-    fn range_ends_here(
-        &self,
-        range: &(Address, Address),
-        key: MixedRangeKey,
-        line: &str,
-        stepped_changes: &mut SteppedChanges,
-    ) -> bool {
-        use Address::*;
-        match range {
-            (LineNumber(start), LineNumber(end)) => self.current_line == *start.max(end),
-            (LineNumber(start), Relative { offset, .. }) => {
-                self.current_line == (*start).max(start.saturating_add_signed(*offset))
-            }
-            (_, Negated(_)) => true,
-            (Step { .. }, LineNumber(_) | LastLine) => {
-                stepped_changes.ends_here(key, self.current_line)
-            }
-            (_, LastLine) => self.current_is_last_line,
-            (LastLine, LineNumber(end)) => self.current_line >= *end,
-            // A range that opens on the last line has no later input on
-            // which to match a closing regex or a positive relative offset.
-            (LastLine, Pattern(_) | RangeEndPattern(_) | Regex { .. }) => false,
-            (LastLine, Relative { offset, .. }) => *offset <= 0,
-            (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
-            _ => {
-                !matches!(
-                    self.pattern_range_states.get(&key),
-                    Some(PatternRangeState::InRange)
-                ) && !matches!(
-                    self.mixed_range_states.get(&key),
-                    Some(
-                        MixedRangeState::InRangeUntilLine { .. }
-                            | MixedRangeState::InRangeUntilPattern
-                    )
-                )
-            }
-        }
-    }
-
-    fn should_apply_command_with_range(
-        &mut self,
-        line: &str,
-        range: &(Address, Address),
-        range_key: MixedRangeKey,
-    ) -> Result<bool> {
-        use Address::*;
-
-        let (start, end) = (&range.0, &range.1);
-        if start == end && matches!(start, Negated(_)) {
-            return Ok(self.address_matches_current(start, line));
-        }
-
-        // The parser stores a range's trailing bang on its second address.
-        // Evaluate both boundaries before inverting the selection.
-        let (end, negated) = match end {
-            Negated(inner) => (inner.as_ref(), true),
-            end => (end, false),
-        };
-        let regex_selection = match (start.pattern(), end.pattern(), start, end) {
-            (Some(pattern), _, _, _) if start == end => {
-                self.sub_engine.matches_pattern(pattern, line)
-            }
-            (Some(first), Some(last), _, _) => {
-                self.check_pattern_range(line, first, Some(last), range_key)
-            }
-            (Some(first), _, _, LastLine) => self.check_pattern_range(line, first, None, range_key),
-            (Some(first), _, _, LineNumber(last)) => {
-                self.check_mixed_pattern_to_line(line, first, *last, range_key)
-            }
-            (Some(first), _, _, Relative { offset, .. }) => {
-                self.check_relative_range(line, first, *offset, range_key)
-            }
-            (_, Some(last), LineNumber(first), _) => {
-                self.check_mixed_line_to_pattern(line, *first, last, range_key)
-            }
-            (_, Some(last), FirstLine, _) => {
-                self.check_mixed_line_to_pattern(line, 0, last, range_key)
-            }
-            _ => match (start, end) {
-                (FirstLine, FirstLine) => Ok(self.address_matches_current(start, line)),
-                (LineNumber(start), LineNumber(end)) => {
-                    Ok(self.current_line >= *start && self.current_line <= *start.max(end))
-                }
-                (LineNumber(start), Relative { offset, .. }) => {
-                    let end = start.saturating_add_signed(*offset);
-                    Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
-                }
-                (
-                    LastLine,
-                    LastLine
-                    | LineNumber(_)
-                    | Pattern(_)
-                    | RangeEndPattern(_)
-                    | Regex { .. }
-                    | Relative { .. },
-                ) => Ok(self.current_is_last_line),
-                (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
-                (Step { start, step }, LineNumber(end)) => {
-                    Ok(self.current_line <= *end && self.check_stepping(*start, *step))
-                }
-                (Step { start, step }, _) | (_, Step { start, step }) => {
-                    Ok(self.check_stepping(*start, *step))
-                }
-                _ => Ok(false),
-            },
-        };
-        regex_selection.map(|selected| selected ^ negated)
+        printed_lines.push(display);
     }
 }
 

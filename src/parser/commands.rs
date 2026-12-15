@@ -1,5 +1,5 @@
 use crate::command::{Address, Command};
-use crate::parser::address::{parse_address_for, parse_range};
+use crate::parser::address::{parse_address_field, parse_address_for, parse_range};
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow};
 
@@ -20,21 +20,8 @@ pub fn parse_delete(cmd: &str) -> Result<Command> {
 }
 
 pub(super) fn parse_delete_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
-    let addr_part = &cmd[..pos];
-
-    if addr_part.trim().is_empty() {
-        return Ok(Command::Delete {
-            range: (Address::LineNumber(1), Address::LastLine),
-        });
-    }
-
-    let range = parse_range(addr_part, sed)?;
-    match range {
-        None => Ok(Command::Delete {
-            range: (Address::LineNumber(1), Address::LastLine),
-        }),
-        Some(r) => Ok(Command::Delete { range: r }),
-    }
+    let range = parse_range(&cmd[..pos], sed)?.unwrap_or((Address::Any, Address::Any));
+    Ok(Command::Delete { range })
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -44,21 +31,8 @@ pub fn parse_print(cmd: &str) -> Result<Command> {
 }
 
 pub(super) fn parse_print_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
-    let addr_part = &cmd[..pos];
-
-    if addr_part.trim().is_empty() {
-        return Ok(Command::Print {
-            range: (Address::LineNumber(1), Address::LastLine),
-        });
-    }
-
-    let range = parse_range(addr_part, sed)?;
-    match range {
-        None => Ok(Command::Print {
-            range: (Address::LineNumber(1), Address::LastLine),
-        }),
-        Some(r) => Ok(Command::Print { range: r }),
-    }
+    let range = parse_range(&cmd[..pos], sed)?.unwrap_or((Address::Any, Address::Any));
+    Ok(Command::Print { range })
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -122,11 +96,7 @@ pub(super) fn parse_insert_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
 
     let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.trim_start().is_empty() {
-        Address::LineNumber(1)
-    } else {
-        parse_address_for(addr_part, sed)?
-    };
+    let address = parse_address_field(addr_part, sed, false)?.unwrap_or(Address::Any);
 
     Ok(Command::Insert {
         text: text.to_string(),
@@ -162,11 +132,7 @@ pub(super) fn parse_append_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
 
     let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.trim_start().is_empty() {
-        Address::LastLine
-    } else {
-        parse_address_for(addr_part, sed)?
-    };
+    let address = parse_address_field(addr_part, sed, false)?.unwrap_or(Address::Any);
 
     Ok(Command::Append {
         text: text.to_string(),
@@ -203,7 +169,7 @@ pub(super) fn parse_change_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
     let text = text.strip_prefix('\n').unwrap_or(text);
 
     let range = parse_range(addr_part, sed)?;
-    let range = range.unwrap_or((Address::LineNumber(1), Address::LastLine));
+    let range = range.unwrap_or((Address::Any, Address::Any));
 
     Ok(Command::Change {
         text: text.to_string(),
@@ -333,11 +299,7 @@ pub fn parse_print_line_number(cmd: &str) -> Result<Command> {
 
 pub(super) fn parse_print_line_number_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
     Ok(Command::PrintLineNumber { range })
 }
 
@@ -350,11 +312,7 @@ pub fn parse_print_filename(cmd: &str) -> Result<Command> {
 
 pub(super) fn parse_print_filename_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
     Ok(Command::PrintFilename { range })
 }
 
@@ -367,10 +325,6 @@ pub fn parse_clear_pattern_space(cmd: &str) -> Result<Command> {
 
 pub(super) fn parse_clear_pattern_space_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
     Ok(Command::ClearPatternSpace { range })
 }

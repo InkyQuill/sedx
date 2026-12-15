@@ -198,7 +198,7 @@ fn invalid_addresses_fail_before_any_input_is_processed() {
         "1,/[é/p",
         "999,/[é/p",
         "p; { 999{ 2,/[é/!p; }; }",
-        "{ /[é/!,/x/p; }",
+        "{ /[é/,/x/!p; }",
         "1~2,/[é/p",
     ] {
         for input in ["", "foo\n"] {

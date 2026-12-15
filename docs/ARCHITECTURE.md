@@ -160,8 +160,14 @@ pub enum Args {
 - `FirstLine` - Special address "0"
 - `LastLine` - Special address "$"
 - `Negated(Box<Address>)` - Inverted match with "!"
-- `Relative { base, offset }` - Relative offset (e.g., `/pattern/,+5`)
+- `Offset` and `NextMultiple` - Range endpoints counted from the opening visit (`+N` and `~N`)
 - `Step { start, step }` - Stepping (e.g., `1~2` for every 2nd line)
+
+Both processors flatten command visits and use the same address transition
+logic in `file_processor/common.rs`. Each command occurrence has its own range
+state. Group selection skips its body as a unit, and a branch can jump to a
+label inside a group. The result of the current visit determines whether
+`c` emits replacement text.
 
 ### src/parser/ - Expression Parsing
 

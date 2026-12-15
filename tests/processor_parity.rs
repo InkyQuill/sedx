@@ -387,10 +387,6 @@ fn mixed_ranges_and_negation_include_the_correct_boundaries() {
         ("/OPEN/,+2p", "OPEN\nOPEN\nCLOSE\nOPEN\ninside\nCLOSE\n"),
         ("/OPEN/,/CLOSE/!p", "before\ngap\nafter\n"),
         (
-            "/OPEN/,/CLOSE/!!p",
-            "OPEN\nOPEN\nCLOSE\nOPEN\ninside\nCLOSE\n",
-        ),
-        (
             "4,2!p",
             "before\nOPEN\nOPEN\ngap\nOPEN\ninside\nCLOSE\nafter\n",
         ),
@@ -405,7 +401,7 @@ fn mixed_ranges_and_negation_include_the_correct_boundaries() {
 }
 
 #[test]
-fn same_line_branch_reentry_does_not_close_a_new_regex_range() {
+fn same_line_branch_reentry_can_close_an_open_regex_range() {
     let home = TempDir::new().unwrap();
     sedx_isolated(home.path())
         .args([
@@ -415,7 +411,7 @@ fn same_line_branch_reentry_does_not_close_a_new_regex_range() {
         .write_stdin("outside\nMARK\nmiddle\nMARK\nafter\n")
         .assert()
         .success()
-        .stdout("MARK\nmark\nmiddle\nMARK\n");
+        .stdout("MARK\nmark\nMARK\nmark\n");
 }
 
 #[test]

@@ -142,6 +142,70 @@ pub enum Command {
     ClearPatternSpace { range: Option<Address> },
 }
 
+/// The addresses attached to one command occurrence.
+pub(crate) enum CommandAddress<'a> {
+    Any,
+    Single(&'a Address),
+    Range(&'a Address, &'a Address),
+}
+
+impl<'a> CommandAddress<'a> {
+    fn from_field(address: &'a Address) -> Self {
+        match address {
+            Address::Any => Self::Any,
+            Address::Pair(start, end) => Self::Range(start, end),
+            _ => Self::Single(address),
+        }
+    }
+}
+
+impl Command {
+    pub(crate) fn address(&self) -> CommandAddress<'_> {
+        use CommandAddress::{Any, Range, Single};
+        let pair = match self {
+            Self::Substitution { range, .. }
+            | Self::Group { range, .. }
+            | Self::Hold { range }
+            | Self::HoldAppend { range }
+            | Self::Get { range }
+            | Self::GetAppend { range }
+            | Self::Exchange { range }
+            | Self::Next { range }
+            | Self::NextAppend { range }
+            | Self::PrintFirstLine { range }
+            | Self::DeleteFirstLine { range }
+            | Self::Branch { range, .. }
+            | Self::Test { range, .. }
+            | Self::TestFalse { range, .. } => range.as_ref(),
+            Self::Delete { range } | Self::Print { range } | Self::Change { range, .. } => {
+                Some(range)
+            }
+            Self::Insert { address, .. } | Self::Append { address, .. } => {
+                return CommandAddress::from_field(address);
+            }
+            Self::Quit { address } | Self::QuitWithoutPrint { address } => {
+                return address.as_ref().map_or(Any, Single);
+            }
+            Self::ReadFile { range, .. }
+            | Self::ReadLine { range, .. }
+            | Self::WriteFile { range, .. }
+            | Self::WriteFirstLine { range, .. }
+            | Self::PrintLineNumber { range }
+            | Self::PrintFilename { range }
+            | Self::ClearPatternSpace { range } => {
+                return range.as_ref().map_or(Any, CommandAddress::from_field);
+            }
+            Self::Label { .. } => return Any,
+        };
+        match pair {
+            None => Any,
+            Some((start, Address::RangeEnd(end))) => Range(start, end),
+            Some((start, end)) if start == end => CommandAddress::from_field(start),
+            Some((start, end)) => Range(start, end),
+        }
+    }
+}
+
 /// Substitution flags.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct SubstitutionFlags {
@@ -188,6 +252,21 @@ pub(crate) enum AddressOccurrence {
 /// Unified address representation
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Address {
+    /// An address pair held in a command field of type Address.
+    Pair(Box<Address>, Box<Address>),
+
+    /// An implicit address that selects every visit.
+    Any,
+
+    /// An explicit second address when both fields of the legacy pair are identical.
+    RangeEnd(Box<Address>),
+
+    /// End the range this many input lines after opening.
+    Offset(usize),
+
+    /// End the range at the next multiple of this line number.
+    NextMultiple(usize),
+
     /// Specific line number (e.g., 10)
     LineNumber(usize),
 
@@ -208,7 +287,7 @@ pub enum Address {
         occurrence: RegexOccurrence,
     },
 
-    /// First line (special address "0")
+    /// Special zero address used by 0,/regex/ and 0r.
     FirstLine,
 
     /// Last line (special address "$")

@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::parser::address::parse_address_for;
+use crate::parser::address::parse_address_field;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow, bail};
 
@@ -26,11 +26,7 @@ pub fn parse_read_file(cmd: &str) -> Result<Command> {
 pub(super) fn parse_read_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
     let rest_part = &cmd[pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, true)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -68,11 +64,7 @@ pub fn parse_write_file(cmd: &str) -> Result<Command> {
 pub(super) fn parse_write_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
     let rest_part = &cmd[pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -110,11 +102,7 @@ pub fn parse_read_line(cmd: &str) -> Result<Command> {
 pub(super) fn parse_read_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
     let rest_part = &cmd[pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -152,11 +140,7 @@ pub fn parse_write_first_line(cmd: &str) -> Result<Command> {
 pub(super) fn parse_write_first_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
     let address_part = &cmd[..pos];
     let rest_part = &cmd[pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(address_part, sed)?)
-    };
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
