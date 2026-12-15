@@ -51,6 +51,8 @@ Addresses include one-based line numbers, the last-line address `$`, regular exp
 
 On stdin and with `--no-streaming`, a regex range includes its opening line and the next line that matches the closing regex, along with every selected line in between. For example, `/MARK/,/MARK/p` includes the lines between two occurrences of `MARK`. When the second line number precedes the first, as in `4,2p`, the range selects only the first addressed line. Each command, including a command inside a nested group, evaluates its own addresses. Range state starts fresh for each input file.
 
+The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four.
+
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
 Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.

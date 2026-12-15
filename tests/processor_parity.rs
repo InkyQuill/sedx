@@ -25,6 +25,54 @@ fn no_streaming_pattern_range_delete_removes_middle_lines() {
 }
 
 #[test]
+fn change_uses_the_effective_range_end_in_memory() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    for (script, input, expected) in [
+        (
+            r"4,2c\replacement",
+            "one\ntwo\nthree\nfour\nfive\n",
+            "one\ntwo\nthree\nreplacement\nfive\n",
+        ),
+        (
+            r"/MARK/,/MARK/c\replacement",
+            "before\nMARK\nmiddle\nMARK\nafter\n",
+            "before\nreplacement\nafter\n",
+        ),
+        (
+            "{ /MARK/,/MARK/c\\replacement\n}",
+            "MARK\nfirst\nMARK\ngap\nMARK\nsecond\nMARK\nafter\n",
+            "replacement\ngap\nreplacement\nafter\n",
+        ),
+        (
+            r"/MARK/,/MARK/!c\replacement",
+            "before\nMARK\nmiddle\nMARK\nafter\n",
+            "replacement\nMARK\nmiddle\nMARK\nreplacement\n",
+        ),
+    ] {
+        sedx_isolated(dir)
+            .args(["--no-streaming", script])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+
+        let file = write_file(dir, "change.txt", input);
+        sedx_isolated(dir)
+            .args([
+                "--no-streaming",
+                "--force",
+                "--no-backup",
+                script,
+                file.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+        assert_eq!(read_file(&file), expected, "{script}");
+    }
+}
+
+#[test]
 fn duplicate_pattern_ranges_do_not_share_in_memory_state() {
     let home = TempDir::new().unwrap();
     sedx_isolated(home.path())
