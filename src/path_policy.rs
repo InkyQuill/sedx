@@ -131,6 +131,27 @@ pub(crate) fn open_input(path: &Path) -> Result<File> {
     open_checked(path, OpenOptions::new().read(true))
 }
 
+// Resolve a file location without requiring the final component to exist.
+pub(crate) fn file_location(path: &Path) -> Result<Option<PathBuf>> {
+    let Some(name) = path.file_name() else {
+        return Ok(None);
+    };
+    let parent = path.parent().context("Expected a file path")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    match fs::canonicalize(parent) {
+        Ok(parent) => Ok(Some(parent.join(name))),
+        // A write cannot create the file while its parent is missing.
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("Cannot resolve directory: {}", parent.display()))
+        }
+    }
+}
+
 pub(crate) fn open_output(path: &Path, create: bool) -> Result<File> {
     let file = open_untruncated_output(path, create)?;
     truncate_output(&file, path)?;

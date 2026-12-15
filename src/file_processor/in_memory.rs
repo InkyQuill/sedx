@@ -401,6 +401,7 @@ fn render_records(records: &[Emission]) -> Result<String> {
 pub(crate) struct WriteOutputs {
     outputs: Arc<Mutex<HashMap<String, WriteOutput>>>,
     inputs: Arc<HashSet<path_policy::FileIdentity>>,
+    input_locations: Arc<HashSet<PathBuf>>,
 }
 
 impl WriteOutputs {
@@ -416,7 +417,11 @@ impl WriteOutputs {
             )
         }) {
             let mut inputs = HashSet::new();
+            let mut input_locations = HashSet::new();
             for path in paths {
+                if let Some(location) = path_policy::file_location(path)? {
+                    input_locations.insert(location);
+                }
                 if path_policy::validate_operand(path)?.is_some() {
                     inputs.insert(path_policy::FileIdentity::of(&path_policy::open_input(
                         path,
@@ -424,6 +429,7 @@ impl WriteOutputs {
                 }
             }
             outputs.inputs = Arc::new(inputs);
+            outputs.input_locations = Arc::new(input_locations);
         }
         Ok(outputs)
     }
@@ -709,6 +715,15 @@ impl FileProcessor {
                 if let Command::WriteFile { filename, .. }
                 | Command::WriteFirstLine { filename, .. } = cmd
                 {
+                    let path = Path::new(filename);
+                    if !self.write_outputs.input_locations.is_empty()
+                        && path_policy::file_location(path)?.is_some_and(|location| {
+                            self.write_outputs.input_locations.contains(&location)
+                        })
+                    {
+                        input_outputs.insert(filename.as_str());
+                        continue;
+                    }
                     if current_input.is_none()
                         && let Some((_, file)) = input
                     {
@@ -725,7 +740,6 @@ impl FileProcessor {
                             }
                         }
                         Entry::Vacant(entry) => {
-                            let path = Path::new(filename);
                             let file = path_policy::open_untruncated_output(path, true)?;
                             let identity = path_policy::FileIdentity::of(&file)?;
                             if is_input(identity) {

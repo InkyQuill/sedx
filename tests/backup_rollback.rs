@@ -158,6 +158,66 @@ fn script_outputs_protect_inputs_during_preview_and_backup() {
 }
 
 #[test]
+fn script_outputs_do_not_create_missing_positional_inputs() {
+    let original = "1\n2\n3\n";
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for write in ["w", "W"] {
+                let home = TempDir::new().unwrap();
+                let dir = home.path();
+                let input = write_file(dir, "input", original);
+                let later = dir.join("later");
+                std::fs::create_dir(dir.join("sub")).unwrap();
+                for destination in ["later", "./later", "sub/../later", later.to_str().unwrap()] {
+                    let command = |address: &str| {
+                        let script = format!("{address}{write} {destination}");
+                        let mut cmd = sedx_isolated(dir);
+                        cmd.current_dir(dir)
+                            .args([mode, dialect, "--json", "-e", &script, "-e", "s/1/X/"]);
+                        cmd
+                    };
+                    let pristine = || {
+                        assert_eq!(read_file(&input), original);
+                        assert!(!later.exists(), "{destination}");
+                        assert!(!backups_dir(dir).exists());
+                    };
+                    let selected = command("1")
+                        .args(["--interactive", "input", "later"])
+                        .write_stdin("n\n")
+                        .assert()
+                        .failure()
+                        .stderr(predicate::str::contains(
+                            "Script output refers to an input file",
+                        ));
+                    let report: Value =
+                        serde_json::from_slice(&selected.get_output().stdout).unwrap();
+                    assert_eq!(report["files"], serde_json::json!([]));
+                    pristine();
+
+                    let cancelled = command("4,5")
+                        .args(["--interactive", "input", "later"])
+                        .write_stdin("n\n")
+                        .assert()
+                        .success()
+                        .stderr(predicate::str::contains("Operation cancelled"));
+                    let report: Value =
+                        serde_json::from_slice(&cancelled.get_output().stdout).unwrap();
+                    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+                    assert_eq!(report["files"][0]["changes"][0]["line_number"], 1);
+                    pristine();
+
+                    command("1")
+                        .args(["--dry-run", "input", "later"])
+                        .assert()
+                        .success();
+                    pristine();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rollback_ignores_abandoned_staging_directory() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "a", "foo\r\n");
