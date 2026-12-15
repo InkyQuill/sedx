@@ -69,15 +69,6 @@ struct PatternPosition {
     output_start: Option<usize>,
 }
 
-fn change_report_line(range: &(Address, Address), input_line: usize, output_line: usize) -> usize {
-    // Range changes report their closing input line alongside the deleted input lines.
-    if range.0 == range.1 {
-        output_line
-    } else {
-        input_line
-    }
-}
-
 impl<W> OutputWriter<W> {
     fn report_line(&self) -> Option<usize> {
         self.next_line.filter(|_| self.collect_changes)
@@ -607,9 +598,8 @@ impl StreamProcessor {
                                 let replacement_line = writer.report_line();
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
-                                change_replacement = replacement_line.map(|output_line| {
-                                    (change_report_line(range, line_num, output_line), text)
-                                });
+                                change_replacement = replacement_line
+                                    .map(|line| (line, text, is_bounded_step(range)));
                             }
                             skip_line = true;
                             break;
@@ -832,6 +822,22 @@ impl StreamProcessor {
                 && current_original_line == processed_line
                 && !current_original_line.contains('\n')
                 && !suppress_default_output;
+            if should_quit_after_line
+                && self.no_default_output
+                && track_edits
+                && let (Some(edits), Some(output)) = (&mut self.pattern_edits, output_start)
+            {
+                // Match only the output of this pattern space against its input.
+                let start = line_num - current_original_line.split('\n').count();
+                serde_json::to_writer(
+                    edits,
+                    &PatternEdit {
+                        input: start..start,
+                        output: output - 1..output - 1,
+                        replacement: None,
+                    },
+                )?;
+            }
             if skip_line {
                 let input_start = line_num + 1 - current_original_line.split('\n').count();
                 if track_edits
@@ -849,17 +855,32 @@ impl StreamProcessor {
                 }
                 if collect_changes {
                     self.flush_buffer_to_changes(&mut changes);
-                    for (offset, original) in current_original_line.split('\n').enumerate() {
-                        if let Some((line_number, replacement)) = change_replacement.take() {
-                            changes.push(LineChange {
-                                line_number,
-                                change_type: ChangeType::Modified,
-                                content: replacement.clone(),
-                                old_content: Some(original.to_owned()),
-                            });
-                        } else {
-                            changes.push(deleted_line(input_start + offset, original.to_owned()));
+                    let originals = current_original_line.split('\n');
+                    if let Some((output_line, replacement, stepped)) = change_replacement {
+                        let new = replacement.split('\n');
+                        if originals.clone().ne(new.clone()) {
+                            let edit = PatternEdit {
+                                input: input_start - 1..line_num,
+                                output: output_line - 1..output_line - 1 + new.clone().count(),
+                                replacement: Some(output_line - 1),
+                            };
+                            changes.extend(
+                                edit.changes(originals.map(str::to_owned), new.map(str::to_owned))
+                                    .map(|mut change| {
+                                        // Keep the closing input address used by stepped ranges.
+                                        if stepped && change.change_type == ChangeType::Modified {
+                                            change.line_number = input_start;
+                                        }
+                                        change
+                                    }),
+                            );
                         }
+                    } else {
+                        changes.extend((input_start..).zip(originals).map(
+                            |(line_number, original)| {
+                                deleted_line(line_number, original.to_owned())
+                            },
+                        ));
                     }
                     self.context_lines_to_read = self.context_size;
                 }

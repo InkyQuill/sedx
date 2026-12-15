@@ -183,6 +183,7 @@ fn execute_command(
     let quiet_print = quiet && contains_explicit_print(&commands, false);
     let quiet_cycle = quiet && contains_cycle_exit(&commands);
     let quiet_rewrite = quiet_print || quiet_cycle && can_modify_files;
+    let quiet_quit_preview = json && quiet && !quiet_rewrite && contains_streaming_quit(&commands);
     let show_selection_diff =
         quiet_print && (dry_run || interactive) && !contains_explicit_print(&commands, true);
     let supports_streaming = can_use_streaming(&commands);
@@ -231,8 +232,8 @@ fn execute_command(
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(!json && (!can_modify_files || show_selection_diff))
                     .with_dry_run(true);
-            if quiet_rewrite {
-                let preview = if interactive && !dry_run {
+            if quiet_rewrite || quiet_quit_preview {
+                let preview = if quiet_rewrite && interactive && !dry_run {
                     (|| {
                         let mut json_changes = json.then(JsonChanges::new).transpose()?;
                         let mut text_changes = Vec::new();
@@ -268,7 +269,7 @@ fn execute_command(
                         .map(|(diff, changed)| (diff, changed, None))
                 };
                 preview.map(|(diff, changed, changes)| {
-                    if changed {
+                    if changed && quiet_rewrite {
                         streaming_rewrites.insert(file_path);
                     }
                     (diff, changes)
@@ -298,14 +299,15 @@ fn execute_command(
         }
     }
 
-    let has_changes = !streaming_rewrites.is_empty()
-        || diffs.iter().any(|(diff, _)| {
-            !(quiet_rewrite && diff.is_streaming)
-                && diff
-                    .changes
-                    .iter()
-                    .any(|line| line.change_type != ChangeType::Unchanged)
-        });
+    let has_changes = !quiet_quit_preview
+        && (!streaming_rewrites.is_empty()
+            || diffs.iter().any(|(diff, _)| {
+                !(quiet_rewrite && diff.is_streaming)
+                    && diff
+                        .changes
+                        .iter()
+                        .any(|line| line.change_type != ChangeType::Unchanged)
+            }));
 
     if dry_run || !has_changes || interactive {
         if json {
@@ -539,6 +541,14 @@ fn contains_cycle_exit(commands: &[Command]) -> bool {
         | Command::Next { .. }
         | Command::NextAppend { .. } => true,
         Command::Group { commands, .. } => contains_cycle_exit(commands),
+        _ => false,
+    })
+}
+
+fn contains_streaming_quit(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Quit { .. } => true,
+        Command::Group { commands, .. } => contains_streaming_quit(commands),
         _ => false,
     })
 }

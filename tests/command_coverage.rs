@@ -1431,3 +1431,118 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
         }
     }
 }
+
+#[test]
+fn cycle_exit_reports_quiet_quit_on_every_consumed_line() {
+    let home = TempDir::new().unwrap();
+    let input = "aa\nbb\ncc\n";
+    for (script, output, deleted_lines, prints) in [
+        ("q", input, &[1, 2, 3][..], &[][..]),
+        ("{{1q}}", input, &[1, 2, 3][..], &[][..]),
+        ("{{3q}}", input, &[1, 2, 3][..], &[][..]),
+        ("N;q", input, &[1, 2, 3][..], &[][..]),
+        ("{N;{{q}}}", input, &[1, 2, 3][..], &[][..]),
+        ("1p;{{2q}};1p", "aa\naa\n", &[2, 3][..], &["aa", "aa"][..]),
+        ("2p;{{2q}};p", "aa\nbb\n", &[3][..], &["aa", "bb"][..]),
+        ("2p;{{2q}};3p", "bb\n", &[1, 3][..], &["bb"][..]),
+        ("p;N;{{q}};p", "aa\n", &[2, 3][..], &["aa"][..]),
+        ("N;p;{{q}};p", "aa\nbb\n", &[3][..], &["aa\nbb"][..]),
+    ] {
+        let expected: Vec<_> = input
+            .lines()
+            .enumerate()
+            .filter(|(index, _)| deleted_lines.contains(&(index + 1)))
+            .map(|(index, content)| {
+                serde_json::json!({
+                    "line_number": index + 1,
+                    "change_type": "deleted",
+                    "content": content,
+                    "old_content": null
+                })
+            })
+            .collect();
+        for mode in ["--streaming", "--no-streaming"] {
+            for dry_run in [true, false] {
+                let file = write_file(home.path(), "input", input);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "-n", "--json", "--force", "--no-backup"])
+                    .args(dry_run.then_some("--dry-run"))
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &report["files"][0];
+                let deleted: Vec<_> = report["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|change| change["change_type"] == "deleted")
+                    .cloned()
+                    .collect();
+                let case = format!("{mode} {script} dry_run={dry_run}");
+                assert_eq!(report["is_streaming"], mode == "--streaming", "{case}");
+                assert_eq!(deleted, expected, "{case}");
+                assert_eq!(report["printed_lines"], serde_json::json!(prints), "{case}");
+                assert_eq!(
+                    read_file(&file),
+                    if dry_run { input } else { output },
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cycle_exit_reports_each_physical_line_of_change_after_n() {
+    let home = TempDir::new().unwrap();
+    let input = "aa\nbb\n";
+    for address in ["", "2", "1,2"] {
+        for replacement in ["Z", "Z\nW"] {
+            let change = format!("{address}c\\{replacement}");
+            for script in [format!("N;{change}"), format!("{{N;{{{change}}}}}")] {
+                let mut expected = vec![serde_json::json!({
+                    "line_number": 1, "change_type": "modified", "content": "Z", "old_content": "aa"
+                })];
+                if replacement.contains('\n') {
+                    expected.push(serde_json::json!({
+                        "line_number": 2, "change_type": "added", "content": "W", "old_content": null
+                    }));
+                }
+                expected.push(serde_json::json!({
+                    "line_number": 2, "change_type": "deleted", "content": "bb", "old_content": null
+                }));
+                let output = format!("{replacement}\n");
+                for quiet in [true, false] {
+                    for mode in ["--streaming", "--no-streaming"] {
+                        for dry_run in [true, false] {
+                            let file = write_file(home.path(), "input", input);
+                            let result = sedx_isolated(home.path())
+                                .args([mode, "--json", "--force", "--no-backup"])
+                                .args(quiet.then_some("-n"))
+                                .args(dry_run.then_some("--dry-run"))
+                                .arg(&script)
+                                .arg(&file)
+                                .assert()
+                                .success();
+                            let report: serde_json::Value =
+                                serde_json::from_slice(&result.get_output().stdout).unwrap();
+                            let report = &report["files"][0];
+                            let case = format!("{mode} {script} quiet={quiet} dry_run={dry_run}");
+                            assert_eq!(report["is_streaming"], mode == "--streaming", "{case}");
+                            assert_eq!(report["changes"], serde_json::json!(expected), "{case}");
+                            assert_eq!(report["printed_lines"], serde_json::json!([]), "{case}");
+                            assert_eq!(
+                                read_file(&file),
+                                if dry_run { input } else { &output },
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

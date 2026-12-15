@@ -541,6 +541,17 @@ impl FileProcessor {
             }
 
             if let Some(edits) = &mut edits {
+                if quit && self.no_default_output && !state.deleted {
+                    // Output selected in earlier cycles cannot replace the
+                    // unprinted input at the point where q stops.
+                    let start = ranges.pattern_start;
+                    let output = output_count + prefix_lines;
+                    edits.push(PatternEdit {
+                        input: start..start,
+                        output: output..output,
+                        replacement: None,
+                    });
+                }
                 let pattern_output_end = output_count
                     + full_output[cycle_output_start..]
                         .iter()
