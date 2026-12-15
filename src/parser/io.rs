@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::parser::address::parse_address;
+use crate::parser::address::parse_address_for;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow, bail};
 
@@ -12,6 +12,7 @@ pub fn is_inside_pattern_address(cmd: &str, pos: usize) -> bool {
     super::address::scan_address_prefix(&cmd[..limit]).is_err()
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_file(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
     let r_pos = super::commands::find_command_char(cmd)
@@ -19,12 +20,16 @@ pub fn parse_read_file(cmd: &str) -> Result<Command> {
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Read file command missing 'r'"))?;
 
-    let address_part = &cmd[..r_pos];
-    let rest_part = &cmd[r_pos..];
+    parse_read_file_at(cmd, r_pos, false)
+}
+
+pub(super) fn parse_read_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part)?)
+        Some(parse_address_for(address_part, sed)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -49,6 +54,7 @@ pub fn parse_read_file(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_write_file(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
     let w_pos = super::commands::find_command_char(cmd)
@@ -56,12 +62,16 @@ pub fn parse_write_file(cmd: &str) -> Result<Command> {
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Write file command missing 'w'"))?;
 
-    let address_part = &cmd[..w_pos];
-    let rest_part = &cmd[w_pos..];
+    parse_write_file_at(cmd, w_pos, false)
+}
+
+pub(super) fn parse_write_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part)?)
+        Some(parse_address_for(address_part, sed)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -86,6 +96,7 @@ pub fn parse_write_file(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_line(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
     let r_pos = super::commands::find_command_char(cmd)
@@ -93,12 +104,16 @@ pub fn parse_read_line(cmd: &str) -> Result<Command> {
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Read line command missing 'R'"))?;
 
-    let address_part = &cmd[..r_pos];
-    let rest_part = &cmd[r_pos..];
+    parse_read_line_at(cmd, r_pos, false)
+}
+
+pub(super) fn parse_read_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part)?)
+        Some(parse_address_for(address_part, sed)?)
     };
 
     let filename_part = &rest_part[1..];
@@ -123,6 +138,7 @@ pub fn parse_read_line(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_write_first_line(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
     let w_pos = super::commands::find_command_char(cmd)
@@ -130,12 +146,16 @@ pub fn parse_write_first_line(cmd: &str) -> Result<Command> {
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Write first line command missing 'W'"))?;
 
-    let address_part = &cmd[..w_pos];
-    let rest_part = &cmd[w_pos..];
+    parse_write_first_line_at(cmd, w_pos, false)
+}
+
+pub(super) fn parse_write_first_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part)?)
+        Some(parse_address_for(address_part, sed)?)
     };
 
     let filename_part = &rest_part[1..];

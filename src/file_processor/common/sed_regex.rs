@@ -1,7 +1,7 @@
 //! BRE and ERE operate on original bytes, including embedded NUL.
 use super::Origins;
 use crate::command::{AddressPattern, SubstitutionFlags};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -51,6 +51,7 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
                 }
                 control.to_ascii_uppercase() ^ 64
             }
+            b'c' => b'\\',
             b'x' | b'd' | b'o' => {
                 let base = match kind {
                     b'x' => 16,
@@ -88,7 +89,7 @@ pub(super) struct Engine(Mutex<State>);
 #[derive(Default)]
 struct State {
     patterns: HashMap<Key, Backend>,
-    replacements: HashMap<String, std::sync::Arc<[u8]>>,
+    replacements: HashMap<String, std::sync::Arc<Replacement>>,
     last: Option<Key>,
     error: Option<anyhow::Error>,
 }
@@ -120,11 +121,11 @@ impl State {
         Ok(&self.patterns[key])
     }
 
-    fn replacement(&mut self, text: &str) -> Result<std::sync::Arc<[u8]>> {
+    fn replacement(&mut self, text: &str) -> Result<std::sync::Arc<Replacement>> {
         if let Some(compiled) = self.replacements.get(text) {
             return Ok(compiled.clone());
         }
-        let compiled = std::sync::Arc::<[u8]>::from(normalize(text, true)?);
+        let compiled = std::sync::Arc::new(Replacement::parse(&normalize(text, true)?));
         self.replacements.insert(text.to_owned(), compiled.clone());
         Ok(compiled)
     }
@@ -179,19 +180,7 @@ impl Engine {
             state.compile(&key, extended)?.groups
         };
         if let Some(text) = replacement {
-            let normalized = state.replacement(text)?;
-            let mut chars = normalized.iter().copied();
-            while let Some(ch) = chars.next() {
-                if ch == b'\\'
-                    && let Some(n @ b'1'..=b'9') = chars.next()
-                {
-                    ensure!(
-                        usize::from(n - b'0') <= groups,
-                        "invalid reference \\{} in replacement",
-                        char::from(n)
-                    );
-                }
-            }
+            state.replacement(text)?.validate(groups)?;
         }
         Ok(())
     }
@@ -233,6 +222,7 @@ impl Engine {
             Key::new(pattern, flags.case_insensitive, flags.multiline),
             extended,
         )?;
+        replacement.validate(regex.groups)?;
         let input = bytes(line);
         let mut output = String::new();
         let mut edits = Vec::new();
@@ -261,7 +251,7 @@ impl Engine {
             stored_offset += stored_len(&input[copied..whole.start]);
             let end = stored_offset + stored_len(&input[whole.clone()]);
             let before = output.len();
-            expand(&mut output, &replacement, &groups, &input)?;
+            replacement.expand(regex, &mut output, &groups, &input)?;
             if output[before..]
                 .chars()
                 .ne(input[whole.clone()].iter().copied().map(char::from))
@@ -287,44 +277,139 @@ fn stored_len(input: &[u8]) -> usize {
     input.len() + input.iter().filter(|b| !b.is_ascii()).count()
 }
 
-fn expand(out: &mut String, replacement: &[u8], groups: &Captures, input: &[u8]) -> Result<()> {
-    let mut chars = replacement.iter();
-    let mut next_case = None;
-    let mut persistent_case = None;
-    while let Some(ch) = chars.next() {
-        let data = match ch {
-            b'&' => &input[groups[0].clone().unwrap()],
-            b'\\' => match chars.next() {
-                Some(n @ b'0'..=b'9') => {
-                    let Some(range) = &groups[usize::from(n - b'0')] else {
+#[derive(Default)]
+struct Replacement {
+    parts: Vec<ReplacementPart>,
+    max_group: usize,
+}
+
+#[derive(Default)]
+struct ReplacementPart {
+    literal: Vec<u8>,
+    group: Option<usize>,
+    first_case: Option<bool>,
+    rest_case: Option<bool>,
+}
+
+impl Replacement {
+    fn parse(source: &[u8]) -> Self {
+        let mut replacement = Self::default();
+        let mut part = ReplacementPart::default();
+        let mut bytes = source.iter().copied();
+        while let Some(byte) = bytes.next() {
+            let group = match byte {
+                b'&' => 0,
+                b'\\' => match bytes.next() {
+                    Some(n @ b'0'..=b'9') => usize::from(n - b'0'),
+                    Some(kind @ (b'u' | b'l' | b'U' | b'L' | b'E')) => {
+                        let rest_case = part.rest_case;
+                        replacement.parts.push(part);
+                        part = ReplacementPart {
+                            first_case: match kind {
+                                b'u' => Some(true),
+                                b'l' => Some(false),
+                                _ => None,
+                            },
+                            rest_case: match kind {
+                                b'U' => Some(true),
+                                b'L' => Some(false),
+                                b'E' => None,
+                                _ => rest_case,
+                            },
+                            ..Default::default()
+                        };
                         continue;
-                    };
-                    &input[range.clone()]
-                }
-                Some(kind @ (b'u' | b'l')) => {
-                    next_case = Some(*kind == b'u');
+                    }
+                    literal => {
+                        // An escape starts a new literal run in GNU sed.
+                        let rest_case = part.rest_case;
+                        replacement.parts.push(part);
+                        part = ReplacementPart {
+                            literal: vec![literal.unwrap_or(b'\\')],
+                            rest_case,
+                            ..Default::default()
+                        };
+                        continue;
+                    }
+                },
+                _ => {
+                    part.literal.push(byte);
                     continue;
                 }
-                Some(kind @ (b'U' | b'L' | b'E')) => {
-                    persistent_case = (*kind != b'E').then_some(*kind == b'U');
-                    next_case = None;
-                    continue;
-                }
-                Some(literal) => std::slice::from_ref(literal),
-                None => bail!("trailing backslash in replacement"),
-            },
-            _ => std::slice::from_ref(ch),
-        };
-        for &byte in data {
-            let value = match next_case.take().or(persistent_case) {
-                Some(true) => byte.to_ascii_uppercase(),
-                Some(false) => byte.to_ascii_lowercase(),
-                None => byte,
             };
-            out.push(char::from(value));
+            part.group = Some(group);
+            replacement.max_group = replacement.max_group.max(group);
+            let rest_case = part.rest_case;
+            replacement.parts.push(part);
+            part = ReplacementPart {
+                rest_case,
+                ..Default::default()
+            };
         }
+        replacement.parts.push(part);
+        replacement
     }
-    Ok(())
+
+    fn validate(&self, groups: usize) -> Result<()> {
+        ensure!(
+            self.max_group <= groups,
+            "invalid reference \\{} in replacement",
+            self.max_group
+        );
+        Ok(())
+    }
+
+    fn expand(
+        &self,
+        regex: &Backend,
+        out: &mut String,
+        groups: &Captures,
+        input: &[u8],
+    ) -> Result<()> {
+        let mut pending = None;
+        for part in &self.parts {
+            let mut first_case = part.first_case.or(pending.take());
+            if !part.literal.is_empty() {
+                append_replacement_bytes(
+                    regex,
+                    out,
+                    &part.literal,
+                    first_case.take(),
+                    part.rest_case,
+                )?;
+            }
+            if let Some(group) = part.group {
+                if let Some(range) = &groups[group]
+                    && !range.is_empty()
+                {
+                    append_replacement_bytes(
+                        regex,
+                        out,
+                        &input[range.clone()],
+                        first_case,
+                        part.rest_case,
+                    )?;
+                } else if part.first_case.is_some() {
+                    pending = first_case;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn append_replacement_bytes(
+    regex: &Backend,
+    out: &mut String,
+    input: &[u8],
+    first: Option<bool>,
+    rest: Option<bool>,
+) -> Result<()> {
+    if first.is_none() && rest.is_none() {
+        out.extend(input.iter().copied().map(char::from));
+        return Ok(());
+    }
+    regex.append_case(out, input, first, rest)
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -376,6 +461,23 @@ impl Backend {
             groups: regex.captures_len() - 1,
             regex,
         })
+    }
+
+    fn append_case(
+        &self,
+        out: &mut String,
+        input: &[u8],
+        mut first: Option<bool>,
+        rest: Option<bool>,
+    ) -> Result<()> {
+        out.extend(input.iter().map(|&byte| {
+            char::from(match first.take().or(rest) {
+                Some(true) => byte.to_ascii_uppercase(),
+                Some(false) => byte.to_ascii_lowercase(),
+                None => byte,
+            })
+        }));
+        Ok(())
     }
 
     fn search(&self, input: &[u8], start: usize) -> Result<Option<Captures>> {

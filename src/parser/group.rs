@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::parser::address::parse_optional_range;
+use crate::parser::address::parse_range;
 use anyhow::{Result, bail};
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -22,7 +22,7 @@ pub(super) fn parse_group_at<'a>(
         bail!("group nesting exceeds {} levels", super::MAX_NESTING);
     }
     let (address, body) = super::split_at_command(cmd, pos, '{')?;
-    let range = parse_optional_range(address)?;
+    let range = parse_range(address, super::uses_sed_regex(parser))?;
     let (commands, rest) = super::parse_commands(body, depth + 1, check_brace_ambiguity, parser)?;
     if commands.is_empty() {
         bail!("empty group: no commands inside braces");

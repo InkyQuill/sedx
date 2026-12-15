@@ -9,6 +9,14 @@ static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[link(name = "sedx_locale_regex", kind = "static")]
 unsafe extern "C" {
+    fn sedx_case_character(
+        input: *const u8,
+        len: usize,
+        upper: i32,
+        output: *mut u8,
+        written: *mut usize,
+    ) -> usize;
+
     fn sedx_compile(
         regex: *mut libc::regex_t,
         pattern: *const libc::c_char,
@@ -67,6 +75,38 @@ impl LocaleRegex {
             regex,
             locale,
             groups,
+        })
+    }
+
+    pub(super) fn append_case(
+        &self,
+        output: &mut String,
+        mut input: &[u8],
+        mut first: Option<bool>,
+        rest: Option<bool>,
+    ) -> Result<()> {
+        self.locale.with_active(|| {
+            while let (Some(upper), false) = (first.take().or(rest), input.is_empty()) {
+                let mut buffer = [0; 64];
+                let mut written = 0;
+                // SAFETY: input is nonempty and the shim bounds its reads by
+                // input.len(). Its writes fit the 64-byte buffer or stop on error.
+                let consumed = unsafe {
+                    sedx_case_character(
+                        input.as_ptr(),
+                        input.len(),
+                        upper.into(),
+                        buffer.as_mut_ptr(),
+                        &mut written,
+                    )
+                };
+                if consumed == 0 {
+                    break;
+                }
+                output.extend(buffer[..written].iter().copied().map(char::from));
+                input = &input[consumed..];
+            }
+            output.extend(input.iter().copied().map(char::from));
         })
     }
 

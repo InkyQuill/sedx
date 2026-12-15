@@ -1,5 +1,5 @@
 use crate::command::Command;
-use crate::parser::address::parse_optional_range;
+use crate::parser::address::parse_range;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow};
 
@@ -51,17 +51,17 @@ pub fn parse_label(cmd: &str) -> Result<Command> {
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_branch(cmd: &str) -> Result<Command> {
-    parse_flow(cmd, flow_position(cmd, 'b')?, 'b')
+    parse_flow(cmd, flow_position(cmd, 'b')?, 'b', false)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_test(cmd: &str) -> Result<Command> {
-    parse_flow(cmd, flow_position(cmd, 't')?, 't')
+    parse_flow(cmd, flow_position(cmd, 't')?, 't', false)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_test_false(cmd: &str) -> Result<Command> {
-    parse_flow(cmd, flow_position(cmd, 'T')?, 'T')
+    parse_flow(cmd, flow_position(cmd, 'T')?, 'T', false)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -72,9 +72,9 @@ fn flow_position(cmd: &str, expected: char) -> Result<usize> {
         .ok_or_else(|| anyhow!("Flow command missing '{expected}'"))
 }
 
-pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char) -> Result<Command> {
+pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char, sed: bool) -> Result<Command> {
     let (address, label) = super::split_at_command(cmd, pos, expected)?;
-    let range = parse_optional_range(address)?;
+    let range = parse_range(address, sed)?;
     let label = Some(label.trim())
         .filter(|label| !label.is_empty())
         .map(str::to_owned);
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn invalid_command_positions_return_errors() {
         for pos in [1, 2, 4, usize::MAX] {
-            assert!(parse_flow("éb", pos, 't').is_err());
+            assert!(parse_flow("éb", pos, 't', false).is_err());
         }
     }
 }

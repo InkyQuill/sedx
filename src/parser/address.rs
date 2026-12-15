@@ -5,14 +5,19 @@ use anyhow::{Result, anyhow, bail};
 /// Parse an optional address range (e.g., "1,5", "/foo/", "10", etc.)
 /// Returns None if no address (applies to all lines)
 /// Returns Some((start, end)) if address or range specified
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)>> {
+    parse_range(addr_part, false)
+}
+
+pub(super) fn parse_range(addr_part: &str, sed: bool) -> Result<Option<(Address, Address)>> {
     let addr_part = addr_part.trim_start();
 
     if addr_part.is_empty() {
         return Ok(None); // No address = applies to all lines
     }
 
-    if let (_, Some(comma_pos)) = scan_address_prefix(addr_part)? {
+    if let (_, Some(comma_pos)) = scan_prefix(addr_part, sed)? {
         // Range: addr1,addr2
         let start = &addr_part[..comma_pos];
         let end = addr_part[comma_pos + 1..].trim_start();
@@ -20,7 +25,7 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
         // Chunk 8: Check if end has relative offset (+N or -N)
         if end.starts_with('+') || end.starts_with('-') {
             // Relative range: /pattern/,+5 or 10,+3
-            let start_addr = parse_address(start)?;
+            let start_addr = parse_address_for(start, sed)?;
 
             // Parse the offset
             let offset_str = end[1..].trim_end(); // Skip +/-
@@ -45,21 +50,26 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
         }
 
         // Normal range
-        let start_addr = parse_address(start)?;
-        let end_addr = parse_address_with_pattern(end, true)?;
+        let start_addr = parse_address_for(start, sed)?;
+        let end_addr = parse_address_with_pattern(end, true, sed)?;
         return Ok(Some((start_addr, end_addr)));
     }
 
     // Single address
-    let addr = parse_address(addr_part)?;
+    let addr = parse_address_for(addr_part, sed)?;
     Ok(Some((addr.clone(), addr)))
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_address(addr: &str) -> Result<Address> {
-    parse_address_with_pattern(addr, false)
+    parse_address_for(addr, false)
 }
 
-fn parse_address_with_pattern(addr: &str, range_end: bool) -> Result<Address> {
+pub(super) fn parse_address_for(addr: &str, sed: bool) -> Result<Address> {
+    parse_address_with_pattern(addr, false, sed)
+}
+
+fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<Address> {
     // Trailing whitespace may be the closing delimiter of a pattern address.
     let addr = addr.trim_start();
 
@@ -70,7 +80,7 @@ fn parse_address_with_pattern(addr: &str, range_end: bool) -> Result<Address> {
 
     let (address, suffix) = if let Some((delimiter, field_start)) = pattern_opener(addr) {
         let field = &addr[field_start..];
-        let close = pattern_close(field, delimiter)?;
+        let close = pattern_close(field, delimiter, sed)?;
         let source = &field[..close];
         let sed_source = super::unquote_field(source, delimiter, true);
         let suffix = &field[close + delimiter.len_utf8()..];
@@ -198,14 +208,18 @@ fn parse_non_pattern_address(addr: &str) -> Result<Address> {
 
 // Scan the address prefix and record its first structural comma.
 pub(super) fn scan_address_prefix(input: &str) -> Result<(usize, Option<usize>)> {
-    scan_script_prefix(input, None)
+    scan_prefix(input, false)
 }
 
-pub(super) fn scan_script_prefix(
+pub(super) fn scan_prefix(input: &str, sed: bool) -> Result<(usize, Option<usize>)> {
+    scan_prefix_with_modifiers(input, sed, false)
+}
+
+pub(super) fn scan_prefix_with_modifiers(
     input: &str,
-    parser: Option<&super::Parser>,
+    sed: bool,
+    reject_modern_modifiers: bool,
 ) -> Result<(usize, Option<usize>)> {
-    let sed = parser.is_some_and(|p| p.regex_flavor != crate::cli::RegexFlavor::PCRE);
     let mut pos = 0;
     let mut comma = None;
     let mut negated = false;
@@ -215,8 +229,8 @@ pub(super) fn scan_script_prefix(
                 bail!("delimiter character is not a single-byte character");
             }
             pos += field_start;
-            pos += pattern_close(&input[pos..], delimiter)? + delimiter.len_utf8();
-            if !sed && parser.is_some() && input[pos..].trim_start().starts_with(['I', 'M']) {
+            pos += pattern_close(&input[pos..], delimiter, sed)? + delimiter.len_utf8();
+            if reject_modern_modifiers && input[pos..].trim_start().starts_with(['I', 'M']) {
                 bail!("address modifiers require BRE or ERE mode");
             }
             pos = input.len()
@@ -252,7 +266,7 @@ fn pattern_opener(input: &str) -> Option<(char, usize)> {
     }
 }
 
-fn pattern_close(field: &str, delimiter: char) -> Result<usize> {
-    super::find_pattern_end(field, delimiter)
+fn pattern_close(field: &str, delimiter: char, sed: bool) -> Result<usize> {
+    super::find_field_end(field, delimiter, true, sed)
         .ok_or_else(|| anyhow!("pattern address is missing closing '{delimiter}'"))
 }

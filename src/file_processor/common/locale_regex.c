@@ -1,5 +1,9 @@
 #define _GNU_SOURCE
+#include <limits.h>
 #include <regex.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include <wctype.h>
 
 /* GNU syntax flags and bitfields are defined by the target's regex.h. */
 const char *sedx_compile(regex_t *regex, const char *pattern, size_t length,
@@ -25,4 +29,33 @@ const char *sedx_compile(regex_t *regex, const char *pattern, size_t length,
         *groups = regex->re_nsub;
     }
     return error;
+}
+
+
+/* Returns bytes consumed, or zero when sed copies the remaining bytes as-is.
+   An invalid multibyte character is copied as one byte. */
+size_t sedx_case_character(const char *input, size_t length, int upper,
+                           char output[64], size_t *written)
+{
+    _Static_assert(MB_LEN_MAX <= 64, "case conversion buffer too small");
+    if (MB_CUR_MAX == 1) {
+        wint_t wc = btowc((unsigned char) *input);
+        output[0] = wctob(upper ? towupper(wc) : towlower(wc));
+        *written = 1;
+        return 1;
+    }
+
+    wchar_t wc;
+    mbstate_t state = {0};
+    size_t read = mbrtowc(&wc, input, length, &state);
+    if (read == 0 || read == (size_t) -2)
+        return 0;
+    if (read == (size_t) -1) {
+        output[0] = *input;
+        *written = 1;
+        return 1;
+    }
+    state = (mbstate_t){0};
+    *written = wcrtomb(output, upper ? towupper(wc) : towlower(wc), &state);
+    return *written == (size_t) -1 ? 0 : read;
 }

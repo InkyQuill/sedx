@@ -71,7 +71,11 @@ and ERE it leaves regex syntax and replacement references for
 control escapes and caches compiled patterns by source and modifiers.
 Replacement normalization quotes generated ampersands and backslashes
 before expanding references. The processor owns the cache and tracks
-the last regex actually searched for empty patterns.
+the last regex actually searched for empty patterns. Replacement capture
+references are checked against that selected expression before the edit.
+BRE and ERE field scanning rejects an unescaped newline in an address,
+substitution pattern or replacement. The modern scanner retains its own
+escape rules.
 
 `SubstitutionEngine::matches_pattern` tests one regex address against
 the current pattern space. It returns a fallible boolean. Processors
@@ -86,7 +90,8 @@ On Linux with glibc the C shim selects GNU regex syntax, including
 embedded NUL in patterns, and restores the previous syntax under a
 compile lock. A thread-local locale follows the environment with C as
 fallback. Searches use REG_STARTEND and retain the whole match and nine
-capture spans. GNU regex supports search backreferences, locale collation
+capture spans. Replacement case changes use the same thread-local locale
+for character decoding and conversion. GNU regex supports search backreferences, locale collation
 and the longest match at the earliest start. The live differential suite
 checks competing captures, invalid bytes and locale changes against
 GNU sed 4.10. A C compiler is required for this target.

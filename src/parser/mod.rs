@@ -64,28 +64,39 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
 
 // The delimiter is structural only outside bracket expressions. Keep the
 // source escapes for the dialect-specific normalization that follows scanning.
-fn find_pattern_end(mut input: &str, delimiter: char) -> Option<usize> {
+fn find_field_end(mut input: &str, delimiter: char, pattern: bool, sed: bool) -> Option<usize> {
     let len = input.len();
     while let Some(ch) = input.chars().next() {
+        if sed && ch == '\n' {
+            return None;
+        }
         if ch == delimiter {
             return Some(len - input.len());
         }
         let width = match ch {
-            '[' => match crate::bre_converter::bracket_len(input) {
+            '[' if pattern => match crate::bre_converter::bracket_len(input) {
+                Some(width) if sed && input[..width].contains('\n') => return None,
                 Some(width) => width,
-                // Let the compiler diagnose an unterminated bracket expression.
+                None if sed => return None,
+                // Keep the modern parser's compiler diagnostics.
                 None => {
                     return find_unescaped(input, |ch| ch == delimiter)
                         .map(|pos| len - input.len() + pos);
                 }
             },
-            '\\' if input.starts_with(r"\c") => 2 + input[2..].chars().next()?.len_utf8(),
+            '\\' if sed && pattern && input.starts_with(r"\c") => {
+                2 + input[2..].chars().next()?.len_utf8()
+            }
             '\\' => 1 + input[1..].chars().next()?.len_utf8(),
             _ => ch.len_utf8(),
         };
         input = &input[width..];
     }
     None
+}
+
+fn uses_sed_regex(parser: Option<&Parser>) -> bool {
+    parser.is_some_and(|p| p.regex_flavor != RegexFlavor::PCRE)
 }
 
 // GNU match_slash only removes delimiter quoting outside bracket expressions.
@@ -142,6 +153,7 @@ fn parse_commands<'a>(
     check_brace_ambiguity: bool,
     parser: Option<&Parser>,
 ) -> Result<(Vec<Command>, &'a str)> {
+    let sed = uses_sed_regex(parser);
     let mut commands = Vec::new();
     loop {
         input = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
@@ -158,7 +170,7 @@ fn parse_commands<'a>(
             return Ok((commands, rest));
         }
 
-        let (pos, _) = address::scan_script_prefix(input, parser)?;
+        let (pos, _) = address::scan_prefix_with_modifiers(input, sed, parser.is_some() && !sed)?;
         let ch = input[pos..]
             .chars()
             .next()
@@ -176,8 +188,13 @@ fn parse_commands<'a>(
             let args = &input[args_start..];
             let trailing = match ch {
                 's' => {
-                    let tail = substitution::substitution_fields(args)?.2;
-                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity)?;
+                    let tail = substitution::substitution_fields(args, sed)?.2;
+                    substitution::check_substitution_tail(
+                        tail,
+                        depth,
+                        check_brace_ambiguity,
+                        parser,
+                    )?;
                     tail
                 }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
@@ -208,12 +225,12 @@ fn parse_commands<'a>(
 
 // Check whether the candidate substitution leaves a script that can still close
 // the enclosing groups. Disable nested brace probes during this lookahead.
-fn closes_enclosing_groups(mut rest: &str, depth: usize) -> bool {
+fn closes_enclosing_groups(mut rest: &str, depth: usize, parser: Option<&Parser>) -> bool {
     if rest.match_indices('}').nth(depth - 1).is_none() {
         return false;
     }
     for level in (1..=depth).rev() {
-        let Ok((_, remaining)) = parse_commands(rest, level, false, None) else {
+        let Ok((_, remaining)) = parse_commands(rest, level, false, parser) else {
             return false;
         };
         rest = remaining.trim_start();
@@ -221,7 +238,7 @@ fn closes_enclosing_groups(mut rest: &str, depth: usize) -> bool {
             return false;
         }
     }
-    parse_commands(rest, 0, false, None).is_ok()
+    parse_commands(rest, 0, false, parser).is_ok()
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -248,33 +265,34 @@ fn parse_command_at(
     } else {
         cmd.trim_end()
     };
+    let sed = uses_sed_regex(parser);
     match char_at_pos {
         's' => substitution::parse_substitution_at(cmd, pos, parser),
-        'i' => commands::parse_insert(cmd),
-        'a' => commands::parse_append(cmd),
-        'c' => commands::parse_change(cmd),
-        'd' => commands::parse_delete(cmd),
-        'p' => commands::parse_print(cmd),
-        'q' => commands::parse_quit(cmd),
-        'Q' => commands::parse_quit_without_print(cmd),
-        'h' => commands::parse_hold(cmd),
-        'H' => commands::parse_hold_append(cmd),
-        'g' => commands::parse_get(cmd),
-        'G' => commands::parse_get_append(cmd),
-        'x' => commands::parse_exchange(cmd),
-        'n' => commands::parse_next(cmd),
-        'N' => commands::parse_next_append(cmd),
-        'P' => commands::parse_print_first_line(cmd),
-        'D' => commands::parse_delete_first_line(cmd),
+        'i' => commands::parse_insert_at(cmd, pos, sed),
+        'a' => commands::parse_append_at(cmd, pos, sed),
+        'c' => commands::parse_change_at(cmd, pos, sed),
+        'd' => commands::parse_delete_at(cmd, pos, sed),
+        'p' => commands::parse_print_at(cmd, pos, sed),
+        'q' => commands::parse_quit_at(cmd, pos, sed),
+        'Q' => commands::parse_quit_without_print_at(cmd, pos, sed),
+        'h' => commands::parse_hold_at(cmd, pos, sed),
+        'H' => commands::parse_hold_append_at(cmd, pos, sed),
+        'g' => commands::parse_get_at(cmd, pos, sed),
+        'G' => commands::parse_get_append_at(cmd, pos, sed),
+        'x' => commands::parse_exchange_at(cmd, pos, sed),
+        'n' => commands::parse_next_at(cmd, pos, sed),
+        'N' => commands::parse_next_append_at(cmd, pos, sed),
+        'P' => commands::parse_print_first_line_at(cmd, pos, sed),
+        'D' => commands::parse_delete_first_line_at(cmd, pos, sed),
         ':' if pos == 0 => flow::parse_label(cmd),
-        'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos),
-        '=' => commands::parse_print_line_number(cmd),
-        'F' => commands::parse_print_filename(cmd),
-        'z' => commands::parse_clear_pattern_space(cmd),
-        'r' => io::parse_read_file(cmd),
-        'R' => io::parse_read_line(cmd),
-        'w' => io::parse_write_file(cmd),
-        'W' => io::parse_write_first_line(cmd),
+        'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos, sed),
+        '=' => commands::parse_print_line_number_at(cmd, pos, sed),
+        'F' => commands::parse_print_filename_at(cmd, pos, sed),
+        'z' => commands::parse_clear_pattern_space_at(cmd, pos, sed),
+        'r' => io::parse_read_file_at(cmd, pos, sed),
+        'R' => io::parse_read_line_at(cmd, pos, sed),
+        'w' => io::parse_write_file_at(cmd, pos, sed),
+        'W' => io::parse_write_first_line_at(cmd, pos, sed),
         _ => Err(anyhow!(
             "{}",
             format_parse_error(

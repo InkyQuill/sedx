@@ -492,6 +492,20 @@ fn live_regex_matrix() {
         (r"/^[\xc3\xa9]$/d", r"/^[\xc3\xa9]$/d", "é\nz\n".as_bytes()),
         (r"/^[\c]\x61]$/d", r"/^[\c]\x61]$/d", b"a\n]\n\x1d\nz\n"),
         (r"s/./X/g", r"s/./X/g", b""),
+        (r"/\(a\)/!d;s//[\1]/", r"/(a)/!d;s//[\1]/", b"a\n"),
+        (r"/\(a\)\?b/!d;s//[\1]/", r"/(a)?b/!d;s//[\1]/", b"b\n"),
+        ("s/a/X\\\nY/", "s/a/X\\\nY/", b"a\n"),
+        ("N;s/a\\\nb/X/", "N;s/a\\\nb/X/", b"a\nb\n"),
+        ("/a\\\nb/d", "/a\\\nb/d", b"a\nb\n"),
+        (r"s/a/\c/", r"s/a/\c/", b"a\n"),
+        (r"s/a/\cA/", r"s/a/\cA/", b"a\n"),
+        (r"s/.*/\U&/", r"s/.*/\U&/", "éяa\n".as_bytes()),
+        (r"s/\(ÉЯA\)/\L\1/", r"s/(ÉЯA)/\L\1/", "ÉЯA\n".as_bytes()),
+        (r"s/x/\ué/", r"s/x/\ué/", b"x\n"),
+        (r"s/x/\lÉ/", r"s/x/\lÉ/", b"x\n"),
+        (r"s/\(a*\)\(b\)/\u\1\2/", r"s/(a*)(b)/\u\1\2/", b"b\n"),
+        (r"s/x/\L\uÉЯ\EÉ/", r"s/x/\L\uÉЯ\EÉ/", b"x\n"),
+        (r"s/.*/\U&/", r"s/.*/\U&/", b"a\0\xffb\n"),
     ];
     for locale in ["C", "en_US.utf8", "sedx_missing_locale"] {
         for &(bre, ere, input) in examples {
@@ -514,6 +528,82 @@ fn live_regex_matrix() {
         check(&mut case);
     }
     report.finish();
+}
+
+#[test]
+fn rejected_regex_fields_and_reused_captures_preserve_files() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input");
+    let state = dir.path().join("state");
+    let cases: &[(&str, &[u8], &str)] = &[
+        (r"/a/!d;s//\1/", b"a\n", "invalid reference"),
+        (r"s/z/Y/; /a/!d;s//\2/", b"za\n", "invalid reference"),
+        ("s/a/b/;s/c\nd/X/", b"a\n", "missing second"),
+        ("s/a/b/;s/b/X\nY/", b"a\n", "missing third"),
+        ("s/a/b/;/a\nb/d", b"a\n", "missing closing"),
+        ("s/a/b/;/[a\nb]/d", b"a\n", "missing closing"),
+    ];
+    for &(script, input, diagnostic) in cases {
+        for dialect in ["-B", "-E"] {
+            for mode in MODES {
+                fs::write(&path, input).unwrap();
+                let mut cmd = common::sedx_isolated(&state);
+                cmd.args([dialect, "-e", script]);
+                let stdin = if let Some(flag) = mode.flag() {
+                    cmd.args([flag, "--json", "input"]);
+                    &[][..]
+                } else {
+                    input
+                };
+                let result = run(&mut cmd, dir.path(), "C", stdin).unwrap();
+                assert_eq!(result.status.code(), Some(1), "{script:?}: {result:?}");
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+                    "{script:?}: {result:?}"
+                );
+                if mode.flag().is_none() {
+                    assert!(result.stdout.is_empty(), "{script:?}: {result:?}");
+                }
+                assert_eq!(fs::read(&path).unwrap(), input, "{script:?}");
+                assert!(!state.join(".sedx/backups").exists(), "{script:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn modern_substitution_can_quote_c_as_the_delimiter() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("input");
+    for (script, input, expected) in [
+        (r"sc\ccXc", &b"c\n"[..], &b"X\n"[..]),
+        (r"1{sc\ccXc;}", &b"c\nc\n"[..], &b"X\nc\n"[..]),
+        (r"sc\ccXc;s/z/Y/", &b"c\nz\n"[..], &b"X\nY\n"[..]),
+    ] {
+        for mode in MODES {
+            if let Some(flag) = mode.flag() {
+                fs::write(&path, input).unwrap();
+                let result = contract_command(
+                    dir.path(),
+                    &[
+                        "-e",
+                        script,
+                        flag,
+                        "--force",
+                        "--no-backup",
+                        "--json",
+                        "input",
+                    ],
+                );
+                let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(report["files"][0]["is_streaming"], flag == "--streaming");
+                assert_eq!(fs::read(&path).unwrap(), expected);
+            } else {
+                let result = contract_command_with_input(dir.path(), &["-e", script], input);
+                assert_eq!(result.stdout, expected);
+            }
+        }
+    }
 }
 
 #[test]
