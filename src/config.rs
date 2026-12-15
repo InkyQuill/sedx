@@ -185,13 +185,11 @@ show_warnings = true
 # More context makes it easier to understand changes, but uses more memory.
 context_lines = 2
 
-# Maximum memory usage for streaming in MB (default: 100)
-# Files larger than this threshold will use streaming mode (constant memory).
+# Compatible scripts use streaming at or above this file size in MiB (default: 100).
 max_memory_mb = 100
 
-# Enable streaming mode for files >= threshold (default: true)
-# When true, large files are processed with constant memory usage.
-# When false, all files are loaded into memory (faster but uses more RAM).
+# Request streaming below the threshold too (default: true).
+# Branching and file I/O still use the in-memory processor.
 streaming = true
 
 # Enable debug logging (default: false)

@@ -262,3 +262,93 @@ fn reusing_a_file_processor_discards_open_ranges() {
     assert_eq!(read_file(&first), "OPEN\nchanged\n");
     assert_eq!(read_file(&second), "item\nOPEN\nchanged\nCLOSE\n");
 }
+
+#[test]
+fn range_edits_and_quiet_prints_match_across_files_and_stdin() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = "a\nb\nc\nb\ne\n";
+    use Action::*;
+    #[derive(Clone, Copy)]
+    enum Action {
+        Edit,
+        Print,
+        EditAndPrint,
+    }
+    for (action, script, expected) in [
+        (Edit, "4,2d", "a\nb\nc\ne\n"),
+        (Edit, "4,2!d", "b\n"),
+        (Edit, r"4,2c\X", "a\nb\nc\nX\ne\n"),
+        (Edit, "{ 4,2c\\X\n}", "a\nb\nc\nX\ne\n"),
+        (Edit, r"/c/,+1c\X", "a\nb\nX\ne\n"),
+        (Edit, r"/c/,1c\X", "a\nb\nX\nb\ne\n"),
+        (Edit, r"2,4!c\X", "X\nb\nc\nb\nX\n"),
+        (Print, "4,2p", "b\n"),
+        (EditAndPrint, "s/b/B/;4,2p", "B\n"),
+        (Print, "2!{ /a/,2p; }", "a\n"),
+        (Edit, r"/b/,/b/c\X", "a\nX\ne\n"),
+        (Print, "2,3p;2,3p", "b\nb\nc\nc\n"),
+        (Print, "/b/,/b/p", "b\nc\nb\n"),
+        (
+            Print,
+            "{ { /b/,/b/p; }; { /b/,/b/p; }; }",
+            "b\nb\nc\nc\nb\nb\n",
+        ),
+        (Print, "{2,/c/p; /c/,4p;}", "b\nc\nc\nb\n"),
+        (Print, "2,+2p", "b\nc\nb\n"),
+        (Print, "2,4!p", "a\ne\n"),
+        (Print, "/c/,$p", "c\nb\ne\n"),
+    ] {
+        let quiet = (!matches!(action, Edit)).then_some("-n");
+        sedx_isolated(dir)
+            .args(quiet)
+            .arg(script)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+        for (mode, streaming) in [("--streaming", true), ("--no-streaming", false)] {
+            let file = write_file(dir, "input.txt", input);
+            let preview = sedx_isolated(dir)
+                .args(quiet)
+                .args([mode, "--dry-run", "--json", script])
+                .arg(&file)
+                .assert()
+                .success();
+            let json: serde_json::Value =
+                serde_json::from_slice(&preview.get_output().stdout).unwrap();
+            let report = &json["files"][0];
+            assert_eq!(report["is_streaming"], streaming, "{script}");
+            if quiet.is_some() {
+                assert_eq!(
+                    report["printed_lines"],
+                    serde_json::json!(expected.lines().collect::<Vec<_>>()),
+                    "{mode} {script}"
+                );
+            } else {
+                assert!(
+                    report["summary"]["total"].as_u64().unwrap() > 0,
+                    "{mode} {script}"
+                );
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+            sedx_isolated(dir)
+                .args(quiet)
+                .args([mode, "--force", "--no-backup", script])
+                .arg(&file)
+                .assert()
+                .success();
+            // In-memory print-only scripts report selections without editing the input.
+            let saved = if !streaming && matches!(action, Print) {
+                input
+            } else {
+                expected
+            };
+            assert_eq!(
+                std::fs::read(file).unwrap(),
+                saved.as_bytes(),
+                "{mode} {script}"
+            );
+        }
+    }
+}

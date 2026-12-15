@@ -68,6 +68,41 @@ fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, us
     }
 }
 
+fn has_stepped_change(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Change { range, .. } => is_bounded_step(range),
+        Command::Group { commands, .. } => has_stepped_change(commands),
+        _ => false,
+    })
+}
+
+fn is_bounded_step(range: &(Address, Address)) -> bool {
+    matches!(
+        range,
+        (
+            Address::Step { .. },
+            Address::LineNumber(_) | Address::LastLine
+        )
+    )
+}
+
+#[derive(Default)]
+struct SteppedChanges {
+    last_selected: HashMap<MixedRangeKey, usize>,
+    finding_endpoints: bool,
+}
+
+impl SteppedChanges {
+    fn ends_here(&mut self, key: MixedRangeKey, line: usize) -> bool {
+        if self.finding_endpoints {
+            self.last_selected.insert(key, line);
+            false
+        } else {
+            self.last_selected.get(&key) == Some(&line)
+        }
+    }
+}
+
 /// Processor for streaming large files with constant memory usage
 pub struct StreamProcessor {
     commands: Vec<Command>,
@@ -191,7 +226,6 @@ impl StreamProcessor {
         io::copy(&mut input, &mut original)?;
         original.rewind()?;
         let rewritten = NamedTempFile::new_in(parent)?;
-        self.sub_engine.validate_patterns(&self.commands)?;
         let (diff, changed) =
             self.compare_file_rewrite(path, &original, &rewritten, &mut on_change)?;
         Ok((
@@ -212,7 +246,8 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(rewritten.as_file());
-        let diff = self.process_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        let diff =
+            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
         reader.rewind()?;
         let changed =
             compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
@@ -229,17 +264,18 @@ impl StreamProcessor {
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
 
-        self.sub_engine.validate_patterns(&self.commands)?;
-
         if let Some(on_change) = on_change {
             return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
         }
 
-        let diff = self.process_reader_to_writer(
-            BufReader::new(input_file),
-            BufWriter::new(temp_file.as_file()),
-            &file_path.to_string_lossy(),
-        )?;
+        let reader = BufReader::new(input_file);
+        let writer = BufWriter::new(temp_file.as_file());
+        let source_name = file_path.to_string_lossy();
+        let diff = if has_stepped_change(&self.commands) {
+            self.process_seekable_stream(reader, writer, &source_name, self.collect_changes)
+        } else {
+            self.process_reader_to_writer(reader, writer, &source_name)
+        }?;
 
         if !self.dry_run {
             persist_rewrite(temp_file, file_path)?;
@@ -250,11 +286,66 @@ impl StreamProcessor {
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
         &mut self,
-        reader: R,
+        mut reader: R,
         writer: W,
         source_name: &str,
     ) -> Result<FileDiff> {
-        self.process_stream(reader, writer, source_name, self.collect_changes)
+        self.sub_engine.validate_patterns(&self.commands)?;
+        if has_stepped_change(&self.commands) {
+            // A non-seekable reader needs a disk copy for the lookahead pass.
+            let mut input = tempfile::tempfile()?;
+            io::copy(&mut reader, &mut input)?;
+            input.rewind()?;
+            return self.process_seekable_stream(
+                BufReader::new(input),
+                writer,
+                source_name,
+                self.collect_changes,
+            );
+        }
+        self.process_stream(
+            reader,
+            writer,
+            source_name,
+            self.collect_changes,
+            &mut SteppedChanges::default(),
+        )
+    }
+
+    fn process_seekable_stream(
+        &mut self,
+        mut reader: impl BufRead + Seek,
+        writer: impl Write,
+        source_name: &str,
+        collect_changes: bool,
+    ) -> Result<FileDiff> {
+        self.sub_engine.validate_patterns(&self.commands)?;
+        let mut stepped_changes = SteppedChanges::default();
+        if has_stepped_change(&self.commands) {
+            // Group addresses can depend on the pattern space and prior cycles.
+            // Find the last visit to each stepped change using the same execution
+            // path, while discarding output and retaining only one line per command.
+            let initial_hold_space = self.hold_space.clone();
+            stepped_changes.finding_endpoints = true;
+            let scan = self.process_stream(
+                &mut reader,
+                io::sink(),
+                source_name,
+                false,
+                &mut stepped_changes,
+            );
+            self.hold_space = initial_hold_space;
+            scan?;
+            reader.rewind()?;
+            stepped_changes.finding_endpoints = false;
+        }
+        self.process_stream(
+            reader,
+            writer,
+            source_name,
+            collect_changes,
+            &mut stepped_changes,
+        )
     }
 
     fn process_stream<R: BufRead, W: Write>(
@@ -263,11 +354,14 @@ impl StreamProcessor {
         mut writer: W,
         source_name: &str,
         collect_changes: bool,
+        stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
+        self.pattern_range_states.clear();
+        self.mixed_range_states.clear();
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
-        let mut printed_lines: Vec<String> = Vec::new();
+        let mut printed_lines = (!stepped_changes.finding_endpoints).then(Vec::new);
         let commands = self.commands.clone(); // Clone once per stream
         let groups: Vec<_> = commands
             .iter()
@@ -398,13 +492,16 @@ impl StreamProcessor {
                     Command::Change { text, range } => {
                         let should_apply = self.should_apply_command_with_range(
                             &processed_line,
-                            &(range.0.clone(), range.1.clone()),
+                            range,
                             range_key,
                         )?;
                         if should_apply {
-                            let reached_end =
-                                self.address_matches_current(&range.1, &processed_line);
-                            if reached_end {
+                            if self.range_ends_here(
+                                range,
+                                range_key,
+                                &processed_line,
+                                stepped_changes,
+                            ) {
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
@@ -518,12 +615,8 @@ impl StreamProcessor {
                             )?,
                         };
                         if should_apply {
-                            let first_line =
-                                processed_line.lines().next().unwrap_or("").to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", first_line);
-                            }
-                            printed_lines.push(first_line);
+                            let first_line = processed_line.lines().next().unwrap_or("");
+                            self.record_print(&mut printed_lines, first_line);
                         }
                     }
                     Command::PrintLineNumber { range } => {
@@ -532,10 +625,7 @@ impl StreamProcessor {
                         });
                         if should_apply {
                             let line_number = self.current_line.to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", line_number);
-                            }
-                            printed_lines.push(line_number);
+                            self.record_print(&mut printed_lines, &line_number);
                         }
                     }
                     Command::PrintFilename { range } => {
@@ -543,11 +633,7 @@ impl StreamProcessor {
                             self.address_matches_current(address, &processed_line)
                         });
                         if should_apply {
-                            let filename = source_name.to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", filename);
-                            }
-                            printed_lines.push(filename);
+                            self.record_print(&mut printed_lines, source_name);
                         }
                     }
                     Command::Hold { range } => {
@@ -845,15 +931,9 @@ impl StreamProcessor {
                                                 )?,
                                         };
                                         if should_apply {
-                                            let first_line = processed_line
-                                                .lines()
-                                                .next()
-                                                .unwrap_or("")
-                                                .to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", first_line);
-                                            }
-                                            printed_lines.push(first_line);
+                                            let first_line =
+                                                processed_line.lines().next().unwrap_or("");
+                                            self.record_print(&mut printed_lines, first_line);
                                         }
                                     }
                                     Command::PrintLineNumber { range } => {
@@ -862,10 +942,7 @@ impl StreamProcessor {
                                         });
                                         if should_apply {
                                             let line_number = self.current_line.to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", line_number);
-                                            }
-                                            printed_lines.push(line_number);
+                                            self.record_print(&mut printed_lines, &line_number);
                                         }
                                     }
                                     Command::PrintFilename { range } => {
@@ -873,11 +950,7 @@ impl StreamProcessor {
                                             self.address_matches_current(address, &processed_line)
                                         });
                                         if should_apply {
-                                            let filename = source_name.to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", filename);
-                                            }
-                                            printed_lines.push(filename);
+                                            self.record_print(&mut printed_lines, source_name);
                                         }
                                     }
                                     Command::Insert { text, address }
@@ -908,9 +981,12 @@ impl StreamProcessor {
                                             range_key,
                                         )?;
                                         if should_apply {
-                                            let reached_end = self
-                                                .address_matches_current(&range.1, &processed_line);
-                                            if reached_end {
+                                            if self.range_ends_here(
+                                                range,
+                                                range_key,
+                                                &processed_line,
+                                                stepped_changes,
+                                            ) {
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
                                                 )?;
@@ -1092,7 +1168,7 @@ impl StreamProcessor {
             file_path: source_name.to_string(),
             changes,
             all_lines: Vec::new(),
-            printed_lines,
+            printed_lines: printed_lines.unwrap_or_default(),
             is_streaming: true,
         })
     }
@@ -1164,17 +1240,23 @@ impl StreamProcessor {
     fn emit_explicit_print(
         &self,
         writer: &mut impl Write,
-        printed_lines: &mut Vec<String>,
+        printed_lines: &mut Option<Vec<String>>,
         line: &str,
     ) -> Result<()> {
         if self.no_default_output {
             writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
         }
-        if self.print_line_to_stdout {
-            println!("{}", line);
-        }
-        printed_lines.push(line.to_owned());
+        self.record_print(printed_lines, line);
         Ok(())
+    }
+
+    fn record_print(&self, printed_lines: &mut Option<Vec<String>>, line: &str) {
+        if let Some(printed_lines) = printed_lines {
+            if self.print_line_to_stdout {
+                println!("{}", line);
+            }
+            printed_lines.push(line.to_owned());
+        }
     }
 
     fn check_pattern_range(
@@ -1235,6 +1317,11 @@ impl StreamProcessor {
         let start_re = Regex::new(start_pat)
             .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
 
+        // An enclosing group can skip the exact closing line.
+        if matches!(state, MixedRangeState::InRangeUntilLine { target_line } if self.current_line > *target_line)
+        {
+            *state = MixedRangeState::LookingForPattern;
+        }
         let in_range = match state {
             MixedRangeState::LookingForPattern if start_re.is_match(line) => {
                 if self.current_line < end_line {
@@ -1359,6 +1446,47 @@ impl StreamProcessor {
         )
     }
 
+    // Called after selection. A regex may match the opening line too, so
+    // testing the end address again would emit a change prematurely.
+    fn range_ends_here(
+        &self,
+        range: &(Address, Address),
+        key: MixedRangeKey,
+        line: &str,
+        stepped_changes: &mut SteppedChanges,
+    ) -> bool {
+        use Address::*;
+        match range {
+            (LineNumber(start), LineNumber(end)) => self.current_line == *start.max(end),
+            (LineNumber(start), Relative { offset, .. }) => {
+                self.current_line == (*start).max(start.saturating_add_signed(*offset))
+            }
+            (_, Negated(_)) => true,
+            (Step { .. }, LineNumber(_) | LastLine) => {
+                stepped_changes.ends_here(key, self.current_line)
+            }
+            (_, LastLine) => self.current_is_last_line,
+            (LastLine, LineNumber(end)) => self.current_line >= *end,
+            // A range that opens on the last line has no later input on
+            // which to match a closing regex or a positive relative offset.
+            (LastLine, Pattern(_) | RangeEndPattern(_)) => false,
+            (LastLine, Relative { offset, .. }) => *offset <= 0,
+            (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
+            _ => {
+                !matches!(
+                    self.pattern_range_states.get(&key),
+                    Some(PatternRangeState::InRange)
+                ) && !matches!(
+                    self.mixed_range_states.get(&key),
+                    Some(
+                        MixedRangeState::InRangeUntilLine { .. }
+                            | MixedRangeState::InRangeUntilPattern { .. }
+                    )
+                )
+            }
+        }
+    }
+
     fn should_apply_command_with_range(
         &mut self,
         line: &str,
@@ -1404,7 +1532,7 @@ impl StreamProcessor {
                 self.check_relative_range(line, start_pat, *offset, range_key)
             }
             (LineNumber(start), LineNumber(end)) => {
-                Ok(self.current_line >= *start && self.current_line <= *end)
+                Ok(self.current_line >= *start && self.current_line <= *start.max(end))
             }
             (LineNumber(start), Relative { offset, .. }) => {
                 let end = start.saturating_add_signed(*offset);
@@ -1415,6 +1543,9 @@ impl StreamProcessor {
                 LastLine | LineNumber(_) | Pattern(_) | RangeEndPattern(_) | Relative { .. },
             ) => Ok(self.current_is_last_line),
             (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
+            (Step { start, step }, LineNumber(end)) => {
+                Ok(self.current_line <= *end && self.check_stepping(*start, *step))
+            }
             (Step { start, step }, _) | (_, Step { start, step }) => {
                 Ok(self.check_stepping(*start, *step))
             }
@@ -1479,7 +1610,6 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_passthrough() {
         let dir = tempfile::tempdir().unwrap();
@@ -1513,7 +1643,6 @@ mod tests {
         );
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_substitution() {
         let dir = tempfile::tempdir().unwrap();
@@ -1544,7 +1673,6 @@ mod tests {
         assert_eq!(processed_content, expected, "Content should be substituted");
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_global_substitution() {
         let dir = tempfile::tempdir().unwrap();
@@ -1575,7 +1703,6 @@ mod tests {
         );
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_numbered_substitution() {
         let dir = tempfile::tempdir().unwrap();
@@ -1606,7 +1733,6 @@ mod tests {
         );
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_case_insensitive() {
         let dir = tempfile::tempdir().unwrap();
@@ -1637,7 +1763,6 @@ mod tests {
         );
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_delete() {
         let dir = tempfile::tempdir().unwrap();
@@ -1665,7 +1790,6 @@ mod tests {
         assert_eq!(processed_content, "", "All lines should be deleted");
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_print() {
         let dir = tempfile::tempdir().unwrap();

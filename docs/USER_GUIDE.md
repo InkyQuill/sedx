@@ -52,7 +52,7 @@ Run `sedx config --show` to inspect settings, `sedx config` to edit the TOML fil
 
 ## Large files
 
-For compatible expressions, SedX selects streaming automatically at the configured size threshold (100 MiB by default). `--streaming` requests streaming for smaller files and `--no-streaming` forces in-memory processing. Expressions that need the in-memory processor, including branching and file I/O, can use more memory even with `--streaming`.
+For compatible expressions, the default `processing.streaming = true` requests streaming even for small files. With this setting disabled, SedX still streams files at or above the configured size threshold (100 MiB by default). `--streaming` requests streaming regardless of size and `--no-streaming` forces in-memory processing. Stdin always uses the in-memory processor. Expressions that need the in-memory processor, including branching and file I/O, can use more memory even with `--streaming`.
 
 ## Troubleshooting
 

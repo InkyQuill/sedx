@@ -189,3 +189,29 @@ fn invalid_substitution_flags_fail_before_any_edits() {
         }
     }
 }
+
+#[test]
+fn invalid_addresses_fail_before_any_input_is_processed() {
+    let home = TempDir::new().unwrap();
+    for expression in [
+        "/[é/s/foo/bar/",
+        "1,/[é/p",
+        "999,/[é/p",
+        "p; { 999{ 2,/[é/!p; }; }",
+        "{ /[é/!,/x/p; }",
+        "1~2,/[é/p",
+    ] {
+        for input in ["", "foo\n"] {
+            sedx_isolated(home.path())
+                .arg(expression)
+                .write_stdin(input)
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains("Invalid regex address"));
+            for mode in ["--streaming", "--no-streaming"] {
+                assert_invalid_file_regex(mode, input, expression, "Invalid regex address");
+            }
+        }
+    }
+}
