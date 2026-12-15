@@ -1105,6 +1105,36 @@ impl StreamProcessor {
         line_changed: bool,
         has_append: bool,
     ) {
+        // A pattern space built by N already spans multiple input lines.
+        // For a single input line, the writer's terminator makes even an
+        // empty segment after a trailing newline an added line.
+        if let Some((first, rest)) = processed_line
+            .split_once('\n')
+            .filter(|_| !current_original_line.contains('\n'))
+        {
+            self.flush_buffer_to_changes(changes);
+            if first != current_original_line {
+                changes.push(LineChange {
+                    line_number: line_num,
+                    change_type: ChangeType::Modified,
+                    content: first.to_owned(),
+                    old_content: Some(current_original_line),
+                });
+            }
+            changes.extend(
+                rest.split('\n')
+                    .enumerate()
+                    .map(|(index, content)| LineChange {
+                        line_number: line_num + index + 1,
+                        change_type: ChangeType::Added,
+                        content: content.to_owned(),
+                        old_content: None,
+                    }),
+            );
+            self.context_lines_to_read = self.context_size;
+            return;
+        }
+
         let change_type = if line_changed {
             ChangeType::Modified
         } else {

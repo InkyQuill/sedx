@@ -494,6 +494,12 @@ impl FileProcessor {
                         for text in state.inserted_before.drain(..) {
                             full_output.push(text);
                         }
+                        self.collect_cycle_output(
+                            &mut state,
+                            &mut output_kinds,
+                            &mut full_output,
+                            include_prints_in_output,
+                        );
                         if !state.deleted {
                             if !self.no_default_output {
                                 full_output.push(std::mem::take(&mut state.pattern_space));
@@ -504,12 +510,6 @@ impl FileProcessor {
                         for text in state.appended_after.drain(..) {
                             full_output.push(text);
                         }
-                        self.collect_cycle_output(
-                            &mut state,
-                            &mut output_kinds,
-                            &mut full_output,
-                            include_prints_in_output,
-                        );
                         reported_filename |= self.collect_side_effects(
                             &mut state,
                             &mut full_output,
