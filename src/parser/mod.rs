@@ -7,20 +7,32 @@ pub mod io;
 pub mod substitution;
 
 use crate::cli::RegexFlavor;
-use crate::command::Command;
+use crate::command::{Address, Command};
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
 
 /// Unified parser that supports sed syntax with configurable regex flavor.
 pub struct Parser {
     regex_flavor: RegexFlavor,
+    script_file_end_from_tail: Option<usize>,
 }
 
 impl Parser {
     /// Create a parser that interprets substitution patterns and
     /// replacements in the given regex flavor.
     pub fn new(regex_flavor: RegexFlavor) -> Self {
-        Self { regex_flavor }
+        Self {
+            regex_flavor,
+            script_file_end_from_tail: None,
+        }
+    }
+
+    #[allow(dead_code, reason = "used by CLI script-file parsing")]
+    pub(crate) fn with_script_file_prefix(mut self, expression: &str, file_len: usize) -> Self {
+        if file_len > 0 {
+            self.script_file_end_from_tail = Some(expression.len() - file_len);
+        }
+        self
     }
 
     /// Parse a sed-style expression into a flat list of commands.
@@ -191,9 +203,15 @@ fn parse_commands<'a>(
         } else {
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
-            if comma.is_some() && matches!(ch, 'a' | 'i') {
+            // The parser and group lookahead always visit suffixes of the script.
+            let in_script_file = parser
+                .and_then(|parser| parser.script_file_end_from_tail)
+                .is_some_and(|tail_len| input.len() > tail_len);
+            if in_script_file && matches!(ch, 'a' | 'i' | 'c')
+                || comma.is_some() && matches!(ch, 'a' | 'i')
+            {
                 let args = args.trim_start_matches([' ', '\t']);
-                if args.is_empty() || args.starts_with('\n') {
+                if !in_script_file && (args.is_empty() || args.starts_with('\n')) {
                     bail!("missing text for '{ch}' command");
                 }
                 let text = if let Some(text) = args.strip_prefix('\\') {
@@ -202,19 +220,24 @@ fn parse_commands<'a>(
                     args
                 };
                 let end = find_unescaped(text, |ch| ch == '\n').unwrap_or(text.len());
-                let address = address::parse_address_field(&input[..pos], sed, false)?
-                    .expect("address prefix contains a comma");
                 let text_arg = text[..end].replace("\\\n", "\n");
-                let command = if ch == 'a' {
-                    Command::Append {
+                let addr_part = &input[..pos];
+                let command = match ch {
+                    'c' => Command::Change {
                         text: text_arg,
-                        address,
-                    }
-                } else {
-                    Command::Insert {
+                        range: address::parse_range(addr_part, sed)?
+                            .unwrap_or((Address::Any, Address::Any)),
+                    },
+                    'a' => Command::Append {
                         text: text_arg,
-                        address,
-                    }
+                        address: address::parse_address_field(addr_part, sed, false)?
+                            .unwrap_or(Address::Any),
+                    },
+                    _ => Command::Insert {
+                        text: text_arg,
+                        address: address::parse_address_field(addr_part, sed, false)?
+                            .unwrap_or(Address::Any),
+                    },
                 };
                 commands.push(command);
                 input = &text[end..];

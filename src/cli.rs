@@ -394,7 +394,7 @@ pub fn parse_args() -> Result<Args> {
             // With -e or -f, the first positional argument is the first file.
             let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
             // Combine expressions from script file (-f), -e flags, and/or positional argument
-            let (expression, files) = if let Some(script_path) = &cli.script_file {
+            let (expression, files, script_file_len) = if let Some(script_path) = &cli.script_file {
                 let script = std::fs::read_to_string(script_path)
                     .with_context(|| format!("Failed to read script file: {}", script_path))?;
                 if cli.expressions.is_empty()
@@ -408,20 +408,23 @@ pub fn parse_args() -> Result<Args> {
                         script_path
                     );
                 }
+                let script_file_len = script.len();
                 (
                     join_script_fragments(std::iter::once(script).chain(cli.expressions.clone())),
                     file_operands(),
+                    script_file_len,
                 )
             } else if !cli.expressions.is_empty() {
                 (
                     join_script_fragments(cli.expressions.clone()),
                     file_operands(),
+                    0,
                 )
             } else {
                 // No -e or -f flags, use positional expression
                 let expr = cli.expression
                     .context("Missing sed expression. Usage: sedx 's/old/new/g' file.txt or sedx -f script.sed file.txt")?;
-                (expr, cli.files.clone())
+                (expr, cli.files.clone(), 0)
             };
 
             // Note: Empty files vector means read from stdin (like sed)
@@ -453,6 +456,7 @@ pub fn parse_args() -> Result<Args> {
 
             Ok(Args::Execute {
                 expression,
+                script_file_len,
                 files,
                 dry_run: cli.dry_run,
                 interactive: cli.interactive,
@@ -485,6 +489,7 @@ pub enum RegexFlavor {
 pub enum Args {
     Execute {
         expression: String,
+        script_file_len: usize,
         files: Vec<String>,
         dry_run: bool,
         interactive: bool,

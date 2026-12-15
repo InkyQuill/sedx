@@ -2101,6 +2101,123 @@ fn ranged_side_writes_prepare_once_even_when_no_line_is_selected() {
 }
 
 #[test]
+fn script_file_text_stops_before_the_next_command() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"1\n2\n3\n4\n5\n6\n";
+    for (script, next, expected) in [
+        ("1,3c\\X\n4d\n", None, Some("X\n5\n6\n")),
+        ("1c\\X\n4d\n", None, Some("X\n2\n3\n5\n6\n")),
+        ("1a\\X\n# comment\n4d\n", None, Some("1\nX\n2\n3\n5\n6\n")),
+        ("1i\\X\n4d\n", None, Some("X\n1\n2\n3\n5\n6\n")),
+        ("1,2a\\X\n4d\n", None, Some("1\nX\n2\nX\n3\n5\n6\n")),
+        ("1,2i\\X\n4d\n", None, Some("X\n1\nX\n2\n3\n5\n6\n")),
+        ("1,3{\n1i\\X;}\n2d\n}\n", None, Some("X;}\n1\n3\n4\n5\n6\n")),
+        ("1c\\\nX\\\nY\n4d\n", None, Some("X\nY\n2\n3\n5\n6\n")),
+        (
+            "1,2a\\\nX\\\nY\n4d\n",
+            None,
+            Some("1\nX\nY\n2\nX\nY\n3\n5\n6\n"),
+        ),
+        ("1c\\X", Some("4d"), Some("X\n2\n3\n5\n6\n")),
+        ("1c\\", Some("X\n4d"), Some("X\n2\n3\n5\n6\n")),
+        ("1,3c\\X\n4,d\n", None, None),
+        ("1i\\X\n4,d\n", None, None),
+    ] {
+        fs::write(dir.join("script.sed"), script).unwrap();
+        let mut args = vec!["-f", "script.sed"];
+        if let Some(next) = next {
+            args.extend(["-e", next]);
+        }
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            let status = i32::from(expected.is_none());
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let gnu = run(
+                    Command::new(program).args(dialect.gnu_flag()).args(&args),
+                    dir,
+                    "C",
+                    input,
+                )
+                .unwrap();
+                assert_eq!(gnu.status.code(), Some(status), "{script:?}: {gnu:?}");
+                assert_eq!(gnu.stdout, expected.unwrap_or_default().as_bytes());
+            }
+            for mode in MODES {
+                let file = dir.join("input");
+                fs::write(&file, input).unwrap();
+                let mut cmd = common::sedx_isolated(&dir.join("state"));
+                cmd.arg(dialect.sedx_flag()).args(&args);
+                if let Some(flag) = mode.flag() {
+                    cmd.args([
+                        flag,
+                        "--force",
+                        "--no-backup",
+                        "--no-context",
+                        "--json",
+                        "input",
+                    ]);
+                }
+                let output = run(&mut cmd, dir, "C", input).unwrap();
+                assert_eq!(output.status.code(), Some(status), "{cmd:?}: {output:?}");
+                match (mode.flag(), expected) {
+                    (Some(flag), Some(expected)) => {
+                        assert_eq!(fs::read(&file).unwrap(), expected.as_bytes());
+                        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        assert_eq!(doc["files"][0]["is_streaming"], flag == "--streaming");
+                        assert_eq!(doc["files"][0]["printed_lines"], json!([]));
+                        if script == "1,3c\\X\n4d\n" {
+                            let changes = doc["files"][0]["changes"].as_array().unwrap();
+                            assert_eq!(changes.len(), 4);
+                            assert_eq!(changes[2]["line_number"], 1);
+                            assert_eq!(changes[2]["old_content"], "3");
+                            assert_eq!(changes[2]["content"], "X");
+                            assert_eq!(changes[3]["line_number"], 4);
+                            assert_eq!(changes[3]["change_type"], "deleted");
+
+                            fs::write(&file, input).unwrap();
+                            let mut preview = common::sedx_isolated(&dir.join("state"));
+                            let preview = run(
+                                preview.arg(dialect.sedx_flag()).args(&args).args([
+                                    flag,
+                                    "--dry-run",
+                                    "--no-context",
+                                    "--json",
+                                    "input",
+                                ]),
+                                dir,
+                                "C",
+                                input,
+                            )
+                            .unwrap();
+                            assert!(preview.status.success(), "{preview:?}");
+                            assert_eq!(
+                                serde_json::from_slice::<Value>(&preview.stdout).unwrap(),
+                                doc
+                            );
+                            assert_eq!(fs::read(&file).unwrap(), input);
+                        }
+                    }
+                    (None, Some(expected)) => assert_eq!(output.stdout, expected.as_bytes()),
+                    (_, None) => {
+                        assert!(output.stdout.is_empty());
+                        assert!(!output.stderr.is_empty());
+                        assert_eq!(fs::read(&file).unwrap(), input);
+                    }
+                }
+            }
+        }
+    }
+
+    fs::write(dir.join("script.sed"), "1c\\X\n").unwrap();
+    assert_eq!(
+        contract_command_with_input(dir, &["-B", "-f", "script.sed", "-e", "2a\\Y\nZ"], input)
+            .stdout,
+        b"X\n2\nY\nZ\n3\n4\n5\n6\n"
+    );
+}
+
+#[test]
 fn ranged_append_and_insert_stop_at_a_script_line_boundary() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

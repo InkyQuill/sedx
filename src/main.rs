@@ -51,6 +51,7 @@ fn main() -> Result<ExitCode> {
     match args {
         Args::Execute {
             expression,
+            script_file_len,
             files,
             dry_run,
             interactive,
@@ -63,11 +64,14 @@ fn main() -> Result<ExitCode> {
             quiet,
             json,
         } => {
+            let parser =
+                Parser::new(regex_flavor).with_script_file_prefix(&expression, script_file_len);
             if files.is_empty() {
-                execute_stdin(&expression, regex_flavor, quiet, dry_run)?;
+                execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {
                 return execute_command(
                     &expression,
+                    &parser,
                     &files,
                     dry_run,
                     interactive,
@@ -126,6 +130,7 @@ fn main() -> Result<ExitCode> {
 
 fn execute_stdin(
     expression: &str,
+    parser: &Parser,
     regex_flavor: RegexFlavor,
     quiet: bool,
     dry_run: bool,
@@ -134,7 +139,6 @@ fn execute_stdin(
         emit_compatibility_warnings(expression, regex_flavor, &config);
     }
 
-    let parser = Parser::new(regex_flavor);
     let commands = parser
         .parse(expression)
         .context("Failed to parse expression")?;
@@ -156,6 +160,7 @@ fn execute_stdin(
 #[allow(clippy::too_many_arguments)]
 fn execute_command(
     expression: &str,
+    parser: &Parser,
     files: &[String],
     dry_run: bool,
     interactive: bool,
@@ -170,7 +175,6 @@ fn execute_command(
 ) -> Result<ExitCode> {
     let config = load_config()?;
     let backup_dir = backup_dir.or_else(|| config.backup.backup_dir.clone());
-    let parser = Parser::new(regex_flavor);
     emit_compatibility_warnings(expression, regex_flavor, &config);
     let commands = parser
         .parse(expression)
