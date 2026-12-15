@@ -494,6 +494,17 @@ fn live_regex_matrix() {
         (r"s/./X/g", r"s/./X/g", b""),
         (r"/\(a\)/!d;s//[\1]/", r"/(a)/!d;s//[\1]/", b"a\n"),
         (r"/\(a\)\?b/!d;s//[\1]/", r"/(a)?b/!d;s//[\1]/", b"b\n"),
+        (r"s/a/Y/;s//\1/", r"s/a/Y/;s//\1/", b"aa\n"),
+        (r"s/a/Y/;s//\1/", r"s/a/Y/;s//\1/", b"b\n"),
+        (r"/a/!d;s//&/;s//\1/", r"/a/!d;s//&/;s//\1/", b"a\n"),
+        (
+            r"/a/!d;1{s//&/;s/z/Q/;};2s//\1/",
+            r"/a/!d;1{s//&/;s/z/Q/;};2s//\1/",
+            b"a\na\n",
+        ),
+        (r"s/a/Y/;s//\u\1x/", r"s/a/Y/;s//\u\1x/", b"aa\n"),
+        (r"s/a/Y/;s//\u\2x/", r"s/a/Y/;s//\u\2x/", b"aa\n"),
+        (r"s/^/Y/;s//\u\1x/", r"s/^/Y/;s//\u\1x/", b"a\n"),
         ("s/a/X\\\nY/", "s/a/X\\\nY/", b"a\n"),
         ("N;s/a\\\nb/X/", "N;s/a\\\nb/X/", b"a\nb\n"),
         ("/a\\\nb/d", "/a\\\nb/d", b"a\nb\n"),
@@ -539,19 +550,20 @@ fn previous_regex_survives_file_boundaries() {
     let original = [b"b\na\n".as_slice(), b"A\n".as_slice()];
     for (flavor, capture) in [("-B", r"\(a\)"), ("-E", "(a)")] {
         let cases = [
-            ("2s/a/Y/I;$s//X/".to_owned(), "X"),
-            ("2s/a/Y/I;${//d;}".to_owned(), ""),
-            (format!(r"2s/{capture}/Y/I;$s//[\1]/"), "[A]"),
+            ("2s/a/Y/I;$s//X/".to_owned(), "b\nY\n", "X\n"),
+            ("2s/a/Y/I;${//d;}".to_owned(), "b\nY\n", ""),
+            (format!(r"2s/{capture}/Y/I;$s//[\1]/"), "b\nY\n", "[A]\n"),
+            (r"2s/a/Y/I;$s//\1/".to_owned(), "b\nY\n", "\n"),
+            (r"2{/a/I!d;s//&/;};$s//\1/".to_owned(), "b\n\n", "\n"),
             // The streaming endpoint scan leaves Z as the last expression.
             // The output pass must still start with the incoming a pattern.
-            (r"2s/a/Y/I;1{$s//X/;$s/Z/W/;};3~1,4c\Q".to_owned(), "X"),
+            (
+                r"2s/a/Y/I;1{$s//X/;$s/Z/W/;};3~1,4c\Q".to_owned(),
+                "b\nY\n",
+                "X\n",
+            ),
         ];
-        for (script, expected) in cases {
-            let second_expected = if expected.is_empty() {
-                String::new()
-            } else {
-                format!("{expected}\n")
-            };
+        for (script, first_expected, second_expected) in cases {
             for mode in ["--streaming", "--no-streaming"] {
                 fs::write(&first, original[0]).unwrap();
                 fs::write(&second, original[1]).unwrap();
@@ -579,7 +591,11 @@ fn previous_regex_survives_file_boundaries() {
                     "{args:?}"
                 );
                 assert_eq!(report["files"][1]["summary"]["total"], 1, "{args:?}");
-                assert_eq!(fs::read(&first).unwrap(), b"b\nY\n", "{args:?}");
+                assert_eq!(
+                    fs::read(&first).unwrap(),
+                    first_expected.as_bytes(),
+                    "{args:?}"
+                );
                 assert_eq!(
                     fs::read(&second).unwrap(),
                     second_expected.as_bytes(),
@@ -616,6 +632,8 @@ fn rejected_regex_fields_and_reused_captures_preserve_files() {
     let state = dir.path().join("state");
     let cases: &[(&str, &[u8], &str)] = &[
         (r"/a/!d;s//\1/", b"a\n", "invalid reference"),
+        (r"/a/!d;s//&/;/a/!d;s//\1/", b"a\n", "invalid reference"),
+        (r"s/a/Y/;s/a/\1/", b"aa\n", "invalid reference"),
         (r"s/z/Y/; /a/!d;s//\2/", b"za\n", "invalid reference"),
         ("s/a/b/;s/c\nd/X/", b"a\n", "missing second"),
         ("s/a/b/;s/b/X\nY/", b"a\n", "missing third"),

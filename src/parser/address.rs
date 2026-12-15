@@ -86,19 +86,21 @@ fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<
         let suffix = &field[close + delimiter.len_utf8()..];
         let rest = suffix.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, 'I' | 'M'));
         let modifiers = suffix[..suffix.len() - rest.len()].trim();
-        let address = if !modifiers.is_empty() || delimiter.is_ascii() && source != sed_source {
-            Address::Regex {
-                source: source.to_owned(),
-                sed_source,
-                case_insensitive: modifiers.contains('I'),
-                multiline: modifiers.contains('M'),
-                range_end,
-            }
-        } else if range_end {
-            Address::RangeEndPattern(source.to_owned())
-        } else {
-            Address::Pattern(source.to_owned())
-        };
+        let address =
+            if sed || !modifiers.is_empty() || delimiter.is_ascii() && source != sed_source {
+                Address::Regex {
+                    source: source.to_owned(),
+                    sed_source,
+                    case_insensitive: modifiers.contains('I'),
+                    multiline: modifiers.contains('M'),
+                    range_end,
+                    occurrence: Default::default(),
+                }
+            } else if range_end {
+                Address::RangeEndPattern(source.to_owned())
+            } else {
+                Address::Pattern(source.to_owned())
+            };
         (address, rest)
     } else {
         let inner = addr.trim_end_matches(|ch: char| ch == '!' || ch.is_whitespace());

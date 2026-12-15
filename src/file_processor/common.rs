@@ -681,7 +681,7 @@ impl SubstitutionEngine {
         self.sed = sed_regex::Engine::with_previous(previous);
     }
 
-    pub(super) fn previous_regex(&self) -> Option<PreviousRegex> {
+    pub(super) fn previous_regex(&self) -> PreviousRegex {
         self.sed.previous_regex()
     }
 

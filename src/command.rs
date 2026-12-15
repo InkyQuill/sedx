@@ -4,6 +4,7 @@
 //! syntax.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Unified command representation for sed operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +161,30 @@ pub struct SubstitutionFlags {
     pub nth: Option<usize>,
 }
 
+/// Execution identity carried by clones of a parsed regex address.
+#[derive(Debug, Clone, Copy)]
+pub struct RegexOccurrence(u64);
+
+impl Default for RegexOccurrence {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for RegexOccurrence {
+    fn eq(&self, _other: &Self) -> bool {
+        // Address equality compares syntax, independently of execution identity.
+        true
+    }
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) enum AddressOccurrence {
+    Parsed(u64),
+    Legacy(usize),
+}
+
 /// Unified address representation
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Address {
@@ -179,6 +204,8 @@ pub enum Address {
         case_insensitive: bool,
         multiline: bool,
         range_end: bool,
+        #[serde(skip)]
+        occurrence: RegexOccurrence,
     },
 
     /// First line (special address "0")
@@ -203,6 +230,7 @@ pub(crate) struct AddressPattern<'a> {
     pub sed_source: &'a str,
     pub case_insensitive: bool,
     pub multiline: bool,
+    pub occurrence: AddressOccurrence,
 }
 
 impl Address {
@@ -213,18 +241,21 @@ impl Address {
                 sed_source: source,
                 case_insensitive: false,
                 multiline: false,
+                occurrence: AddressOccurrence::Legacy(source.as_ptr() as usize),
             }),
             Self::Regex {
                 source,
                 sed_source,
                 case_insensitive,
                 multiline,
+                occurrence,
                 ..
             } => Some(AddressPattern {
                 source,
                 sed_source,
                 case_insensitive: *case_insensitive,
                 multiline: *multiline,
+                occurrence: AddressOccurrence::Parsed(occurrence.0),
             }),
             _ => None,
         }

@@ -73,8 +73,10 @@ Replacement normalization quotes generated ampersands and backslashes
 before expanding references. The regex engine caches compiled patterns and tracks the last expression
 actually searched for reuse by empty patterns. One CLI invocation shares
 that history across input files and processor selection. Streaming lookahead
-restores the incoming expression before the output pass. Replacement capture
-references are checked against that selected expression before the edit.
+restores the incoming history before the output pass. Capture references in
+explicit substitutions are checked during preflight. An address validates
+the requested captures the first time a substitution reuses that occurrence.
+Later reuse of a prepared expression expands a missing capture to empty text.
 BRE and ERE field scanning rejects an unescaped newline in an address,
 substitution pattern or replacement. The modern scanner retains its own
 escape rules.

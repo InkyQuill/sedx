@@ -1,8 +1,8 @@
 //! BRE and ERE operate on original bytes, including embedded NUL.
 use super::Origins;
-use crate::command::{AddressPattern, SubstitutionFlags};
+use crate::command::{AddressOccurrence, AddressPattern, SubstitutionFlags};
 use anyhow::{Result, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -86,40 +86,67 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
 #[derive(Default)]
 pub(super) struct Engine {
     state: Mutex<State>,
-    previous: Option<PreviousRegex>,
+    previous: PreviousRegex,
+    shared_history: bool,
 }
 
-/// The last expression selected during one CLI invocation.
+/// Regex history for one script execution.
 #[derive(Clone, Default)]
-pub struct PreviousRegex(Arc<Mutex<Option<Key>>>);
+pub struct PreviousRegex(Arc<Mutex<History>>);
+
+#[derive(Clone, Default)]
+struct History {
+    last: Option<Selected>,
+    prepared_addresses: HashSet<AddressOccurrence>,
+    registers: usize,
+}
+
+#[derive(Clone)]
+struct Selected {
+    key: Key,
+    address: Option<AddressOccurrence>,
+}
+
+impl History {
+    fn select(&mut self, key: Key, address: Option<AddressOccurrence>) -> Result<Selected> {
+        if key.source.is_empty() {
+            return self
+                .last
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"));
+        }
+        let selected = Selected { key, address };
+        self.last = Some(selected.clone());
+        Ok(selected)
+    }
+}
 
 impl PreviousRegex {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, History> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    // Lookahead must start with the incoming expression and leave it intact.
-    pub(in crate::file_processor) fn scan<T>(
-        previous: Option<Self>,
-        scan: impl FnOnce() -> T,
-    ) -> T {
-        let last = previous.as_ref().map(|previous| previous.lock().clone());
+    // Lookahead must leave incoming search and capture state intact.
+    pub(in crate::file_processor) fn scan<T>(previous: Self, scan: impl FnOnce() -> T) -> T {
+        let history = previous.lock().clone();
         let result = scan();
-        if let Some((previous, last)) = previous.zip(last) {
-            *previous.lock() = last;
-        }
+        *previous.lock() = history;
         result
     }
 }
 
 #[derive(Default)]
 struct State {
-    patterns: HashMap<Key, Backend>,
+    patterns: HashMap<Key, Compiled>,
     replacements: HashMap<String, std::sync::Arc<Replacement>>,
-    last: Option<Key>,
     error: Option<anyhow::Error>,
+}
+
+struct Compiled {
+    regex: Backend,
+    anchor_only: bool,
 }
 
 #[derive(Clone, Hash, Eq, PartialEq)]
@@ -140,11 +167,17 @@ impl Key {
 }
 
 impl State {
-    fn compile(&mut self, key: &Key, extended: bool) -> Result<&Backend> {
+    fn compile(&mut self, key: &Key, extended: bool) -> Result<&Compiled> {
         if !self.patterns.contains_key(key) {
             let pattern = normalize(&key.source, false)?;
             let regex = Backend::new(&pattern, extended, key.insensitive, key.multiline)?;
-            self.patterns.insert(key.clone(), regex);
+            self.patterns.insert(
+                key.clone(),
+                Compiled {
+                    regex,
+                    anchor_only: matches!(pattern.as_slice(), b"^" | b"$"),
+                },
+            );
         }
         Ok(&self.patterns[key])
     }
@@ -157,30 +190,13 @@ impl State {
         self.replacements.insert(text.to_owned(), compiled.clone());
         Ok(compiled)
     }
-
-    fn select(
-        &mut self,
-        key: Key,
-        extended: bool,
-        previous: Option<&PreviousRegex>,
-    ) -> Result<&Backend> {
-        let mut shared_last = previous.map(PreviousRegex::lock);
-        let last = shared_last.as_deref_mut().unwrap_or(&mut self.last);
-        let key = if key.source.is_empty() {
-            last.clone()
-                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))?
-        } else {
-            *last = Some(key.clone());
-            key
-        };
-        self.compile(&key, extended)
-    }
 }
 
 impl Engine {
     pub(super) fn with_previous(previous: PreviousRegex) -> Self {
         Self {
-            previous: Some(previous),
+            previous,
+            shared_history: true,
             ..Self::default()
         }
     }
@@ -193,11 +209,13 @@ impl Engine {
 
     pub(super) fn reset(&self) {
         let mut state = self.state();
-        state.last = None;
+        if !self.shared_history {
+            *self.previous.lock() = History::default();
+        }
         state.error = None;
     }
 
-    pub(super) fn previous_regex(&self) -> Option<PreviousRegex> {
+    pub(super) fn previous_regex(&self) -> PreviousRegex {
         self.previous.clone()
     }
 
@@ -222,7 +240,7 @@ impl Engine {
             );
             9
         } else {
-            state.compile(&key, extended)?.groups
+            state.compile(&key, extended)?.regex.groups
         };
         if let Some(text) = replacement {
             state.replacement(text)?.validate(groups)?;
@@ -237,15 +255,15 @@ impl Engine {
         extended: bool,
     ) -> Result<bool> {
         let mut state = self.state();
-        let regex = state.select(
+        let selected = self.previous.lock().select(
             Key::new(
                 pattern.sed_source,
                 pattern.case_insensitive,
                 pattern.multiline,
             ),
-            extended,
-            self.previous.as_ref(),
+            Some(pattern.occurrence),
         )?;
+        let regex = &state.compile(&selected.key, extended)?.regex;
         Ok(regex.search(&bytes(line), 0)?.is_some())
     }
 
@@ -264,12 +282,23 @@ impl Engine {
     ) -> Result<(String, bool)> {
         let mut state = self.state();
         let replacement = state.replacement(replacement)?;
-        let regex = state.select(
+        let mut history = self.previous.lock();
+        let selected = history.select(
             Key::new(pattern, flags.case_insensitive, flags.multiline),
-            extended,
-            self.previous.as_ref(),
+            None,
         )?;
-        replacement.validate(regex.groups)?;
+        let compiled = state.compile(&selected.key, extended)?;
+        let regex = &compiled.regex;
+        // GNU sed validates explicit replacements at compile time. An
+        // address first used by a substitution is prepared for captures here.
+        if !pattern.is_empty() {
+            replacement.validate(regex.groups)?;
+        } else if let Some(address) = selected.address
+            && !history.prepared_addresses.contains(&address)
+        {
+            replacement.validate(regex.groups)?;
+            history.prepared_addresses.insert(address);
+        }
         let input = bytes(line);
         let mut output = String::new();
         let mut edits = Vec::new();
@@ -282,6 +311,15 @@ impl Engine {
             let Some(groups) = regex.search(&input, start)? else {
                 break;
             };
+            // GNU sed reuses its capture registers across substitutions.
+            // A regular search reserves group zero and a trailing sentinel.
+            // The one-character anchor shortcut only needs group zero.
+            let registers = if compiled.anchor_only {
+                1
+            } else {
+                regex.groups + 2
+            };
+            history.registers = history.registers.max(registers);
             let whole = groups[0]
                 .as_ref()
                 .expect("successful search has group zero");
@@ -298,7 +336,7 @@ impl Engine {
             stored_offset += stored_len(&input[copied..whole.start]);
             let end = stored_offset + stored_len(&input[whole.clone()]);
             let before = output.len();
-            replacement.expand(regex, &mut output, &groups, &input)?;
+            replacement.expand(regex, &mut output, &groups, history.registers, &input)?;
             if output[before..]
                 .chars()
                 .ne(input[whole.clone()].iter().copied().map(char::from))
@@ -411,6 +449,7 @@ impl Replacement {
         regex: &Backend,
         out: &mut String,
         groups: &Captures,
+        registers: usize,
         input: &[u8],
     ) -> Result<()> {
         let mut pending = None;
@@ -425,7 +464,7 @@ impl Replacement {
                     part.rest_case,
                 )?;
             }
-            if let Some(group) = part.group {
+            if let Some(group) = part.group.filter(|&group| group < registers) {
                 if let Some(range) = &groups[group]
                     && !range.is_empty()
                 {
