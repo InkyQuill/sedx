@@ -517,6 +517,9 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "{s/foo/bar/d}",
         "{s/foo/bar/g1d}",
         "{s/foo/bar/1s;p;p;}",
+        // These semicolons can separate print commands or delimit a joined substitution.
+        "{s/foo/bar/2s; p; p; p}",
+        "{s/foo/bar/2s;p;p;p}",
         "{s/foo/bar/2s;:a;:b;}",
         "{s/foo/bar/1s}p}p}}",
         "{s@foo@bar@g d}",
@@ -564,21 +567,21 @@ fn substitution_requires_a_separator_before_the_next_command() {
         );
         common::sedx_isolated(home.path())
             .arg(script)
-            .write_stdin("foo\n")
+            .write_stdin("foo foo\n")
             .assert()
             .code(1)
             .stdout("")
             .stderr(predicate::str::contains("expected ';'"));
 
         for mode in ["--streaming", "--no-streaming"] {
-            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            let path = common::write_file(home.path(), "input.txt", "foo foo\n");
             common::sedx_isolated(home.path())
                 .args([mode, script])
                 .arg(&path)
                 .assert()
                 .code(1)
                 .stderr(predicate::str::contains("expected ';'"));
-            assert_eq!(common::read_file(&path), "foo\n");
+            assert_eq!(common::read_file(&path), "foo foo\n");
         }
     }
 
@@ -591,6 +594,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         ("{s/foo/bar/;d}", ""),
         ("{s/foo/bar/;/bar/d}", ""),
         ("{s/foo/bar/1p}", "bar\nbar\n"),
+        ("{s/foo/bar/2; p; p; p}", "foo\nfoo\nfoo\nfoo\n"),
         (r"{s/foo/bar/;\#bar[;{}]*#s/bar/baz/}", "baz\n"),
         ("{s/foo/bar/2s;:a}", "foo\n"),
         ("{s/foo/bar/sg}", "bar\n"),
@@ -612,6 +616,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n", "baz\n"),
         ("{s/foo/bar/;s;p;p;}", "bar\n", "bar\n"),
         ("{s/foo/bar/;1s;p;p;}", "bar\n", "bar\n"),
+        ("{s/foo/bar/2; p; p; p}", "foo\n", "foo\n"),
         // The in-memory writer terminates even empty output with a newline.
         ("{s/foo/bar/;d}", "", "\n"),
         ("{s/foo/bar/;/bar/d}", "", "\n"),
