@@ -2121,8 +2121,24 @@ fn script_file_text_stops_before_the_next_command() {
         ),
         ("1c\\X", Some("4d"), Some("X\n2\n3\n5\n6\n")),
         ("1c\\", Some("X\n4d"), Some("X\n2\n3\n5\n6\n")),
+        ("1c\\\\\n4d\n", None, Some("\n2\n3\n5\n6\n")),
+        ("1,3c\\\\\n4d\n", None, Some("\n5\n6\n")),
+        ("1a\\\\\n4d\n", None, Some("1\n\n2\n3\n5\n6\n")),
+        ("1i\\\\\n4d\n", None, Some("\n1\n2\n3\n5\n6\n")),
+        ("1,2a\\\\\n4d\n", None, Some("1\n\n2\n\n3\n5\n6\n")),
+        ("1,2i\\\\\n4d\n", None, Some("\n1\n\n2\n3\n5\n6\n")),
+        ("1,3{\n1c\\\\\n}\n4d\n", None, Some("\n2\n3\n5\n6\n")),
+        ("1c\\\\", None, Some("\n2\n3\n4\n5\n6\n")),
+        ("1c\\\\", Some("4d"), Some("\n2\n3\n5\n6\n")),
+        ("1c\\\\\\\nY\n4d\n", None, Some("\\\nY\n2\n3\n5\n6\n")),
+        ("1c\\\\\\\\\n4d\n", None, Some("\\\n2\n3\n5\n6\n")),
+        ("1c\\X\\\\\n4d\n", None, Some("X\\\n2\n3\n5\n6\n")),
         ("1,3c\\X\n4,d\n", None, None),
         ("1i\\X\n4,d\n", None, None),
+        ("1,3c\\\\\n4,d\n", None, None),
+        ("1,2a\\\\\n4,d\n", None, None),
+        ("1,2i\\\\\n4,d\n", None, None),
+        ("1,3{\n1c\\\\\n}\n4,d\n", None, None),
     ] {
         fs::write(dir.join("script.sed"), script).unwrap();
         let mut args = vec!["-f", "script.sed"];
@@ -2149,14 +2165,10 @@ fn script_file_text_stops_before_the_next_command() {
                 let mut cmd = common::sedx_isolated(&dir.join("state"));
                 cmd.arg(dialect.sedx_flag()).args(&args);
                 if let Some(flag) = mode.flag() {
-                    cmd.args([
-                        flag,
-                        "--force",
-                        "--no-backup",
-                        "--no-context",
-                        "--json",
-                        "input",
-                    ]);
+                    if expected.is_some() {
+                        cmd.args(["--no-backup", "--force"]);
+                    }
+                    cmd.args([flag, "--no-context", "--json", "input"]);
                 }
                 let output = run(&mut cmd, dir, "C", input).unwrap();
                 assert_eq!(output.status.code(), Some(status), "{cmd:?}: {output:?}");
@@ -2174,7 +2186,8 @@ fn script_file_text_stops_before_the_next_command() {
                             assert_eq!(changes[2]["content"], "X");
                             assert_eq!(changes[3]["line_number"], 4);
                             assert_eq!(changes[3]["change_type"], "deleted");
-
+                        }
+                        if matches!(script, "1,3c\\X\n4d\n" | "1,3c\\\\\n4d\n") {
                             fs::write(&file, input).unwrap();
                             let mut preview = common::sedx_isolated(&dir.join("state"));
                             let preview = run(
@@ -2203,6 +2216,34 @@ fn script_file_text_stops_before_the_next_command() {
                         assert!(output.stdout.is_empty());
                         assert!(!output.stderr.is_empty());
                         assert_eq!(fs::read(&file).unwrap(), input);
+                        if let Some(flag) = mode.flag() {
+                            let home = dir.join("state");
+                            let mut preview = common::sedx_isolated(&home);
+                            let preview = run(
+                                preview.arg(dialect.sedx_flag()).args(&args).args([
+                                    flag,
+                                    "--dry-run",
+                                    "--json",
+                                    "input",
+                                ]),
+                                dir,
+                                "C",
+                                input,
+                            )
+                            .unwrap();
+                            assert_eq!(preview.status.code(), Some(1), "{preview:?}");
+                            assert!(preview.stdout.is_empty());
+                            assert_eq!(fs::read(&file).unwrap(), input);
+                            let backups = run(
+                                common::sedx_isolated(&home).args(["backup", "list"]),
+                                dir,
+                                "C",
+                                b"",
+                            )
+                            .unwrap();
+                            assert!(backups.status.success(), "{backups:?}");
+                            assert!(backups.stdout.is_empty(), "{backups:?}");
+                        }
                     }
                 }
             }

@@ -74,6 +74,23 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
     None
 }
 
+fn decode_script_file_text_line_endings(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let prefix = body.trim_end_matches('\\');
+        result.push_str(prefix);
+        // Backslash pairs end in a literal backslash. An odd backslash
+        // consumes the line ending, which is already represented by LF.
+        let backslashes = &body[prefix.len()..];
+        result.push_str(&backslashes[..backslashes.len() / 2]);
+        if line.ends_with('\n') {
+            result.push('\n');
+        }
+    }
+    result
+}
+
 // The delimiter is structural only outside bracket expressions. Keep the
 // source escapes for the dialect-specific normalization that follows scanning.
 fn find_field_end(mut input: &str, delimiter: char, pattern: bool, sed: bool) -> Option<usize> {
@@ -214,13 +231,24 @@ fn parse_commands<'a>(
                 if !in_script_file && (args.is_empty() || args.starts_with('\n')) {
                     bail!("missing text for '{ch}' command");
                 }
-                let text = if let Some(text) = args.strip_prefix('\\') {
-                    text.strip_prefix('\n').unwrap_or(text)
-                } else {
-                    args
+                let (text, lead_len) = match args.strip_prefix('\\') {
+                    Some(text) if text.starts_with('\n') => (&text[1..], 0),
+                    // GNU sed consumes the inline lead-in before scanning escapes.
+                    // An initial backslash here cannot continue the physical line.
+                    Some(text) if in_script_file => {
+                        (text, text.chars().next().map_or(0, char::len_utf8))
+                    }
+                    Some(text) => (text, 0),
+                    None => (args, 0),
                 };
-                let end = find_unescaped(text, |ch| ch == '\n').unwrap_or(text.len());
-                let text_arg = text[..end].replace("\\\n", "\n");
+                let end = lead_len
+                    + find_unescaped(&text[lead_len..], |ch| ch == '\n')
+                        .unwrap_or(text.len() - lead_len);
+                let text_arg = if in_script_file {
+                    decode_script_file_text_line_endings(&text[..end])
+                } else {
+                    text[..end].replace("\\\n", "\n")
+                };
                 let addr_part = &input[..pos];
                 let command = match ch {
                     'c' => Command::Change {
