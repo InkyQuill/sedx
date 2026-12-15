@@ -893,6 +893,42 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             text_change: Some("L1: ~ "),
             prints: &[""],
         },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: Some("L1: ~ a\r"),
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: Some("L1: ~ a\r"),
+            prints: &["a\r"],
+        },
+        Case {
+            script: r"s/a$/A\r/p",
+            quiet: true,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "A\r\n",
+            text_change: Some("L1: ~ A\r"),
+            prints: &["A\r"],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r",
+            neighbor: None,
+            expected: "a\r\r\n",
+            text_change: Some("L1: ~ a\r\r"),
+            prints: &[],
+        },
     ];
 
     for mode in ["--streaming", "--no-streaming"] {
@@ -932,8 +968,19 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
                             let files = report["files"].as_array().unwrap();
                             assert_eq!(files.len(), 1 + usize::from(neighbor.is_some()));
                             assert_eq!(files[0]["is_streaming"], mode == "--streaming");
-                            assert_eq!(files[0]["summary"]["total"], usize::from(changed));
+                            assert_eq!(
+                                files[0]["summary"]["total"],
+                                usize::from(changed),
+                                "{mode} {context} {} {operation}",
+                                case.script
+                            );
                             assert_eq!(files[0]["printed_lines"], serde_json::json!(case.prints));
+                            if let Some(content) = case
+                                .text_change
+                                .and_then(|change| change.strip_prefix("L1: ~ "))
+                            {
+                                assert_eq!(files[0]["changes"][0]["content"], content);
+                            }
                             if neighbor.is_some() {
                                 assert_eq!(files[1]["summary"]["total"], 0);
                             }

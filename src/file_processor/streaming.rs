@@ -1693,27 +1693,30 @@ fn compare_rewrite_lines(
     let mut rewritten = Vec::new();
 
     // Compare by line position so the preview needs no whole-file alignment.
-    // Ignore line-ending normalization when deciding whether to rewrite a file.
+    // The reader removes an input CRLF, and the writer adds only LF. A CR
+    // immediately before that output LF can be part of the script's result.
     for line_number in 1.. {
         original.clear();
         rewritten.clear();
         input.read_until(b'\n', &mut original)?;
         output.read_until(b'\n', &mut rewritten)?;
+        let original_content = original
+            .strip_suffix(b"\r\n")
+            .or_else(|| original.strip_suffix(b"\n"))
+            .unwrap_or(&original);
+        let rewritten_content = rewritten.strip_suffix(b"\n").unwrap_or(&rewritten);
         let (change_type, content, old_content) = match (original.is_empty(), rewritten.is_empty())
         {
             (true, true) => break,
-            (true, false) => (ChangeType::Added, &rewritten, None),
-            (false, true) => (ChangeType::Deleted, &original, None),
-            (false, false)
-                if rewrite_line_content(&original) == rewrite_line_content(&rewritten)
-                    || rewritten.strip_suffix(b"\n") == Some(original.as_slice()) =>
-            {
+            (true, false) => (ChangeType::Added, rewritten_content, None),
+            (false, true) => (ChangeType::Deleted, original_content, None),
+            (false, false) if original == rewritten || original_content == rewritten_content => {
                 continue;
             }
             (false, false) => (
                 ChangeType::Modified,
-                &rewritten,
-                Some(rewrite_line_text(&original)),
+                rewritten_content,
+                Some(String::from_utf8_lossy(original_content).into_owned()),
             ),
         };
         let Some(on_change) = on_change.as_mut() else {
@@ -1722,22 +1725,12 @@ fn compare_rewrite_lines(
         on_change(LineChange {
             line_number,
             change_type,
-            content: rewrite_line_text(content),
+            content: String::from_utf8_lossy(content).into_owned(),
             old_content,
         })?;
         changed = true;
     }
     Ok(changed)
-}
-
-fn rewrite_line_text(line: &[u8]) -> String {
-    String::from_utf8_lossy(rewrite_line_content(line)).into_owned()
-}
-
-fn rewrite_line_content(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r\n")
-        .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line)
 }
 
 #[cfg(test)]
