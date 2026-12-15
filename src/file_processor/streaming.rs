@@ -4,7 +4,7 @@ use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, PatternEdit,
     PatternRangeState, SelectedPrefix, SubstitutionEngine, contains_input_read, deleted_line,
     diff_line_changes, matches_address, original_line_text, output_line_text, rewrite_diff_input,
-    source_line_content,
+    source_line_content, tracks_quiet_selection,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -107,6 +107,7 @@ fn record_selected_pattern(
     writer: &mut OutputWriter<impl Write>,
     input: std::ops::Range<usize>,
     output_start: Option<usize>,
+    replacement: Option<usize>,
 ) -> Result<()> {
     if let (Some(spool), Some(start), Some(end), Some(prefixes)) = (
         spool,
@@ -119,7 +120,7 @@ fn record_selected_pattern(
             &PatternEdit {
                 input,
                 output: start - 1..end - 1,
-                replacement: None,
+                replacement: replacement.map(|line| line - 1),
                 selection: Some(std::mem::take(prefixes)),
             },
         )?;
@@ -511,7 +512,7 @@ impl StreamProcessor {
             next_line: (collect_changes || track_edits).then_some(1),
             selected_prefixes: (track_edits
                 && self.no_default_output
-                && contains_input_read(&self.commands))
+                && tracks_quiet_selection(&self.commands))
             .then(Vec::new),
             collect_changes,
         };
@@ -713,6 +714,7 @@ impl StreamProcessor {
                                         &mut writer,
                                         input_start..line_num,
                                         output_start,
+                                        None,
                                     )?;
                                     input_start = line_num;
                                     line_num += 1;
@@ -901,27 +903,15 @@ impl StreamProcessor {
                 && current_original_line == processed_line
                 && !current_original_line.contains('\n')
                 && !suppress_default_output;
-            if should_quit_after_line
-                && self.no_default_output
-                && track_edits
-                && writer.selected_prefixes.is_none()
-                && let (Some(edits), Some(output)) = (&mut self.pattern_edits, output_start)
-            {
-                // Match only the output of this pattern space against its input.
-                let start = line_num - current_original_line.split('\n').count();
-                serde_json::to_writer(
-                    edits,
-                    &PatternEdit {
-                        input: start..start,
-                        output: output - 1..output - 1,
-                        replacement: None,
-                        selection: None,
-                    },
-                )?;
-            }
+            let discarded_with_selection = skip_line
+                && writer
+                    .selected_prefixes
+                    .as_ref()
+                    .is_some_and(|prefixes| !prefixes.is_empty());
             if skip_line {
                 let input_start = line_num + 1 - current_original_line.split('\n').count();
                 if track_edits
+                    && !discarded_with_selection
                     && let (Some(edits), Some(start), Some(end)) =
                         (&mut self.pattern_edits, output_start, writer.next_line)
                 {
@@ -989,12 +979,13 @@ impl StreamProcessor {
                 }
             }
 
-            if !skip_line {
+            if !skip_line || discarded_with_selection {
                 record_selected_pattern(
                     &mut self.pattern_edits,
                     &mut writer,
                     input_start..line_num,
                     output_start,
+                    replacement_position,
                 )?;
             }
             write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;

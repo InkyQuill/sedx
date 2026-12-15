@@ -198,6 +198,14 @@ pub fn contains_input_read(commands: &[Command]) -> bool {
     })
 }
 
+pub(super) fn tracks_quiet_selection(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Next { .. } | Command::NextAppend { .. } | Command::Quit { .. } => true,
+        Command::Group { commands, .. } => tracks_quiet_selection(commands),
+        _ => false,
+    })
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SelectedPrefix {
     pub output_start: usize,
@@ -232,6 +240,15 @@ impl PatternEdit {
                 sources[prefix.output_start - self.output.start + index] = Some(index);
             }
             retained = retained.max(prefix.input_count);
+        }
+
+        // A change replaces the first physical line still unaccounted for
+        // after earlier prints from this pattern.
+        if let Some(replacement) = self.replacement
+            && retained < old.len()
+        {
+            sources[replacement - self.output.start] = Some(retained);
+            retained += 1;
         }
 
         let mut changes = Vec::new();

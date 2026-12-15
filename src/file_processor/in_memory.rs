@@ -3,6 +3,7 @@ use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, PatternEdit, SelectedPrefix,
     SubstitutionEngine, contains_input_read, diff_line_changes, matches_address,
     original_line_text, output_line_text, rewrite_diff_input, source_line_content,
+    tracks_quiet_selection,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -201,14 +202,20 @@ fn record_selected_patterns(
     mut output: usize,
     lines: &[String],
     kinds: &[CycleOutput],
-) {
+) -> bool {
     let mut input_start = input.start;
     let mut event_start = 0;
     let completed = ranges.completed_patterns.iter().copied();
-    let last = (!ranges.discards_pattern).then_some((input.end, lines.len()));
+    let discarded_with_selection = ranges.discards_pattern
+        && kinds[ranges.output_start..]
+            .iter()
+            .any(|kind| matches!(kind, CycleOutput::Print(_)));
+    let last =
+        (!ranges.discards_pattern || discarded_with_selection).then_some((input.end, lines.len()));
     for (input_end, event_end) in completed.chain(last) {
         let output_start = output;
         let mut prefixes = Vec::new();
+        let mut replacement = None;
         for (line, kind) in lines[event_start..event_end]
             .iter()
             .zip(&kinds[event_start..event_end])
@@ -222,18 +229,21 @@ fn record_selected_patterns(
                     output_start: output,
                     input_count: count.min(read_end - input_start),
                 });
+            } else if matches!(kind, CycleOutput::Change) {
+                replacement = Some(output);
             }
             output += count;
         }
         edits.push(PatternEdit {
             input: input_start..input_end,
             output: output_start..output,
-            replacement: None,
+            replacement,
             selection: Some(prefixes),
         });
         event_start = event_end;
         input_start = input_end;
     }
+    discarded_with_selection
 }
 
 fn diff_around_pattern_edits(
@@ -518,7 +528,7 @@ impl FileProcessor {
         let mut reported_filename = false;
         let mut output_count = 0;
         let track_selection =
-            edits.is_some() && self.no_default_output && contains_input_read(&commands);
+            edits.is_some() && self.no_default_output && tracks_quiet_selection(&commands);
 
         while let Some(line) = state.line_iter.current_line() {
             let cycle_output_start = full_output.len();
@@ -582,7 +592,7 @@ impl FileProcessor {
                 }
             }
 
-            if track_selection && let Some(edits) = &mut edits {
+            let discarded_with_selection = if track_selection && let Some(edits) = &mut edits {
                 record_selected_patterns(
                     edits,
                     &ranges,
@@ -590,8 +600,10 @@ impl FileProcessor {
                     output_count,
                     &state.output_lines,
                     &output_kinds,
-                );
-            }
+                )
+            } else {
+                false
+            };
 
             let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change));
             let prefix_lines = state.output_lines[..ranges.output_start]
@@ -641,7 +653,7 @@ impl FileProcessor {
                         .iter()
                         .map(|line| line.split('\n').count())
                         .sum::<usize>();
-                if ranges.discards_pattern {
+                if ranges.discards_pattern && !discarded_with_selection {
                     edits.push(PatternEdit {
                         input: ranges.pattern_start..state.line_num,
                         output: output_count + prefix_lines..pattern_output_end,
@@ -675,7 +687,7 @@ impl FileProcessor {
         self.hold_space = state.hold_space.clone();
         // A filename report must not turn a no-op into a rewrite under -n.
         if reported_filename
-            && !track_selection
+            && !contains_input_read(&commands)
             && full_output.is_empty()
             && suppressed_lines == state.line_iter.lines
         {

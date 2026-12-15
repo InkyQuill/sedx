@@ -1369,8 +1369,6 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
     let home = TempDir::new().unwrap();
     let removed = |line_number, content| json!({"line_number": line_number, "change_type": "deleted", "content": content, "old_content": null});
     let replaced = |line_number, old_content, content| json!({"line_number": line_number, "change_type": "modified", "content": content, "old_content": old_content});
-    let added =
-        json!({"line_number": 1, "change_type": "added", "content": "Xa", "old_content": null});
     for (script, input, quiet, changes) in [
         (
             "s/a/X/;{q}",
@@ -1388,7 +1386,7 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
             "s/a/X/p;N;{{d}}",
             "aa\nbb\n",
             true,
-            vec![added.clone(), removed(1, "aa"), removed(2, "bb")],
+            vec![replaced(1, "aa", "Xa"), removed(2, "bb")],
         ),
         (
             r"s/a/X/p;N;{{2c\Z}}",
@@ -1400,7 +1398,7 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
             r"s/a/X/p;N;{{2c\Z}}",
             "aa\nbb\n",
             true,
-            vec![added, replaced(2, "aa", "Z"), removed(2, "bb")],
+            vec![replaced(1, "aa", "Xa"), replaced(2, "bb", "Z")],
         ),
         (
             r"n;N;2,3{3c\Z}",
@@ -1448,6 +1446,9 @@ fn cycle_exit_reports_quiet_quit_on_every_consumed_line() {
         ("1p;{{2q}};1p", "aa\naa\n", &[2, 3][..], &["aa", "aa"][..]),
         ("2p;{{2q}};p", "aa\nbb\n", &[3][..], &["aa", "bb"][..]),
         ("2p;{{2q}};3p", "bb\n", &[1, 3][..], &["bb"][..]),
+        ("2p;3q", "bb\n", &[1, 3][..], &["bb"][..]),
+        ("{{2p;3{q}}}", "bb\n", &[1, 3][..], &["bb"][..]),
+        ("2p;4q", "bb\n", &[1, 3][..], &["bb"][..]),
         ("p;N;{{q}};p", "aa\n", &[2, 3][..], &["aa"][..]),
         ("N;p;{{q}};p", "aa\nbb\n", &[3][..], &["aa\nbb"][..]),
     ] {
@@ -1545,6 +1546,69 @@ fn cycle_exit_reports_each_physical_line_of_change_after_n() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn cycle_exit_reports_previously_printed_lines_when_discarding_pattern() {
+    use serde_json::json;
+
+    let home = TempDir::new().unwrap();
+    // Equal text on separate input lines must retain separate source positions.
+    let input = "aa\naa\n";
+    let removed = json!({
+        "line_number": 2, "change_type": "deleted", "content": "aa", "old_content": null
+    });
+    let replaced = json!({
+        "line_number": 2, "change_type": "modified", "content": "Z", "old_content": "aa"
+    });
+    let added = json!({
+        "line_number": 3, "change_type": "added", "content": "W", "old_content": null
+    });
+    for (script, output, prints, changes) in [
+        ("p;N;d", "aa\n", json!(["aa"]), json!([removed])),
+        ("{{P;N;d}};p", "aa\n", json!(["aa"]), json!([removed])),
+        (
+            "p;N;P;d",
+            "aa\naa\n",
+            json!(["aa", "aa"]),
+            json!([
+                {"line_number": 2, "change_type": "added", "content": "aa", "old_content": null},
+                removed,
+            ]),
+        ),
+        (r"p;N;2c\Z", "aa\nZ\n", json!(["aa"]), json!([replaced])),
+        (
+            "{{p;N;2c\\Z\nW}};p",
+            "aa\nZ\nW\n",
+            json!(["aa"]),
+            json!([replaced, added]),
+        ),
+    ] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for dry_run in [true, false] {
+                let file = write_file(home.path(), "input", input);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "-n", "--json", "--force", "--no-backup"])
+                    .args(dry_run.then_some("--dry-run"))
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &report["files"][0];
+                let case = format!("{mode} {script} dry_run={dry_run}");
+                assert_eq!(report["is_streaming"], mode == "--streaming", "{case}");
+                assert_eq!(report["changes"], changes, "{case}");
+                assert_eq!(report["printed_lines"], prints, "{case}");
+                assert_eq!(
+                    read_file(&file),
+                    if dry_run { input } else { output },
+                    "{case}"
+                );
             }
         }
     }
