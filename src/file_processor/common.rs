@@ -190,16 +190,76 @@ pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
     }
 }
 
-/// A discarded pattern space can span multiple input lines after N.
-/// Preserve its input range even when the new text matches elsewhere.
+pub fn contains_input_read(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Next { .. } | Command::NextAppend { .. } => true,
+        Command::Group { commands, .. } => contains_input_read(commands),
+        _ => false,
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SelectedPrefix {
+    pub output_start: usize,
+    pub input_count: usize,
+}
+
+/// A pattern space can span multiple physical input lines after N.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PatternEdit {
     pub input: std::ops::Range<usize>,
     pub output: std::ops::Range<usize>,
     pub replacement: Option<usize>,
+    pub selection: Option<Vec<SelectedPrefix>>,
 }
 
 impl PatternEdit {
+    pub fn selected_changes<T: PartialEq>(
+        &self,
+        old: &[T],
+        new: &[T],
+        include_unchanged: bool,
+        text: impl Fn(&T) -> String,
+    ) -> Vec<LineChange> {
+        let prefixes = self.selection.as_deref().expect("selected pattern");
+        // Each print starts at the beginning of the pattern. A later print
+        // can duplicate that prefix and also select newly appended input.
+        let mut sources = vec![None; new.len()];
+        let mut retained = 0;
+        for prefix in prefixes {
+            for index in retained..prefix.input_count {
+                sources[prefix.output_start - self.output.start + index] = Some(index);
+            }
+            retained = retained.max(prefix.input_count);
+        }
+
+        let mut changes = Vec::new();
+        for (index, (line, source)) in new.iter().zip(sources).enumerate() {
+            let previous = source.map(|source| &old[source]);
+            let change_type = match previous {
+                Some(previous) if previous == line && include_unchanged => ChangeType::Unchanged,
+                Some(previous) if previous == line => continue,
+                Some(_) => ChangeType::Modified,
+                None => ChangeType::Added,
+            };
+            changes.push(LineChange {
+                line_number: self.output.start + index + 1,
+                old_content: previous
+                    .filter(|_| change_type == ChangeType::Modified)
+                    .map(&text),
+                change_type,
+                content: text(line),
+            });
+        }
+        changes.extend(
+            old.iter()
+                .enumerate()
+                .skip(retained)
+                .map(|(index, line)| deleted_line(self.input.start + index + 1, text(line))),
+        );
+        changes
+    }
+
     pub fn changes(
         &self,
         old: impl IntoIterator<Item = String>,
@@ -231,6 +291,14 @@ impl PatternEdit {
                 .map(|(index, line)| deleted_line(index + 1, line)),
         )
     }
+}
+
+pub(super) fn rewrite_line_text(line: &[u8]) -> String {
+    let content = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    String::from_utf8_lossy(content).into_owned()
 }
 
 pub(super) fn diff_line_changes(

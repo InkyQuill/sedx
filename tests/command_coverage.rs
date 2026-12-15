@@ -1546,3 +1546,116 @@ fn cycle_exit_reports_each_physical_line_of_change_after_n() {
         }
     }
 }
+
+#[test]
+fn cycle_exit_reports_quiet_input_reads_by_source_position() {
+    let home = TempDir::new().unwrap();
+    let unique = "aa\nbb\ncc\n";
+    let repeated = "aa\nbb\ncc\nbb\n";
+    for (script, input, output, removed, prints) in [
+        ("p;n", unique, "aa\ncc\n", &[2][..], &["aa", "cc"][..]),
+        ("p;N", unique, "aa\ncc\n", &[2][..], &["aa", "cc"][..]),
+        ("p;{{n}}", unique, "aa\ncc\n", &[2][..], &["aa", "cc"][..]),
+        ("p;{{N}}", unique, "aa\ncc\n", &[2][..], &["aa", "cc"][..]),
+        (
+            "p;{{N}};{{$q}}",
+            unique,
+            "aa\ncc\n",
+            &[2][..],
+            &["aa", "cc"][..],
+        ),
+        (
+            "N;s/a/X/p",
+            repeated,
+            "Xa\nbb\n",
+            &[3, 4][..],
+            &["Xa\nbb"][..],
+        ),
+        (
+            "{{N}};s/a/X/p",
+            repeated,
+            "Xa\nbb\n",
+            &[3, 4][..],
+            &["Xa\nbb"][..],
+        ),
+        (
+            "{{N}};s/a/X/p;{{q}}",
+            repeated,
+            "Xa\nbb\n",
+            &[3, 4][..],
+            &["Xa\nbb"][..],
+        ),
+        (
+            "p;1N;p",
+            unique,
+            "aa\naa\nbb\ncc\ncc\n",
+            &[][..],
+            &["aa", "aa\nbb", "cc", "cc"][..],
+        ),
+        ("1N;P", unique, "aa\ncc\n", &[2][..], &["aa", "cc"][..]),
+        ("1p;n;n", repeated, "aa\n", &[2, 3, 4][..], &["aa"][..]),
+        (
+            "{{N}};s/a/X/p",
+            "aa\r\nbb\r\n",
+            "Xa\nbb\n",
+            &[][..],
+            &["Xa\nbb"][..],
+        ),
+        (
+            "{{N}};s/a/X/p",
+            "aa\nbb",
+            "Xa\nbb\n",
+            &[][..],
+            &["Xa\nbb"][..],
+        ),
+        ("{{n}}", "aa\n", "aa\n", &[1][..], &[][..]),
+        ("{{N}}", "aa\n", "aa\n", &[1][..], &[][..]),
+        ("n;n", repeated, repeated, &[1, 2, 3, 4][..], &[][..]),
+        ("N;{{q}}", unique, unique, &[1, 2, 3][..], &[][..]),
+    ] {
+        let expected: Vec<_> = input
+            .lines()
+            .enumerate()
+            .filter(|(index, _)| removed.contains(&(index + 1)))
+            .map(|(index, content)| {
+                serde_json::json!({
+                    "line_number": index + 1, "change_type": "deleted",
+                    "content": content, "old_content": null
+                })
+            })
+            .collect();
+        for dry_run in [true, false] {
+            let mut reports = Vec::new();
+            for mode in ["--streaming", "--no-streaming"] {
+                let file = write_file(home.path(), "input", input);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "-n", "--json", "--force", "--no-backup"])
+                    .args(dry_run.then_some("--dry-run"))
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &report["files"][0];
+                let changes = report["changes"].as_array().unwrap();
+                let deleted: Vec<_> = changes
+                    .iter()
+                    .filter(|change| change["change_type"] == "deleted")
+                    .cloned()
+                    .collect();
+                let case = format!("{mode} {script} dry_run={dry_run}");
+                assert_eq!(report["is_streaming"], mode == "--streaming", "{case}");
+                assert_eq!(deleted, expected, "{case}");
+                assert_eq!(report["printed_lines"], serde_json::json!(prints), "{case}");
+                assert_eq!(
+                    read_file(&file),
+                    if dry_run { input } else { output },
+                    "{case}"
+                );
+                reports.push(changes.clone());
+            }
+            assert_eq!(reports[0], reports[1], "{script} dry_run={dry_run}");
+        }
+    }
+}

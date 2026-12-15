@@ -2,7 +2,8 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, PatternEdit,
-    PatternRangeState, SubstitutionEngine, deleted_line, diff_line_changes, matches_address,
+    PatternRangeState, SelectedPrefix, SubstitutionEngine, contains_input_read, deleted_line,
+    diff_line_changes, matches_address, rewrite_line_text,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -62,6 +63,7 @@ struct OutputWriter<W> {
     inner: W,
     next_line: Option<usize>,
     collect_changes: bool,
+    selected_prefixes: Option<Vec<SelectedPrefix>>,
 }
 
 struct PatternPosition {
@@ -87,6 +89,31 @@ impl<W: Write> Write for OutputWriter<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
+}
+
+fn record_selected_pattern(
+    spool: &mut Option<BufWriter<File>>,
+    writer: &mut OutputWriter<impl Write>,
+    input: std::ops::Range<usize>,
+    output_start: Option<usize>,
+) -> Result<()> {
+    if let (Some(spool), Some(start), Some(end), Some(prefixes)) = (
+        spool,
+        output_start,
+        writer.next_line,
+        &mut writer.selected_prefixes,
+    ) {
+        serde_json::to_writer(
+            spool,
+            &PatternEdit {
+                input,
+                output: start - 1..end - 1,
+                replacement: None,
+                selection: Some(std::mem::take(prefixes)),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn write_appended_lines(
@@ -327,7 +354,10 @@ impl StreamProcessor {
             self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false);
         let edits = self.pattern_edits.take();
         let diff = result?;
-        if self.preserve_filename_only_input && rewritten.as_file().metadata()?.len() == 0 {
+        if self.preserve_filename_only_input
+            && !contains_input_read(&self.commands)
+            && rewritten.as_file().metadata()?.len() == 0
+        {
             return Ok((diff, false));
         }
         reader.rewind()?;
@@ -457,6 +487,10 @@ impl StreamProcessor {
         let mut writer = OutputWriter {
             inner: writer,
             next_line: (collect_changes || track_edits).then_some(1),
+            selected_prefixes: (track_edits
+                && self.no_default_output
+                && contains_input_read(&self.commands))
+            .then(Vec::new),
             collect_changes,
         };
         let mut line_num = 0;
@@ -481,6 +515,10 @@ impl StreamProcessor {
             let mut processed_line = line.clone();
             let mut current_original_line = line.clone();
             let mut output_start = writer.next_line;
+            let mut input_start = line_num - 1;
+            if let Some(prefixes) = &mut writer.selected_prefixes {
+                prefixes.clear();
+            }
             let mut skip_line = false;
             let mut appended_after = Vec::new();
             let mut should_quit_after_line = false;
@@ -524,6 +562,7 @@ impl StreamProcessor {
                                     &mut writer,
                                     &mut printed_lines,
                                     &processed_line,
+                                    line_num - input_start,
                                 )?;
                             }
                         }
@@ -558,6 +597,7 @@ impl StreamProcessor {
                                 &mut writer,
                                 &mut printed_lines,
                                 &processed_line,
+                                line_num - input_start,
                             )?;
                         }
                     }
@@ -645,6 +685,13 @@ impl StreamProcessor {
                                             false,
                                         );
                                     }
+                                    record_selected_pattern(
+                                        &mut self.pattern_edits,
+                                        &mut writer,
+                                        input_start..line_num,
+                                        output_start,
+                                    )?;
+                                    input_start = line_num;
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
@@ -708,7 +755,12 @@ impl StreamProcessor {
                         };
                         if should_apply {
                             let first_line = processed_line.lines().next().unwrap_or("");
-                            self.emit_explicit_print(&mut writer, &mut printed_lines, first_line)?;
+                            self.emit_explicit_print(
+                                &mut writer,
+                                &mut printed_lines,
+                                first_line,
+                                1,
+                            )?;
                         }
                     }
                     Command::PrintLineNumber { range } => {
@@ -825,6 +877,7 @@ impl StreamProcessor {
             if should_quit_after_line
                 && self.no_default_output
                 && track_edits
+                && writer.selected_prefixes.is_none()
                 && let (Some(edits), Some(output)) = (&mut self.pattern_edits, output_start)
             {
                 // Match only the output of this pattern space against its input.
@@ -835,6 +888,7 @@ impl StreamProcessor {
                         input: start..start,
                         output: output - 1..output - 1,
                         replacement: None,
+                        selection: None,
                     },
                 )?;
             }
@@ -850,6 +904,7 @@ impl StreamProcessor {
                             input: input_start - 1..line_num,
                             output: start - 1..end - 1,
                             replacement: replacement_position.map(|line| line - 1),
+                            selection: None,
                         },
                     )?;
                 }
@@ -863,6 +918,7 @@ impl StreamProcessor {
                                 input: input_start - 1..line_num,
                                 output: output_line - 1..output_line - 1 + new.clone().count(),
                                 replacement: Some(output_line - 1),
+                                selection: None,
                             };
                             changes.extend(
                                 edit.changes(originals.map(str::to_owned), new.map(str::to_owned))
@@ -905,6 +961,14 @@ impl StreamProcessor {
                 }
             }
 
+            if !skip_line {
+                record_selected_pattern(
+                    &mut self.pattern_edits,
+                    &mut writer,
+                    input_start..line_num,
+                    output_start,
+                )?;
+            }
             write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
 
             if should_quit_after_line {
@@ -917,6 +981,7 @@ impl StreamProcessor {
                             input: line_num..line_num,
                             output: output - 1..output - 1,
                             replacement: None,
+                            selection: None,
                         },
                     )?;
                 }
@@ -1024,11 +1089,20 @@ impl StreamProcessor {
 
     fn emit_explicit_print(
         &self,
-        writer: &mut impl Write,
+        writer: &mut OutputWriter<impl Write>,
         printed_lines: &mut Option<Vec<String>>,
         line: &str,
+        input_count: usize,
     ) -> Result<()> {
         if self.no_default_output {
+            if let (Some(prefixes), Some(output)) =
+                (&mut writer.selected_prefixes, writer.next_line)
+            {
+                prefixes.push(SelectedPrefix {
+                    output_start: output - 1,
+                    input_count: input_count.min(line.split('\n').count()),
+                });
+            }
             writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
         }
         self.record_print(printed_lines, line);
@@ -1365,7 +1439,14 @@ fn compare_rewrite_lines(
             let new = read_rewrite_region(&mut output, edit.output.len())?;
             input_index = edit.input.end;
             output_index = edit.output.end;
-            if old != new {
+            if edit.selection.is_some() {
+                for change in
+                    edit.selected_changes(&old, &new, false, |line| rewrite_line_text(line))
+                {
+                    on_change(change)?;
+                    changed = true;
+                }
+            } else if old != new {
                 for change in edit.changes(
                     old.iter().map(|line| rewrite_line_text(line)),
                     new.iter().map(|line| rewrite_line_text(line)),
@@ -1429,14 +1510,6 @@ fn read_rewrite_region(reader: &mut impl BufRead, len: usize) -> Result<Vec<Vec<
             Ok(line)
         })
         .collect()
-}
-
-fn rewrite_line_text(line: &[u8]) -> String {
-    let content = line
-        .strip_suffix(b"\r\n")
-        .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line);
-    String::from_utf8_lossy(content).into_owned()
 }
 
 #[cfg(test)]
