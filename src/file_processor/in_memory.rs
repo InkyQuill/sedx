@@ -1,6 +1,7 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, matches_address,
+    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, diff_line_changes,
+    matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -86,13 +87,21 @@ pub struct CycleState {
     /// Pattern space marked for deletion (d command)
     pub deleted: bool,
 
-    /// Output from print commands (p, P) and automatic output
+    /// Ordered prints, inserted text, and automatic output
     pub output_lines: Vec<String>,
 
-    /// Output from commands that print to stdout but not to the output stream (=, F)
+    /// Legacy reporting buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub side_effects: Vec<String>,
 
-    /// Text to be inserted BEFORE the pattern space (i command)
+    /// Legacy insertion buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub inserted_before: Vec<String>,
 
     /// Text to be appended AFTER the pattern space (a, r commands)
@@ -163,6 +172,15 @@ impl RangeMatch {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CycleOutput {
+    Default,
+    Insert,
+    Print,
+    LineNumber,
+    Filename,
+}
+
 #[derive(Default)]
 struct CommandRanges {
     path: Vec<usize>,
@@ -183,6 +201,56 @@ pub struct FileProcessor {
     read_positions: HashMap<String, usize>, // Current line position for R command (filename -> line_index)
     // Substitution engine for centralized escape processing
     sub_engine: SubstitutionEngine,
+}
+
+fn lines_as_diff_text(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    if !lines.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn preserves_substitution_cycles(commands: &[Command]) -> bool {
+    commands.iter().all(|command| match command {
+        Command::Substitution { .. } | Command::Print { .. } => true,
+        Command::Group { commands, .. } => preserves_substitution_cycles(commands),
+        _ => false,
+    })
+}
+
+fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<LineChange> {
+    let mut changes = Vec::new();
+    let mut output_line = 1;
+    for (old, new) in original.iter().zip(rewritten) {
+        if new.contains('\n') {
+            let old_text = lines_as_diff_text(std::slice::from_ref(old));
+            let new_text = lines_as_diff_text(std::slice::from_ref(new));
+            changes.extend(
+                diff_line_changes(&old_text, &new_text, true)
+                    .into_iter()
+                    .map(|mut change| {
+                        change.line_number += output_line - 1;
+                        change
+                    }),
+            );
+            output_line += new.split('\n').count();
+        } else {
+            let (change_type, old_content) = if old == new {
+                (ChangeType::Unchanged, None)
+            } else {
+                (ChangeType::Modified, Some(old.clone()))
+            };
+            changes.push(LineChange {
+                line_number: output_line,
+                change_type,
+                content: new.clone(),
+                old_content,
+            });
+            output_line += 1;
+        }
+    }
+    changes
 }
 
 impl FileProcessor {
@@ -226,8 +294,23 @@ impl FileProcessor {
         let filename = file_path.to_string_lossy();
         let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
 
-        let changes = self.generate_line_changes(&original_lines, &modified_lines);
-        let all_lines = self.generate_diff_lines(&original_lines, &modified_lines);
+        let diff = if !self.no_default_output && preserves_substitution_cycles(&self.commands) {
+            // These scripts emit exactly one pattern space for each input line.
+            diff_substitution_cycles(&original_lines, &modified_lines)
+        } else {
+            let old_text = lines_as_diff_text(&original_lines);
+            let new_text = lines_as_diff_text(&modified_lines);
+            diff_line_changes(&old_text, &new_text, true)
+        };
+        let changes = diff
+            .iter()
+            .filter(|line| line.change_type != ChangeType::Unchanged)
+            .cloned()
+            .collect();
+        let all_lines = diff
+            .into_iter()
+            .map(|line| (line.line_number, line.content, line.change_type))
+            .collect();
 
         Ok(FileDiff {
             file_path: filename.into_owned(),
@@ -236,159 +319,6 @@ impl FileProcessor {
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
         })
-    }
-
-    fn generate_line_changes(&self, original: &[String], modified: &[String]) -> Vec<LineChange> {
-        use similar::{ChangeTag, TextDiff};
-
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut all_changes = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Added));
-                }
-                ChangeTag::Equal => {}
-            }
-        }
-
-        let mut changes = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for &(line_num, ref ct) in &all_changes {
-            if *ct == ChangeType::Deleted && !handled_deletes.contains(&line_num) {
-                if let Some(new_content) = insertions.get(&line_num) {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Modified,
-                        content: new_content.clone(),
-                        old_content: Some(deletions.get(&line_num).unwrap().clone()),
-                    });
-                    handled_deletes.insert(line_num);
-                    handled_inserts.insert(line_num);
-                } else {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Deleted,
-                        content: deletions.get(&line_num).unwrap().clone(),
-                        old_content: None,
-                    });
-                    handled_deletes.insert(line_num);
-                }
-            } else if *ct == ChangeType::Added && !handled_inserts.contains(&line_num) {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type: ChangeType::Added,
-                    content: insertions.get(&line_num).unwrap().clone(),
-                    old_content: None,
-                });
-                handled_inserts.insert(line_num);
-            }
-        }
-
-        changes
-    }
-
-    fn generate_diff_lines(
-        &self,
-        original: &[String],
-        modified: &[String],
-    ) -> Vec<(usize, String, ChangeType)> {
-        use similar::{ChangeTag, TextDiff};
-
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut diff_items = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Equal => {
-                    diff_items.push((
-                        change.old_index().unwrap_or(0) + 1,
-                        change.value().trim_end_matches('\n').to_string(),
-                        ChangeType::Unchanged,
-                    ));
-                }
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Added));
-                }
-            }
-        }
-
-        let mut result = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for (line_num, _, ct) in diff_items {
-            match ct {
-                ChangeType::Unchanged => {
-                    if let Some(content) = original.get(line_num - 1) {
-                        result.push((line_num, content.clone(), ChangeType::Unchanged));
-                    }
-                }
-                ChangeType::Deleted if !handled_deletes.contains(&line_num) => {
-                    if let Some(new_content) = insertions.get(&line_num) {
-                        result.push((line_num, new_content.clone(), ChangeType::Modified));
-                        handled_deletes.insert(line_num);
-                        handled_inserts.insert(line_num);
-                    } else {
-                        result.push((
-                            line_num,
-                            deletions.get(&line_num).unwrap().clone(),
-                            ChangeType::Deleted,
-                        ));
-                        handled_deletes.insert(line_num);
-                    }
-                }
-                ChangeType::Added if !handled_inserts.contains(&line_num) => {
-                    result.push((
-                        line_num,
-                        insertions.get(&line_num).unwrap().clone(),
-                        ChangeType::Added,
-                    ));
-                    handled_inserts.insert(line_num);
-                }
-                _ => {}
-            }
-        }
-        result
     }
 
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
@@ -401,7 +331,7 @@ impl FileProcessor {
         if self.dry_run {
             return Ok(result_lines.len());
         }
-        let new_content = result_lines.join("\n") + "\n";
+        let new_content = lines_as_diff_text(&result_lines);
         path_policy::open_output(file_path, false)?
             .write_all(new_content.as_bytes())
             .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
@@ -425,10 +355,9 @@ impl FileProcessor {
         let mut ranges = CommandRanges::default();
         let mut full_output = Vec::new();
         let include_prints_in_output = filename.is_none();
-        // Keep p in command order alongside output from n, N, P, and s///p.
-        let mut explicit_print_indices = Vec::new();
+        // Keep the origin of each output line in command order.
+        let mut output_kinds = Vec::new();
         let mut suppressed_lines = Vec::new();
-        let mut filename_indices = Vec::new();
         let mut reported_filename = false;
 
         'cycles: while let Some(line) = state.line_iter.current_line() {
@@ -436,10 +365,8 @@ impl FileProcessor {
             state.line_num += 1;
             state.substitution_made = false;
             state.deleted = false;
-            state.inserted_before.clear();
             state.appended_after.clear();
             state.output_lines.clear();
-            state.side_effects.clear();
 
             let num_commands = commands.len();
             let mut pc: usize = 0;
@@ -464,8 +391,7 @@ impl FileProcessor {
                     &mut state,
                     &mut ranges,
                     selection,
-                    &mut explicit_print_indices,
-                    &mut filename_indices,
+                    &mut output_kinds,
                 )?;
 
                 match result {
@@ -483,9 +409,12 @@ impl FileProcessor {
                         pc = 0;
                     }
                     CycleResult::Quit(_code) => {
-                        for text in state.inserted_before.drain(..) {
-                            full_output.push(text);
-                        }
+                        reported_filename |= self.collect_cycle_output(
+                            &mut state,
+                            &mut output_kinds,
+                            &mut full_output,
+                            include_prints_in_output,
+                        );
                         if !state.deleted {
                             if !self.no_default_output {
                                 full_output.push(std::mem::take(&mut state.pattern_space));
@@ -496,37 +425,14 @@ impl FileProcessor {
                         for text in state.appended_after.drain(..) {
                             full_output.push(text);
                         }
-                        self.collect_cycle_output(
-                            &mut state,
-                            &mut explicit_print_indices,
-                            &mut full_output,
-                            include_prints_in_output,
-                        );
-                        reported_filename |= self.collect_side_effects(
-                            &mut state,
-                            &mut full_output,
-                            &mut filename_indices,
-                            filename.is_some(),
-                        );
                         break 'cycles;
                     }
                 }
             }
 
-            for text in state.inserted_before.drain(..) {
-                full_output.push(text);
-            }
-
-            reported_filename |= self.collect_side_effects(
+            reported_filename |= self.collect_cycle_output(
                 &mut state,
-                &mut full_output,
-                &mut filename_indices,
-                filename.is_some(),
-            );
-
-            self.collect_cycle_output(
-                &mut state,
-                &mut explicit_print_indices,
+                &mut output_kinds,
                 &mut full_output,
                 include_prints_in_output,
             );
@@ -553,44 +459,27 @@ impl FileProcessor {
         Ok(full_output)
     }
 
-    fn collect_side_effects(
-        &mut self,
-        state: &mut CycleState,
-        full_output: &mut Vec<String>,
-        filename_indices: &mut Vec<usize>,
-        file_input: bool,
-    ) -> bool {
-        let reported_filename = file_input && !filename_indices.is_empty();
-        let mut indices = filename_indices.drain(..).peekable();
-        for (index, text) in state.side_effects.drain(..).enumerate() {
-            if indices.next_if_eq(&index).is_some() && file_input {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
-        }
-        reported_filename
-    }
-
     fn collect_cycle_output(
         &mut self,
         state: &mut CycleState,
-        explicit_print_indices: &mut Vec<usize>,
+        output_kinds: &mut Vec<CycleOutput>,
         full_output: &mut Vec<String>,
-        include_prints_in_output: bool,
-    ) {
-        let mut print_indices = explicit_print_indices.drain(..).peekable();
-        for (index, text) in state.output_lines.drain(..).enumerate() {
-            let is_explicit_print = print_indices.next_if_eq(&index).is_some();
-            // With -n, explicit prints select which lines the rewrite retains.
-            if is_explicit_print && !include_prints_in_output && !self.no_default_output {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
+        stdin: bool,
+    ) -> bool {
+        let mut reported_filename = false;
+        for (text, kind) in state.output_lines.drain(..).zip(output_kinds.drain(..)) {
+            match kind {
+                CycleOutput::Default | CycleOutput::Insert => full_output.push(text),
+                _ => {
+                    if stdin || matches!(kind, CycleOutput::Print) && self.no_default_output {
+                        full_output.push(text.clone());
+                    }
+                    reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
+                    self.printed_lines.push(text);
+                }
             }
         }
+        reported_filename
     }
 
     fn select_command(
@@ -781,17 +670,18 @@ impl FileProcessor {
         state: &mut CycleState,
         ranges: &mut CommandRanges,
         selection: RangeMatch,
-        explicit_print_indices: &mut Vec<usize>,
-        filename_indices: &mut Vec<usize>,
+        output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
         match cmd {
-            Command::Next { .. } => self.apply_next_cycle(state),
-            Command::NextAppend { .. } => self.apply_next_append_cycle(state),
-            Command::PrintFirstLine { .. } => self.apply_print_first_line_cycle(state),
+            Command::Next { .. } => self.apply_next_cycle(state, output_kinds),
+            Command::NextAppend { .. } => self.apply_next_append_cycle(state, output_kinds),
+            Command::PrintFirstLine { .. } => {
+                self.apply_print_first_line_cycle(state, output_kinds)
+            }
             Command::DeleteFirstLine { .. } => self.apply_delete_first_line_cycle(state),
             Command::Delete { .. } => Ok(CycleResult::DeleteLine),
             Command::Print { .. } => {
-                explicit_print_indices.push(state.output_lines.len());
+                output_kinds.push(CycleOutput::Print);
                 state.output_lines.push(state.pattern_space.clone());
                 Ok(CycleResult::Continue)
             }
@@ -800,9 +690,10 @@ impl FileProcessor {
                 replacement,
                 flags,
                 ..
-            } => self.apply_substitution_cycle(state, pattern, replacement, flags),
+            } => self.apply_substitution_cycle(state, pattern, replacement, flags, output_kinds),
             Command::Insert { text, .. } => {
-                state.inserted_before.push(text.clone());
+                output_kinds.push(CycleOutput::Insert);
+                state.output_lines.push(text.clone());
                 Ok(CycleResult::Continue)
             }
             Command::Append { text, .. } => {
@@ -811,7 +702,8 @@ impl FileProcessor {
             }
             Command::Change { text, .. } => {
                 if selection == RangeMatch::End {
-                    state.inserted_before.push(text.clone());
+                    output_kinds.push(CycleOutput::Insert);
+                    state.output_lines.push(text.clone());
                 }
                 Ok(CycleResult::DeleteLine)
             }
@@ -896,14 +788,7 @@ impl FileProcessor {
                     let result = if selection == RangeMatch::Outside {
                         CycleResult::Continue
                     } else {
-                        self.apply_command_to_cycle(
-                            inner,
-                            state,
-                            ranges,
-                            selection,
-                            explicit_print_indices,
-                            filename_indices,
-                        )?
+                        self.apply_command_to_cycle(inner, state, ranges, selection, output_kinds)?
                     };
                     ranges.path.pop();
                     if result != CycleResult::Continue {
@@ -952,12 +837,13 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::PrintLineNumber { .. } => {
-                state.side_effects.push(state.line_num.to_string());
+                output_kinds.push(CycleOutput::LineNumber);
+                state.output_lines.push(state.line_num.to_string());
                 Ok(CycleResult::Continue)
             }
             Command::PrintFilename { .. } => {
-                filename_indices.push(state.side_effects.len());
-                state.side_effects.push(state.current_filename.clone());
+                output_kinds.push(CycleOutput::Filename);
+                state.output_lines.push(state.current_filename.clone());
                 Ok(CycleResult::Continue)
             }
             Command::ClearPatternSpace { .. } => {
@@ -967,10 +853,17 @@ impl FileProcessor {
         }
     }
 
-    fn apply_next_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
+    fn apply_next_cycle(
+        &mut self,
+        state: &mut CycleState,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
         if !self.no_default_output {
+            output_kinds.push(CycleOutput::Default);
             state.output_lines.push(state.pattern_space.clone());
         }
+        output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
+        state.output_lines.append(&mut state.appended_after);
         if let Some(next) = state.line_iter.read_next() {
             state.pattern_space = next;
             state.line_num += 1;
@@ -980,7 +873,11 @@ impl FileProcessor {
         }
     }
 
-    fn apply_next_append_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
+    fn apply_next_append_cycle(
+        &mut self,
+        state: &mut CycleState,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
         if let Some(next) = state.line_iter.read_next() {
             state.pattern_space.push('\n');
             state.pattern_space.push_str(&next);
@@ -988,16 +885,21 @@ impl FileProcessor {
             Ok(CycleResult::Continue)
         } else {
             if !self.no_default_output {
+                output_kinds.push(CycleOutput::Default);
                 state.output_lines.push(state.pattern_space.clone());
             }
             Ok(CycleResult::DeleteLine)
         }
     }
 
-    fn apply_print_first_line_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
-        if let Some(line) = state.pattern_space.lines().next() {
-            state.output_lines.push(line.to_string());
-        }
+    fn apply_print_first_line_cycle(
+        &mut self,
+        state: &mut CycleState,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
+        let line = state.pattern_space.lines().next().unwrap_or("");
+        output_kinds.push(CycleOutput::Print);
+        state.output_lines.push(line.to_owned());
         Ok(CycleResult::Continue)
     }
 
@@ -1016,6 +918,7 @@ impl FileProcessor {
         pattern: &str,
         replacement: &str,
         flags: &SubstitutionFlags,
+        output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
         let original = state.pattern_space.clone();
         let result = self
@@ -1026,6 +929,7 @@ impl FileProcessor {
             state.pattern_space = result;
             state.substitution_made = true;
             if flags.print {
+                output_kinds.push(CycleOutput::Print);
                 state.output_lines.push(state.pattern_space.clone());
             }
         }

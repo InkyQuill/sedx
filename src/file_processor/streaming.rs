@@ -2,7 +2,7 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, matches_address,
+    PatternRangeState, SubstitutionEngine, diff_line_changes, matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -54,6 +54,60 @@ fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
     file.as_file().set_permissions(metadata.permissions())?;
     file.persist(path)
         .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+    Ok(())
+}
+
+// Keep output positions independent of the input addresses used by commands.
+struct OutputWriter<W> {
+    inner: W,
+    next_line: Option<usize>,
+}
+
+struct PatternPosition {
+    input_end: usize,
+    output_start: Option<usize>,
+}
+
+fn change_report_line(range: &(Address, Address), input_line: usize, output_line: usize) -> usize {
+    // Range changes report their closing input line alongside the deleted input lines.
+    if range.0 == range.1 {
+        output_line
+    } else {
+        input_line
+    }
+}
+
+impl<W: Write> Write for OutputWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        if let Some(next_line) = &mut self.next_line {
+            *next_line += buf[..written].iter().filter(|&&byte| byte == b'\n').count();
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_appended_lines(
+    writer: &mut OutputWriter<impl Write>,
+    changes: &mut Vec<LineChange>,
+    appended_after: &mut Vec<&str>,
+) -> Result<()> {
+    for text in appended_after.drain(..) {
+        let append_line = writer.next_line;
+        writeln!(writer, "{text}").context("Failed to write appended line")?;
+        if let Some(line_number) = append_line {
+            changes.push(LineChange {
+                line_number,
+                change_type: ChangeType::Added,
+                content: text.to_owned(),
+                old_content: None,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -126,6 +180,7 @@ pub struct StreamProcessor {
     no_default_output: bool,
     print_line_to_stdout: bool,
     collect_changes: bool,
+    preserve_filename_only_input: bool,
 }
 
 impl StreamProcessor {
@@ -145,6 +200,7 @@ impl StreamProcessor {
             no_default_output: false,
             print_line_to_stdout: true,
             collect_changes: true,
+            preserve_filename_only_input: false,
         }
     }
 
@@ -248,6 +304,9 @@ impl StreamProcessor {
         let writer = BufWriter::new(rewritten.as_file());
         let diff =
             self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        if self.preserve_filename_only_input && rewritten.as_file().metadata()?.len() == 0 {
+            return Ok((diff, false));
+        }
         reader.rewind()?;
         let changed =
             compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
@@ -277,7 +336,9 @@ impl StreamProcessor {
             self.process_reader_to_writer(reader, writer, &source_name)
         }?;
 
-        if !self.dry_run {
+        if !self.dry_run
+            && !(self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
+        {
             persist_rewrite(temp_file, file_path)?;
         }
 
@@ -351,7 +412,7 @@ impl StreamProcessor {
     fn process_stream<R: BufRead, W: Write>(
         &mut self,
         reader: R,
-        mut writer: W,
+        writer: W,
         source_name: &str,
         collect_changes: bool,
         stepped_changes: &mut SteppedChanges,
@@ -359,6 +420,10 @@ impl StreamProcessor {
         path_policy::validate_script(&self.commands)?;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
+        let mut writer = OutputWriter {
+            inner: writer,
+            next_line: collect_changes.then_some(1),
+        };
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines = (!stepped_changes.finding_endpoints).then(Vec::new);
@@ -375,6 +440,8 @@ impl StreamProcessor {
             .collect();
 
         let mut lines = reader.lines().peekable();
+        let mut reported_filename = false;
+        let mut unchanged_cycles = true;
 
         'outer: while let Some(line_result) = lines.next() {
             let line =
@@ -388,12 +455,12 @@ impl StreamProcessor {
             let mut current_original_line = line.clone();
             let mut line_changed = false;
             let mut skip_line = false;
-            let mut print_line = false;
-            let mut append_text: Option<String> = None;
+            let mut appended_after = Vec::new();
             let mut should_quit_after_line = false;
             let mut terminate_after_line = false;
             let mut suppress_default_output = false;
             let mut change_replacement_emitted = false;
+            let mut pattern_output_line = None;
 
             'commands: for (command_index, cmd) in commands.iter().enumerate() {
                 let range_key = MixedRangeKey {
@@ -428,7 +495,11 @@ impl StreamProcessor {
                             line_changed = line_changed || was_changed;
 
                             if was_changed && flags.print {
-                                print_line = true;
+                                self.emit_explicit_print(
+                                    &mut writer,
+                                    &mut printed_lines,
+                                    &processed_line,
+                                )?;
                             }
                         }
                     }
@@ -460,25 +531,22 @@ impl StreamProcessor {
                         )?;
 
                         if should_print {
-                            if self.no_default_output {
-                                self.emit_selected_line(
-                                    &mut writer,
-                                    &mut printed_lines,
-                                    &processed_line,
-                                )?;
-                            } else {
-                                print_line = true;
-                            }
+                            self.emit_explicit_print(
+                                &mut writer,
+                                &mut printed_lines,
+                                &processed_line,
+                            )?;
                         }
                     }
                     Command::Insert { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
+                        let insertion_line = writer.next_line;
                         writeln!(writer, "{}", text)
                             .with_context(|| "Failed to write inserted line")?;
-                        if collect_changes {
+                        if let Some(line_number) = insertion_line {
                             changes.push(LineChange {
-                                line_number: line_num,
+                                line_number,
                                 change_type: ChangeType::Added,
                                 content: text.clone(),
                                 old_content: None,
@@ -488,7 +556,7 @@ impl StreamProcessor {
                     Command::Append { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
-                        append_text = Some(text.clone());
+                        appended_after.push(text.as_str());
                     }
                     Command::Change { text, range } => {
                         let should_apply = self.should_apply_command_with_range(
@@ -503,12 +571,17 @@ impl StreamProcessor {
                                 &processed_line,
                                 stepped_changes,
                             ) {
+                                let replacement_line = writer.next_line;
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
-                                if collect_changes {
+                                if let Some(output_line) = replacement_line {
                                     changes.push(LineChange {
-                                        line_number: line_num,
+                                        line_number: change_report_line(
+                                            range,
+                                            line_num,
+                                            output_line,
+                                        ),
                                         change_type: ChangeType::Modified,
                                         content: text.clone(),
                                         old_content: Some(current_original_line.clone()),
@@ -542,6 +615,7 @@ impl StreamProcessor {
                         };
                         if should_apply {
                             if !self.no_default_output {
+                                pattern_output_line = writer.next_line;
                                 writeln!(writer, "{}", processed_line)
                                     .with_context(|| "Failed to write next output line")?;
                             }
@@ -550,13 +624,32 @@ impl StreamProcessor {
                                     let next_line = next_result.with_context(|| {
                                         format!("Failed to read line from {}", source_name)
                                     })?;
+                                    if collect_changes && !self.no_default_output {
+                                        self.record_line_change(
+                                            &mut changes,
+                                            PatternPosition {
+                                                input_end: line_num,
+                                                output_start: pattern_output_line,
+                                            },
+                                            current_original_line,
+                                            processed_line,
+                                            line_changed,
+                                            false,
+                                        );
+                                    }
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
                                     current_original_line = next_line.clone();
                                     processed_line = next_line;
                                     line_changed = false;
-                                    append_text = None;
+                                    unchanged_cycles = false;
+                                    write_appended_lines(
+                                        &mut writer,
+                                        &mut changes,
+                                        &mut appended_after,
+                                    )?;
+                                    pattern_output_line = None;
                                 }
                                 None => {
                                     suppress_default_output = true;
@@ -607,7 +700,7 @@ impl StreamProcessor {
                         };
                         if should_apply {
                             let first_line = processed_line.lines().next().unwrap_or("");
-                            self.record_print(&mut printed_lines, first_line);
+                            self.emit_explicit_print(&mut writer, &mut printed_lines, first_line)?;
                         }
                     }
                     Command::PrintLineNumber { range } => {
@@ -624,6 +717,7 @@ impl StreamProcessor {
                             self.address_matches_current(address, &processed_line)
                         });
                         if should_apply {
+                            reported_filename = true;
                             self.record_print(&mut printed_lines, source_name);
                         }
                     }
@@ -762,7 +856,11 @@ impl StreamProcessor {
                                             line_changed = line_changed || was_changed;
 
                                             if was_changed && flags.print {
-                                                print_line = true;
+                                                self.emit_explicit_print(
+                                                    &mut writer,
+                                                    &mut printed_lines,
+                                                    &processed_line,
+                                                )?;
                                             }
                                         }
                                     }
@@ -805,15 +903,11 @@ impl StreamProcessor {
                                             range_key,
                                         )?;
                                         if should_print {
-                                            if self.no_default_output {
-                                                self.emit_selected_line(
-                                                    &mut writer,
-                                                    &mut printed_lines,
-                                                    &processed_line,
-                                                )?;
-                                            } else {
-                                                print_line = true;
-                                            }
+                                            self.emit_explicit_print(
+                                                &mut writer,
+                                                &mut printed_lines,
+                                                &processed_line,
+                                            )?;
                                         }
                                     }
                                     Command::Next { range } => {
@@ -828,6 +922,7 @@ impl StreamProcessor {
                                         };
                                         if should_apply {
                                             if !self.no_default_output {
+                                                pattern_output_line = writer.next_line;
                                                 writeln!(writer, "{}", processed_line)
                                                     .with_context(
                                                         || "Failed to write next output line",
@@ -842,6 +937,19 @@ impl StreamProcessor {
                                                                 source_name
                                                             )
                                                         })?;
+                                                    if collect_changes && !self.no_default_output {
+                                                        self.record_line_change(
+                                                            &mut changes,
+                                                            PatternPosition {
+                                                                input_end: line_num,
+                                                                output_start: pattern_output_line,
+                                                            },
+                                                            current_original_line,
+                                                            processed_line,
+                                                            line_changed,
+                                                            false,
+                                                        );
+                                                    }
                                                     line_num += 1;
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
@@ -849,7 +957,13 @@ impl StreamProcessor {
                                                     current_original_line = next_line.clone();
                                                     processed_line = next_line;
                                                     line_changed = false;
-                                                    append_text = None;
+                                                    unchanged_cycles = false;
+                                                    write_appended_lines(
+                                                        &mut writer,
+                                                        &mut changes,
+                                                        &mut appended_after,
+                                                    )?;
+                                                    pattern_output_line = None;
                                                 }
                                                 None => {
                                                     suppress_default_output = true;
@@ -886,6 +1000,8 @@ impl StreamProcessor {
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
                                                         lines.peek().is_none();
+                                                    current_original_line.push('\n');
+                                                    current_original_line.push_str(&next_line);
                                                     processed_line.push('\n');
                                                     processed_line.push_str(&next_line);
                                                 }
@@ -912,7 +1028,11 @@ impl StreamProcessor {
                                         if should_apply {
                                             let first_line =
                                                 processed_line.lines().next().unwrap_or("");
-                                            self.record_print(&mut printed_lines, first_line);
+                                            self.emit_explicit_print(
+                                                &mut writer,
+                                                &mut printed_lines,
+                                                first_line,
+                                            )?;
                                         }
                                     }
                                     Command::PrintLineNumber { range } => {
@@ -929,6 +1049,7 @@ impl StreamProcessor {
                                             self.address_matches_current(address, &processed_line)
                                         });
                                         if should_apply {
+                                            reported_filename = true;
                                             self.record_print(&mut printed_lines, source_name);
                                         }
                                     }
@@ -936,11 +1057,12 @@ impl StreamProcessor {
                                         if self
                                             .address_matches_current(address, &processed_line) =>
                                     {
+                                        let insertion_line = writer.next_line;
                                         writeln!(writer, "{}", text)
                                             .with_context(|| "Failed to write inserted line")?;
-                                        if collect_changes {
+                                        if let Some(line_number) = insertion_line {
                                             changes.push(LineChange {
-                                                line_number: line_num,
+                                                line_number,
                                                 change_type: ChangeType::Added,
                                                 content: text.clone(),
                                                 old_content: None,
@@ -951,7 +1073,7 @@ impl StreamProcessor {
                                         if self
                                             .address_matches_current(address, &processed_line) =>
                                     {
-                                        append_text = Some(text.clone());
+                                        appended_after.push(text.as_str());
                                     }
                                     Command::Change { text, range } => {
                                         let should_apply = self.should_apply_command_with_range(
@@ -966,13 +1088,18 @@ impl StreamProcessor {
                                                 &processed_line,
                                                 stepped_changes,
                                             ) {
+                                                let replacement_line = writer.next_line;
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
                                                 )?;
                                                 change_replacement_emitted = true;
-                                                if collect_changes {
+                                                if let Some(output_line) = replacement_line {
                                                     changes.push(LineChange {
-                                                        line_number: line_num,
+                                                        line_number: change_report_line(
+                                                            range,
+                                                            line_num,
+                                                            output_line,
+                                                        ),
                                                         change_type: ChangeType::Modified,
                                                         content: text.clone(),
                                                         old_content: Some(
@@ -1087,10 +1214,10 @@ impl StreamProcessor {
                 }
             }
 
-            if print_line {
-                self.record_print(&mut printed_lines, &processed_line);
-            }
-
+            unchanged_cycles &= !skip_line
+                && current_original_line == processed_line
+                && !current_original_line.contains('\n')
+                && !suppress_default_output;
             if skip_line {
                 if collect_changes && !change_replacement_emitted {
                     changes.push(LineChange {
@@ -1100,68 +1227,29 @@ impl StreamProcessor {
                         old_content: None,
                     });
                 }
-                continue;
-            }
-
-            if !self.no_default_output && !suppress_default_output {
-                writeln!(writer, "{}", processed_line)
-                    .with_context(|| "Failed to write to writer")?;
-            }
-
-            if collect_changes {
-                let change_type = if line_changed {
-                    ChangeType::Modified
-                } else {
-                    ChangeType::Unchanged
-                };
-
-                let is_changed = line_changed || skip_line || append_text.is_some();
-
-                if is_changed {
-                    self.flush_buffer_to_changes(&mut changes);
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type,
-                        content: processed_line,
-                        old_content: if line_changed {
-                            Some(current_original_line)
-                        } else {
-                            None
-                        },
-                    });
-                    self.context_lines_to_read = self.context_size;
-                } else if self.context_lines_to_read > 0 {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type,
-                        content: processed_line,
-                        old_content: None,
-                    });
-                    self.context_lines_to_read -= 1;
-                } else {
-                    self.context_buffer
-                        .push_back((line_num, processed_line, change_type));
-
-                    while self.context_buffer.len() > self.context_size {
-                        self.context_buffer.pop_front();
-                    }
+            } else {
+                if !self.no_default_output && !suppress_default_output {
+                    pattern_output_line = writer.next_line;
+                    writeln!(writer, "{}", processed_line)
+                        .with_context(|| "Failed to write to writer")?;
                 }
-            }
 
-            if let Some(text) = &append_text {
-                if !self.no_default_output {
-                    writeln!(writer, "{}", text)
-                        .with_context(|| "Failed to write appended line")?;
-                }
                 if collect_changes {
-                    changes.push(LineChange {
-                        line_number: line_num + 1,
-                        change_type: ChangeType::Added,
-                        content: text.clone(),
-                        old_content: None,
-                    });
+                    self.record_line_change(
+                        &mut changes,
+                        PatternPosition {
+                            input_end: line_num,
+                            output_start: pattern_output_line,
+                        },
+                        current_original_line,
+                        processed_line,
+                        line_changed,
+                        !appended_after.is_empty(),
+                    );
                 }
             }
+
+            write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
 
             if should_quit_after_line {
                 self.flush_buffer_to_changes(&mut changes);
@@ -1176,6 +1264,10 @@ impl StreamProcessor {
 
         self.flush_buffer_to_changes(&mut changes);
         writer.flush().with_context(|| "Failed to flush writer")?;
+        self.preserve_filename_only_input = self.no_default_output
+            && reported_filename
+            && unchanged_cycles
+            && lines.peek().is_none();
 
         Ok(FileDiff {
             file_path: source_name.to_string(),
@@ -1186,13 +1278,86 @@ impl StreamProcessor {
         })
     }
 
-    fn emit_selected_line(
+    fn record_line_change(
+        &mut self,
+        changes: &mut Vec<LineChange>,
+        position: PatternPosition,
+        current_original_line: String,
+        processed_line: String,
+        line_changed: bool,
+        has_append: bool,
+    ) {
+        if processed_line != current_original_line
+            && (processed_line.contains('\n') || current_original_line.contains('\n'))
+        {
+            // N advances the input address to the last line of the pattern space.
+            let input_start = position.input_end + 1 - current_original_line.split('\n').count();
+            let output_start = position.output_start.unwrap_or(input_start);
+            self.flush_buffer_to_changes(changes);
+            // Compare the same physical lines that the writer emits, including
+            // an empty last line when the pattern space ends in a newline.
+            let old_text = current_original_line + "\n";
+            let new_text = processed_line + "\n";
+            changes.extend(
+                diff_line_changes(&old_text, &new_text, false)
+                    .into_iter()
+                    .map(|mut change| {
+                        let start = if change.change_type == ChangeType::Deleted {
+                            input_start
+                        } else {
+                            output_start
+                        };
+                        change.line_number += start - 1;
+                        change
+                    }),
+            );
+            self.context_lines_to_read = self.context_size;
+            return;
+        }
+
+        let line_num = position.output_start.unwrap_or(position.input_end);
+        let change_type = if line_changed {
+            ChangeType::Modified
+        } else {
+            ChangeType::Unchanged
+        };
+
+        if line_changed || has_append {
+            self.flush_buffer_to_changes(changes);
+            changes.push(LineChange {
+                line_number: line_num,
+                change_type,
+                content: processed_line,
+                old_content: line_changed.then_some(current_original_line),
+            });
+            self.context_lines_to_read = self.context_size;
+        } else if self.context_lines_to_read > 0 {
+            changes.push(LineChange {
+                line_number: line_num,
+                change_type,
+                content: processed_line,
+                old_content: None,
+            });
+            self.context_lines_to_read -= 1;
+        } else {
+            self.context_buffer
+                .push_back((line_num, processed_line, change_type));
+
+            while self.context_buffer.len() > self.context_size {
+                self.context_buffer.pop_front();
+            }
+        }
+    }
+
+    fn emit_explicit_print(
         &self,
         writer: &mut impl Write,
         printed_lines: &mut Option<Vec<String>>,
         line: &str,
     ) -> Result<()> {
-        writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        if self.no_default_output {
+            writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        }
         self.record_print(printed_lines, line);
         Ok(())
     }

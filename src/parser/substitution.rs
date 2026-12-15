@@ -1,24 +1,38 @@
 use crate::command::{Command, SubstitutionFlags};
+use crate::file_processor::common::{delimit_replacement_references, prepare_replacement};
 use crate::parser::address::{parse_optional_range, scan_address_prefix};
 use crate::parser::commands::{find_command_char, is_command_char};
 use anyhow::{Result, anyhow, bail};
 
-/// Fold a raw sed-flag character sequence into a SubstitutionFlags value.
-pub fn fold_substitution_flags(flags: &[char]) -> SubstitutionFlags {
+/// Parse a single contiguous occurrence number alongside the letter flags.
+pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
     let mut out = SubstitutionFlags::default();
-    for flag in flags {
+    while let Some(flag) = flags.chars().next() {
+        if flag.is_ascii_digit() {
+            if out.nth.is_some() {
+                bail!("duplicate numeric substitution flag (use one number, e.g. 2g)");
+            }
+            let rest = flags.trim_start_matches(|c: char| c.is_ascii_digit());
+            out.nth = Some(
+                flags[..flags.len() - rest.len()]
+                    .parse()
+                    .map_err(|_| anyhow!("numeric substitution flag is too large"))?,
+            );
+            flags = rest;
+            continue;
+        }
         match flag {
             'g' => out.global = true,
             'p' => out.print = true,
             'i' | 'I' => out.case_insensitive = true,
-            '0'..='9' => {
-                // ASCII digit guaranteed by the arm's pattern; to_digit can't fail.
-                out.nth = Some(flag.to_digit(10).unwrap() as usize);
-            }
-            _ => {} // Ignore unknown flags
+            // check_substitution_tail excludes joined commands before
+            // accepting legacy suffixes such as sg and 2s.
+            's' => (),
+            _ => bail!("unknown substitution flag '{flag}' (expected g, p, i, I or a number)"),
         }
+        flags = &flags[flag.len_utf8()..];
     }
-    out
+    Ok(out)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -28,7 +42,7 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
     let (_, fields) = super::split_at_command(cmd, pos, 's')?;
     check_substitution_tail(substitution_fields(fields)?.2, 0, true)?;
-    parse_substitution_at(cmd, pos)
+    parse_substitution_at(cmd, pos, None)
 }
 
 fn is_substitution_flag(ch: char) -> bool {
@@ -112,7 +126,12 @@ pub(super) fn check_substitution_tail(
             });
             has_explicit_address || starts_substitution
         }
-        Some(ch) if ch != '}' && is_command_char(ch) => true,
+        Some(ch) if ch != '}' && is_command_char(ch) => {
+            if address.is_empty() && next[pos..].trim_end().len() == ch.len_utf8() {
+                bail!("unknown substitution flag '{ch}' (expected ';' before a command)");
+            }
+            true
+        }
         // A pattern address belongs to a separate command even if the command
         // is missing or its letter is invalid.
         _ => address.contains(['/', '\\']),
@@ -123,17 +142,63 @@ pub(super) fn check_substitution_tail(
     Ok(())
 }
 
-pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {
+pub(super) fn parse_substitution_at(
+    cmd: &str,
+    pos: usize,
+    parser: Option<&super::Parser>,
+) -> Result<Command> {
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let (pattern, replacement, flags) = substitution_fields(fields)?;
     let flags = flags.trim_end();
     if flags.contains(char::is_whitespace) {
         bail!("unexpected content after substitution command (expected ';')");
     }
+    let flags = fold_substitution_flags(flags)?;
+    // Convert while the delimiter is known. The unflavored public parser
+    // returns the original fields for callers inspecting syntax.
+    let (pattern, replacement) = if let Some(parser) = parser {
+        let delimiter = fields
+            .chars()
+            .next()
+            .ok_or_else(|| anyhow!("missing delimiter"))?;
+        let pattern = convert_field(
+            pattern,
+            delimiter,
+            |part| parser.convert_pattern(part),
+            |out| {
+                if parser.regex_flavor == crate::cli::RegexFlavor::BRE
+                    && matches!(delimiter, '|' | '(' | ')' | '+' | '?' | '{' | '}')
+                {
+                    out.push('\\');
+                }
+                out.push(delimiter);
+            },
+        )
+        .unwrap_or_else(|| parser.convert_pattern(pattern));
+        let replacement = convert_field(
+            replacement,
+            delimiter,
+            |part| {
+                let part = prepare_replacement(&parser.convert_replacement(part));
+                // Preserve decoded backslashes through the engine's escape pass.
+                delimit_replacement_references(&part).replace('\\', r"\\")
+            },
+            |out| {
+                if delimiter == '$' {
+                    out.push('$');
+                }
+                out.push(delimiter);
+            },
+        )
+        .unwrap_or_else(|| parser.convert_replacement(replacement));
+        (pattern, replacement)
+    } else {
+        (pattern.to_owned(), replacement.to_owned())
+    };
     Ok(Command::Substitution {
-        pattern: pattern.to_string(),
-        replacement: replacement.to_string(),
-        flags: fold_substitution_flags(&flags.chars().collect::<Vec<_>>()),
+        pattern,
+        replacement,
+        flags,
         range: parse_optional_range(address)?,
     })
 }
@@ -160,4 +225,32 @@ pub(super) fn substitution_fields(input: &str) -> Result<(&str, &str, &str)> {
         &replacement[..replacement_end],
         &replacement[replacement_end + delimiter.len_utf8()..],
     ))
+}
+
+// Only an unpaired backslash quotes the delimiter. Convert the intervening
+// runs independently so a quoted delimiter cannot become a backreference.
+fn convert_field(
+    field: &str,
+    delimiter: char,
+    convert: impl Fn(&str) -> String,
+    literal: impl Fn(&mut String),
+) -> Option<String> {
+    let mut chars = field.char_indices();
+    let mut start = 0;
+    let mut out = String::new();
+    while let Some((pos, ch)) = chars.next() {
+        if ch == '\\'
+            && let Some((end, escaped)) = chars.next()
+            && escaped == delimiter
+        {
+            out.push_str(&convert(&field[start..pos]));
+            literal(&mut out);
+            start = end + delimiter.len_utf8();
+        }
+    }
+    if start == 0 {
+        return None;
+    }
+    out.push_str(&convert(&field[start..]));
+    Some(out)
 }

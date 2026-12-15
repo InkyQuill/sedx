@@ -79,6 +79,10 @@ An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
+The substitution flag `p` emits the pattern space immediately after that substitution changes it. With default output enabled, file reports show these snapshots and the file receives the final pattern space. With `-n`, the snapshots are also part of the output written to the file, and `a` still writes its appended text. In a text preview, each substitution print appears once under the file path. In JSON, `printed_lines` contains the explicit prints, including any embedded newlines. File changes report the extra lines created by a multiline replacement as additions, including when `N` has joined input lines. The output from `n` precedes insertions for the next input line, even when the script ends with `q`. The JSON report uses output line numbers for substitution output, text written by `a` and `i`, and single-address `c` replacements, including when a multiline replacement in an earlier cycle shifts those positions. With default output, in-memory previews of scripts containing only substitutions and optional prints compare each input line with the pattern space it produced, including inside groups. This preserves the source of each change when adjacent substitutions produce different numbers of lines. Other in-memory previews pair removed and inserted lines within the same contiguous diff block. A paired line uses its output position, and an unpaired deletion uses its input position.
+
+The explicit prints from `p`, `P`, `=`, `F` and `s///p` appear in command order. When editing files, `=` and `F` report the line number and filename without writing them into the file. With `-n`, pattern-space prints select the text to write. A selection with no output writes zero bytes. Printing one empty line writes one LF. If `F` reports a file whose pattern spaces are unchanged and there is no selected output, the file is preserved. Multiple `a` commands queue text in command order. The queue is written after the current pattern output, including when `d` or `c` ends the cycle or `n` reads the next line.
+
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
 
 In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
@@ -86,6 +90,21 @@ In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels,
 For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
 
 The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
+
+### Substitution flags and replacement text
+
+Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. SedX treats zero as global. A missing occurrence leaves the line unchanged.
+
+Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
+
+- In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Both `$$&` and `$\&` write literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference. For example, `s/(a)/$\1/` replaces `a` with `$a`. A standalone dollar next to an escaped dollar is literal. For example, `s/(a)b/$\$1/` replaces `ab` with `$$1`.
+- In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
+- In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
+
+Hex and Unicode escapes in replacement text insert literal characters. For example, `-E 's/(a)/\x24\1/'` replaces `a` with `$a`, and `\u0024` also inserts a literal dollar sign.
+
+The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
+
 
 ## Backup storage
 

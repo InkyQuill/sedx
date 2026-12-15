@@ -153,6 +153,44 @@ fn unreadable_input_file_surfaces_permission_error() {
 }
 
 #[test]
+fn invalid_substitution_flags_fail_before_any_edits() {
+    let home = TempDir::new().unwrap();
+    for (flags, diagnostic) in [
+        ("z", "unknown substitution flag 'z'"),
+        ("q", "unknown substitution flag 'q'"),
+        ("🦀", "unknown substitution flag '🦀'"),
+        ("2g3", "duplicate numeric substitution flag"),
+        (
+            "99999999999999999999999999999999999999",
+            "numeric substitution flag is too large",
+        ),
+    ] {
+        let script = format!("s/a/b/;s/b/X/{flags}");
+        sedx_isolated(home.path())
+            .arg(&script)
+            .write_stdin("aaa\n")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains("Failed to parse expression"))
+            .stderr(predicate::str::contains(diagnostic));
+        for mode in ["--streaming", "--no-streaming"] {
+            let empty = write_file(home.path(), "empty", "");
+            let file = write_file(home.path(), "input", "aaa\n");
+            sedx_isolated(home.path())
+                .args([mode, &script])
+                .arg(&file)
+                .arg(&empty)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(diagnostic));
+            assert_eq!(std::fs::read(&file).unwrap(), b"aaa\n");
+            assert!(std::fs::read(&empty).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn invalid_addresses_fail_before_any_input_is_processed() {
     let home = TempDir::new().unwrap();
     for expression in [

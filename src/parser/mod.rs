@@ -25,33 +25,8 @@ impl Parser {
 
     /// Parse a sed-style expression into a flat list of commands.
     pub fn parse(&self, expression: &str) -> Result<Vec<Command>> {
-        let mut commands = parse_sed_expression(expression)?;
-        for cmd in &mut commands {
-            self.apply_flavor_to_substitutions(cmd);
-        }
+        let (commands, _) = parse_commands(expression, 0, true, Some(self))?;
         Ok(commands)
-    }
-
-    /// Recursively walks a Command tree and, for every Substitution
-    /// variant, rewrites its pattern and replacement into the canonical
-    /// PCRE form understood by the downstream regex engine.
-    fn apply_flavor_to_substitutions(&self, cmd: &mut Command) {
-        match cmd {
-            Command::Substitution {
-                pattern,
-                replacement,
-                ..
-            } => {
-                *pattern = self.convert_pattern(pattern);
-                *replacement = self.convert_replacement(replacement);
-            }
-            Command::Group { commands, .. } => {
-                for inner in commands {
-                    self.apply_flavor_to_substitutions(inner);
-                }
-            }
-            _ => {}
-        }
     }
 
     fn convert_pattern(&self, pattern: &str) -> String {
@@ -65,9 +40,8 @@ impl Parser {
     fn convert_replacement(&self, replacement: &str) -> String {
         match self.regex_flavor {
             RegexFlavor::ERE => crate::ere_converter::convert_ere_backreferences(replacement),
-            RegexFlavor::BRE | RegexFlavor::PCRE => {
-                crate::bre_converter::convert_sed_backreferences(replacement)
-            }
+            RegexFlavor::PCRE => crate::bre_converter::convert_pcre_replacement(replacement),
+            RegexFlavor::BRE => crate::bre_converter::convert_sed_backreferences(replacement),
         }
     }
 }
@@ -96,16 +70,17 @@ fn split_at_command(input: &str, pos: usize, expected: char) -> Result<(&str, &s
 }
 
 pub fn parse_sed_expression(expr: &str) -> Result<Vec<Command>> {
-    let (commands, _) = parse_commands(expr, 0, true)?;
+    let (commands, _) = parse_commands(expr, 0, true, None)?;
     Ok(commands)
 }
 
 // A group consumes its own closing brace and returns the remainder to its caller.
-fn parse_commands(
-    mut input: &str,
+fn parse_commands<'a>(
+    mut input: &'a str,
     depth: usize,
     check_brace_ambiguity: bool,
-) -> Result<(Vec<Command>, &str)> {
+    parser: Option<&Parser>,
+) -> Result<(Vec<Command>, &'a str)> {
     let mut commands = Vec::new();
     loop {
         input = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
@@ -128,7 +103,8 @@ fn parse_commands(
             .next()
             .ok_or_else(|| anyhow!("missing command after address"))?;
         if ch == '{' {
-            let (command, rest) = group::parse_group_at(input, pos, depth, check_brace_ambiguity)?;
+            let (command, rest) =
+                group::parse_group_at(input, pos, depth, check_brace_ambiguity, parser)?;
             input = rest.trim_start();
             if !input.is_empty() && !input.starts_with([';', '}']) {
                 bail!("unexpected trailing content after group command: {input} (expected ';')");
@@ -163,7 +139,7 @@ fn parse_commands(
                 false
             });
             let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
-            commands.push(parse_command_at(&input[..end], pos, ch)?);
+            commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
             input = &input[end..];
         }
     }
@@ -176,7 +152,7 @@ fn closes_enclosing_groups(mut rest: &str, depth: usize) -> bool {
         return false;
     }
     for level in (1..=depth).rev() {
-        let Ok((_, remaining)) = parse_commands(rest, level, false) else {
+        let Ok((_, remaining)) = parse_commands(rest, level, false, None) else {
             return false;
         };
         rest = remaining.trim_start();
@@ -184,7 +160,7 @@ fn closes_enclosing_groups(mut rest: &str, depth: usize) -> bool {
             return false;
         }
     }
-    parse_commands(rest, 0, false).is_ok()
+    parse_commands(rest, 0, false, None).is_ok()
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -196,7 +172,12 @@ pub fn parse_single_command(cmd: &str) -> Result<Command> {
     commands.pop().ok_or_else(|| anyhow!("Empty command"))
 }
 
-fn parse_command_at(cmd: &str, pos: usize, char_at_pos: char) -> Result<Command> {
+fn parse_command_at(
+    cmd: &str,
+    pos: usize,
+    char_at_pos: char,
+    parser: Option<&Parser>,
+) -> Result<Command> {
     if "dpqQhHgGxnNPD=Fz".contains(char_at_pos) && !cmd[pos + 1..].trim().is_empty() {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
@@ -207,7 +188,7 @@ fn parse_command_at(cmd: &str, pos: usize, char_at_pos: char) -> Result<Command>
         cmd.trim_end()
     };
     match char_at_pos {
-        's' => substitution::parse_substitution_at(cmd, pos),
+        's' => substitution::parse_substitution_at(cmd, pos, parser),
         'i' => commands::parse_insert(cmd),
         'a' => commands::parse_append(cmd),
         'c' => commands::parse_change(cmd),

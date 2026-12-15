@@ -181,6 +181,62 @@ pub struct LineChange {
     pub old_content: Option<String>,
 }
 
+pub(super) fn diff_line_changes(
+    old_text: &str,
+    new_text: &str,
+    include_unchanged: bool,
+) -> Vec<LineChange> {
+    use similar::{DiffTag, TextDiff};
+
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let old_lines = diff.old_lookup();
+    let new_lines = diff.new_lookup();
+    let mut changes = Vec::new();
+
+    for op in diff.ops() {
+        let (tag, old, mut new) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            if include_unchanged {
+                changes.extend(new.map(|index| LineChange {
+                    line_number: index + 1,
+                    change_type: ChangeType::Unchanged,
+                    content: new_lines[index].trim_end_matches('\n').to_owned(),
+                    old_content: None,
+                }));
+            }
+            continue;
+        }
+
+        // Pair replacements within this operation. An earlier insertion or
+        // deletion can shift the new range without changing the pairing.
+        for old_index in old {
+            let old_content = old_lines[old_index].trim_end_matches('\n').to_owned();
+            changes.push(match new.next() {
+                Some(new_index) => LineChange {
+                    line_number: new_index + 1,
+                    change_type: ChangeType::Modified,
+                    content: new_lines[new_index].trim_end_matches('\n').to_owned(),
+                    old_content: Some(old_content),
+                },
+                None => LineChange {
+                    line_number: old_index + 1,
+                    change_type: ChangeType::Deleted,
+                    content: old_content,
+                    old_content: None,
+                },
+            });
+        }
+        changes.extend(new.map(|index| LineChange {
+            line_number: index + 1,
+            change_type: ChangeType::Added,
+            content: new_lines[index].trim_end_matches('\n').to_owned(),
+            old_content: None,
+        }));
+    }
+
+    changes
+}
+
 #[derive(Debug)]
 pub struct FileDiff {
     pub file_path: String,
@@ -247,133 +303,161 @@ impl SubstitutionEngine {
         let case_insensitive = flags.case_insensitive;
         let nth_occurrence = flags.nth;
 
-        // Process escape sequences in replacement
-        let processed_replacement = self.process_replacement_escapes(replacement);
+        let processed_replacement = prepare_replacement(replacement);
 
         let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
 
+        let replacement = processed_replacement.as_str();
         match nth_occurrence {
-            Some(n) if n > 0 => {
-                // Replace only the Nth occurrence
-                let mut result = line.to_string();
-                let mut count = 0;
-                for mat in re.find_iter(line) {
-                    count += 1;
-                    if count == n {
-                        result = format!(
-                            "{}{}{}",
-                            &line[..mat.start()],
-                            processed_replacement,
-                            &line[mat.end()..]
-                        );
+            Some(0) => Ok(re.replace_all(line, replacement).into_owned()),
+            Some(n) => {
+                let mut result = String::with_capacity(line.len());
+                let mut last_end = 0;
+                for captures in re.captures_iter(line).skip(n - 1) {
+                    let matched = captures
+                        .get(0)
+                        .expect("a capture set includes the whole match");
+                    result.push_str(&line[last_end..matched.start()]);
+                    captures.expand(replacement, &mut result);
+                    last_end = matched.end();
+                    if !global {
                         break;
                     }
                 }
+                result.push_str(&line[last_end..]);
                 Ok(result)
             }
-            Some(_) => Ok(line.to_string()), // 0 means no substitution
-            None => {
-                // Standard behavior
-                if global {
-                    Ok(re
-                        .replace_all(line, processed_replacement.as_str())
-                        .to_string())
-                } else {
-                    Ok(re.replace(line, processed_replacement.as_str()).to_string())
-                }
-            }
+            None if global => Ok(re.replace_all(line, replacement).into_owned()),
+            None => Ok(re.replace(line, replacement).into_owned()),
         }
     }
 
     /// Process escape sequences in replacement string
     /// Supports: \n, \t, \r, \\, \xHH, \uHHHH
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_replacement_escapes(&self, replacement: &str) -> String {
-        let mut result = String::with_capacity(replacement.len());
-        let mut chars = replacement.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.peek() {
-                    Some('n') => {
-                        result.push('\n');
-                        chars.next();
-                    }
-                    Some('t') => {
-                        result.push('\t');
-                        chars.next();
-                    }
-                    Some('r') => {
-                        result.push('\r');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        result.push('\\');
-                        chars.next();
-                    }
-                    Some('x') => {
-                        // Hex escape: \xHH
-                        chars.next(); // consume 'x'
-                        let mut hex = String::new();
-                        for _ in 0..2 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                            result.push(byte as char);
-                        }
-                    }
-                    Some('u') => {
-                        // Unicode escape: \uHHHH
-                        chars.next(); // consume 'u'
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(codepoint) = u32::from_str_radix(&hex, 16)
-                            && let Some(c) = char::from_u32(codepoint)
-                        {
-                            result.push(c);
-                        }
-                    }
-                    Some(&c) => {
-                        // Unknown escape, keep as-is
-                        result.push('\\');
-                        result.push(c);
-                        chars.next();
-                    }
-                    None => {
-                        result.push('\\');
-                    }
-                }
-            } else if c == '$' {
-                // Handle backreferences: $1, $2, ${name}
-                let mut reference = String::from('$');
-                while let Some(&next_c) = chars.peek() {
-                    if next_c.is_ascii_digit() || next_c == '{' {
-                        reference.push(next_c);
-                        chars.next();
-                        if next_c == '}' {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                result.push_str(&reference);
-            } else {
-                result.push(c);
-            }
-        }
-
-        result
+        decode_replacement_escapes(replacement, false)
     }
+}
+
+pub(crate) fn prepare_replacement(replacement: &str) -> String {
+    decode_replacement_escapes(replacement, true)
+}
+
+fn decode_replacement_escapes(replacement: &str, for_expansion: bool) -> String {
+    let mut result = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    let mut fragment_start = 0;
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('n') => {
+                    result.push('\n');
+                    chars.next();
+                }
+                Some('t') => {
+                    result.push('\t');
+                    chars.next();
+                }
+                Some('r') => {
+                    result.push('\r');
+                    chars.next();
+                }
+                Some('\\') => {
+                    result.push('\\');
+                    chars.next();
+                }
+                Some(&kind @ ('x' | 'u')) => {
+                    chars.next();
+                    let width = if kind == 'x' { 2 } else { 4 };
+                    let mut codepoint = 0;
+                    let mut digits = 0;
+                    for _ in 0..width {
+                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                            break;
+                        };
+                        chars.next();
+                        codepoint = codepoint * 16 + digit;
+                        digits += 1;
+                    }
+                    if for_expansion {
+                        // A decoded character is literal. Finish any preceding reference
+                        // before appending it so it cannot change the reference's name.
+                        let fragment = delimit_replacement_references(&result[fragment_start..]);
+                        result.truncate(fragment_start);
+                        result.push_str(&fragment);
+                    }
+                    if digits != 0
+                        && let Some(decoded) = char::from_u32(codepoint)
+                    {
+                        if for_expansion && decoded == '$' {
+                            result.push('$');
+                        }
+                        result.push(decoded);
+                    }
+                    fragment_start = result.len();
+                }
+                Some(&c) => {
+                    // Unknown escape, keep as-is
+                    result.push('\\');
+                    result.push(c);
+                    chars.next();
+                }
+                None => {
+                    result.push('\\');
+                }
+            }
+        } else if c == '$' {
+            match chars.peek() {
+                Some('$') => {
+                    chars.next();
+                    result.push_str("$$");
+                }
+                Some('&') => {
+                    chars.next();
+                    result.push_str("${0}");
+                }
+                _ => result.push('$'),
+            }
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
+// Make a replacement fragment safe to join with literal text. Capture
+// names must end within the fragment, and stray dollars must stay literal.
+pub(crate) fn delimit_replacement_references(mut fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    while let Some((literal, suffix)) = fragment.split_once('$') {
+        out.push_str(literal);
+        if let Some(after_pair) = suffix.strip_prefix('$') {
+            out.push_str("$$");
+            fragment = after_pair;
+            continue;
+        }
+        if let Some((_, rest)) = suffix
+            .strip_prefix('{')
+            .and_then(|name| name.split_once('}'))
+        {
+            out.push('$');
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            fragment = rest;
+            continue;
+        }
+        let rest = suffix.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+        if rest.len() == suffix.len() {
+            out.push_str("$$");
+        } else {
+            out.push_str("${");
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            out.push('}');
+        }
+        fragment = rest;
+    }
+    out.push_str(fragment);
+    out
 }

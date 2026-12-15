@@ -518,3 +518,727 @@ fn clear_pattern_space_drops_content() {
         .success()
         .stdout("CLEARED\n");
 }
+
+#[test]
+fn substitution_bytes_match_across_processors() {
+    let home = TempDir::new().unwrap();
+    for (flavor, script, input, expected) in [
+        ("", "s/a/X/2g", "aaa\n", "aXX\n"),
+        ("", r"s/(a)/[$1]/2g", "aaa\n", "a[a][a]\n"),
+        ("", r"s/(a)/[$&]/12", "aaa\n", "aaa\n"),
+        ("", r"s&foo&$\&&", "foo\n", "$&\n"),
+        ("", r"s1(a)1$\11", "a\n", "$1\n"),
+        ("", r"s2(a)2$1\22", "a\n", "a2\n"),
+        ("", r"s1(a)1\x24\1\\n\1\n1", "a\n", "$1\\n1\n\n"),
+        ("", r"s}(a)}${1\}}", "a\n", "${1}\n"),
+        ("", r"s/(a)/$01:${01}:$0:$&x/", "a\n", "a:a:a:ax\n"),
+        ("", r"s/foo/$\&/", "foo\n", "$&\n"),
+        (
+            "",
+            r"s/foo/$&:$$&:$$\&:$$$\&:\$\&/",
+            "foo\n",
+            "foo:$&:$&:$$&:$&\n",
+        ),
+        ("", r"s/foo/$\&\//", "foo\n", "$&/\n"),
+        ("", r"s/(a)/$\1/", "a\n", "$a\n"),
+        ("", r"s/(a)/$\1/2g", "aaa\n", "a$a$a\n"),
+        ("", r"s/(a)/$\1\//", "a\n", "$a/\n"),
+        (
+            "",
+            r"s/(a)/$\10_:$$\1:$$$\1:\$\1:$1\1:$\0/",
+            "a\n",
+            "$a0_:$a:$$a:$a:aa:$a\n",
+        ),
+        ("-B", r"s/\(a\)/$\1/", "a\n", "$a\n"),
+        ("-E", r"s/(a)/$\1/", "a\n", "$a\n"),
+        ("-B", r"s/\(a\)/\x24\1/", "a\n", "$a\n"),
+        ("-E", r"s/(a)/\x24\1/", "a\n", "$a\n"),
+        ("-E", r"s/(a)/\x241/", "a\n", "$1\n"),
+        ("-E", r"s/(a)/\u0024&/2g", "aaa\n", "a$a$a\n"),
+        ("-E", r"s/(a)/\x26\1/", "a\n", "&a\n"),
+        (
+            "",
+            r"s/(a)/\x24$1:$\x31:$1\x32:$$\x24/",
+            "a\n",
+            "$a:$1:a2:$$\n",
+        ),
+        ("-E", r"s/(a)/\x24\1\//", "a\n", "$a/\n"),
+        ("-B", r"s/foo/$\&/", "foo\n", "$&\n"),
+        ("-E", r"s/foo/$\&/", "foo\n", "$&\n"),
+        ("-E", r"s&(a)&\1\&&", "a\n", "a&\n"),
+        ("-B", r"s1\(a\)1&\11", "a\n", "a1\n"),
+        ("", r"s/^/X/1g", "abc\n", "Xabc\n"),
+        ("", r"s§a\§b§x\§y;z§;s/z/Z/", "a§b\n", "x§y;Z\n"),
+        ("-E", r"s/(a)/\10_\1x/2i", "aAa\n", "aA0_Axa\n"),
+        ("-E", r"s/foo/[&]\n\\n/", "foo\n", "[foo]\n\\n\n"),
+        ("-B", r"s/\(a\)/\&\1$1/0", "aa\n", "&a$1&a$1\n"),
+        ("-B", r"s/\\/X/g", "a\\b\n", "aXb\n"),
+        ("-B", r"s|a\|b|X|", "a|b\n", "X\n"),
+        ("-E", r"s|a\|b|X|", "a|b\n", "X|b\n"),
+        (
+            "-E",
+            r"s/(a)/[\1]/10g",
+            "aaaaaaaaaaa\n",
+            "aaaaaaaaa[a][a]\n",
+        ),
+        ("", r"s/(a)/[$1]/10", "aaaaaaaaaa\n", "aaaaaaaaa[a]\n"),
+    ] {
+        let args = || [flavor, script].into_iter().filter(|arg| !arg.is_empty());
+        sedx_isolated(home.path())
+            .args(args())
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = write_file(home.path(), "input", input);
+            let output = sedx_isolated(home.path())
+                .args([mode, "--json"])
+                .args(args())
+                .arg(&path)
+                .assert()
+                .success();
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.get_output().stdout).unwrap();
+            assert_eq!(json["files"][0]["is_streaming"], mode == "--streaming");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                expected.as_bytes(),
+                "{mode} {script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn substitution_print_reports_expanded_captures_once_per_changed_line() {
+    let home = TempDir::new().unwrap();
+    let script = r"s/(a)/[\1]/2gIp";
+    sedx_isolated(home.path())
+        .args(["-n", "-E", script])
+        .write_stdin("aaA\nx\n")
+        .assert()
+        .success()
+        .stdout("a[a][A]\n");
+    for mode in ["--streaming", "--no-streaming"] {
+        let file = write_file(home.path(), "input", "aaA\nx\n");
+        let output = sedx_isolated(home.path())
+            .args([mode, "--json", "-E", script])
+            .arg(&file)
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(["a[a][A]"])
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"a[a][A]\nx\n");
+    }
+}
+
+#[test]
+fn numbered_global_substitution_has_the_same_text_diff_in_both_modes() {
+    let home = TempDir::new().unwrap();
+    for mode in ["--streaming", "--no-streaming"] {
+        let path = write_file(home.path(), "input", "aaa\n");
+        let expected = format!(
+            "{}\nL1: ~ aXX\n\nTotal: 1 changes (1 modified, 0 added, 0 deleted)\n",
+            path.display()
+        );
+        sedx_isolated(home.path())
+            .args([mode, "--force", "--no-backup", "s/a/X/2g"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout(expected);
+        assert_eq!(std::fs::read(path).unwrap(), b"aXX\n");
+    }
+}
+
+#[test]
+fn substitution_print_captures_each_command_result_before_later_edits() {
+    let home = TempDir::new().unwrap();
+    for script in [
+        r"s/(a)/[\1]/2gp;s/\[/</gp;s/]/>/g",
+        r"{s/(a)/[\1]/2gp;{s/\[/</gp};s/]/>/g}",
+        r"s/(a)/[\1]/2gp;s/\[/</g;p;s/]/>/g",
+    ] {
+        sedx_isolated(home.path())
+            .args(["-n", script])
+            .write_stdin("aaa\n")
+            .assert()
+            .success()
+            .stdout("a[a][a]\na<a]<a]\n");
+
+        for mode in ["--streaming", "--no-streaming"] {
+            for options in [&[][..], &["-n"][..]] {
+                let file = write_file(home.path(), "input", "aaa\n");
+                let output = sedx_isolated(home.path())
+                    .args([mode, "--json", "--force", "--no-backup"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&output.get_output().stdout).unwrap();
+                assert_eq!(json["files"][0]["is_streaming"], mode == "--streaming");
+                assert_eq!(
+                    json["files"][0]["printed_lines"],
+                    serde_json::json!(["a[a][a]", "a<a]<a]"]),
+                    "{mode} {options:?} {script}"
+                );
+                let expected = if options.is_empty() {
+                    "a<a><a>\n"
+                } else {
+                    "a[a][a]\na<a]<a]\n"
+                };
+                assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+
+                let file = write_file(home.path(), "input", "aaa\n");
+                sedx_isolated(home.path())
+                    .args([mode, "--force", "--no-backup"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stdout(format!("{}\na[a][a]\na<a]<a]\n", file.display()));
+                assert_eq!(std::fs::read(file).unwrap(), expected.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn quiet_substitution_preview_reports_each_print_once() {
+    let home = TempDir::new().unwrap();
+    let script = r"s/(a)/[\1]/2gp;s/\[/</g";
+    let file = write_file(home.path(), "input", "aaa\n");
+    let expected = format!("Dry run: {script}\n\n\n{}\na[a][a]\n", file.display());
+
+    for mode in ["--streaming", "--no-streaming"] {
+        sedx_isolated(home.path())
+            .args([mode, "-n", "--dry-run", script])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout(expected.clone());
+        assert_eq!(std::fs::read(&file).unwrap(), b"aaa\n");
+
+        sedx_isolated(home.path())
+            .args([
+                mode,
+                "-n",
+                "--interactive",
+                "--force",
+                "--no-backup",
+                script,
+            ])
+            .arg(&file)
+            .write_stdin("y\n")
+            .assert()
+            .success()
+            .stdout(format!("{expected}\nApply changes to 1 file(s)? [y/N] "));
+        assert_eq!(std::fs::read(&file).unwrap(), b"a[a][a]\n");
+        std::fs::write(&file, b"aaa\n").unwrap();
+    }
+}
+
+#[test]
+fn next_keeps_default_output_in_file_and_out_of_print_reports() {
+    let home = TempDir::new().unwrap();
+    for (script, inserts) in [
+        ("s/a/X/p;n;s/a/Y/p", false),
+        ("{s/a/X/p;n;s/a/Y/p}", false),
+        ("s/a/X/p;n;s/a/Y/p;q", false),
+        ("{s/a/X/p;n;s/a/Y/p;q}", false),
+        (r"s/a/X/p;n;2i\Z;s/a/Y/p;q", true),
+        (r"{s/a/X/p;n;2i\Z;s/a/Y/p;q}", true),
+    ] {
+        for (input, rewritten, prints) in [
+            ("aaa\naaa\n", "Xaa\nYaa\n", &["Xaa", "Yaa"][..]),
+            ("aaa\nbbb\n", "Xaa\nbbb\n", &["Xaa"][..]),
+            ("aaa\n", "Xaa\n", &["Xaa"][..]),
+        ] {
+            let rewritten = if inserts && input.lines().count() > 1 {
+                rewritten.replacen('\n', "\nZ\n", 1)
+            } else {
+                rewritten.to_owned()
+            };
+            for mode in ["--streaming", "--no-streaming"] {
+                for (options, expected) in [
+                    (&["--dry-run"][..], input),
+                    (&["--force", "--no-backup"][..], rewritten.as_str()),
+                ] {
+                    let file = write_file(home.path(), "input", input);
+                    let result = sedx_isolated(home.path())
+                        .args([mode, "--json"])
+                        .args(options)
+                        .arg(script)
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    let report = &json["files"][0];
+                    assert_eq!(report["is_streaming"], mode == "--streaming");
+                    assert_eq!(report["printed_lines"], serde_json::json!(prints));
+                    if !inserts {
+                        assert_eq!(report["summary"]["modified"], prints.len());
+                    }
+                    assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiline_substitution_reports_added_lines_and_preserves_print_snapshot() {
+    let home = TempDir::new().unwrap();
+    for (script, first, added) in [
+        (r"s/a/X\nY/p", "X", &["Yaa"][..]),
+        (r"s/aaa/X\n\n/p", "X", &["", ""][..]),
+        (r"s/aaa/&\nY/p", "aaa", &["Y"][..]),
+    ] {
+        for append in [false, true] {
+            let snapshot = format!("{first}\n{}", added.join("\n"));
+            let (script, rewritten) = if append {
+                (format!(r"{script};a\Z"), format!("{snapshot}\nZ\n"))
+            } else {
+                (script.to_owned(), format!("{snapshot}\n"))
+            };
+            let added = added
+                .iter()
+                .copied()
+                .chain(append.then_some("Z"))
+                .collect::<Vec<_>>();
+            let modified = usize::from(first != "aaa");
+            for mode in ["--streaming", "--no-streaming"] {
+                for (options, expected) in [
+                    (&["--dry-run"][..], "aaa\n"),
+                    (&["--force", "--no-backup"][..], rewritten.as_str()),
+                ] {
+                    let file = write_file(home.path(), "input", "aaa\n");
+                    let result = sedx_isolated(home.path())
+                        .args([mode, "-E", "--json"])
+                        .args(options)
+                        .arg(&script)
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    let report = &json["files"][0];
+                    assert_eq!(report["is_streaming"], mode == "--streaming");
+                    assert_eq!(report["printed_lines"], serde_json::json!([snapshot]));
+                    assert_eq!(
+                        report["summary"],
+                        serde_json::json!({
+                            "total": modified + added.len(),
+                            "modified": modified,
+                            "added": added.len(),
+                            "deleted": 0,
+                        }),
+                        "{mode} {script}"
+                    );
+                    let changes = report["changes"].as_array().unwrap();
+                    let additions = changes
+                        .iter()
+                        .filter(|change| change["change_type"] == "added");
+                    for (index, (change, content)) in additions.zip(added.iter()).enumerate() {
+                        assert_eq!(change["line_number"], index + 2, "{mode} {script}");
+                        assert_eq!(change["content"], *content, "{mode} {script}");
+                    }
+                    assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiline_substitution_reports_physical_lines_after_next_append() {
+    check_multiline_substitution_changes(
+        false,
+        &[],
+        &[r"2{N;s/a/X\nY/p}", r"2N;3s/a/X\nY/p"],
+        "before\naaa\nbbb\n",
+        "before\nX\nYaa\nbbb\n",
+        &["X\nYaa\nbbb"],
+        serde_json::json!([
+            {"line_number": 2, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 3, "change_type": "added", "content": "Yaa", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn quiet_multiline_substitution_still_writes_append_output() {
+    check_multiline_substitution_changes(
+        false,
+        &["-n"],
+        &[r"s/a/X\nY/p;a\Z", r"{s/a/X\nY/p;a\Z}"],
+        "aaa\n",
+        "X\nYaa\nZ\n",
+        &["X\nYaa"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "added", "content": "Z", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle() {
+    check_multiline_substitution_changes(
+        false,
+        &[],
+        &[
+            r"s/a/X\nY/p;2a\Z",
+            r"{s/a/X\nY/p;2a\Z}",
+            r"1s/a/X\nY/p;n;2a\Z",
+        ],
+        "aaa\nbbb\n",
+        "X\nYaa\nbbb\nZ\n",
+        &["X\nYaa"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 4, "change_type": "added", "content": "Z", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn insert_reports_output_line_after_multiline_substitution() {
+    check_multiline_substitution_changes(
+        false,
+        &[],
+        &[
+            r"1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z",
+            r"{1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z}",
+        ],
+        "aaa\nbbb\n",
+        "X\nYaa\nZ\nQ\nRbb\n",
+        &["X\nYaa", "Q\nRbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "added", "content": "Z", "old_content": null},
+            {"line_number": 4, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+            {"line_number": 5, "change_type": "added", "content": "Rbb", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn change_reports_output_line_after_multiline_substitution() {
+    check_multiline_substitution_changes(
+        false,
+        &[],
+        &[r"1s/a/X\nY/p;2c\Z", r"{1s/a/X\nY/p;2c\Z}"],
+        "aaa\nbbb\n",
+        "X\nYaa\nZ\n",
+        &["X\nYaa"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Z", "old_content": "bbb"},
+        ]),
+    );
+}
+
+#[test]
+fn successive_substitutions_report_output_lines_across_cycles() {
+    let changes = serde_json::json!([
+        {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+        {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+        {"line_number": 3, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+        {"line_number": 4, "change_type": "added", "content": "Rbb", "old_content": null},
+        {"line_number": 5, "change_type": "added", "content": "Z", "old_content": null},
+    ]);
+    for (flags, scripts) in [
+        (
+            &[][..],
+            &[
+                r"1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z",
+                r"1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z",
+                r"{1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z}",
+            ][..],
+        ),
+        (&["-n"][..], &[r"{1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z}"][..]),
+    ] {
+        check_multiline_substitution_changes(
+            false,
+            flags,
+            scripts,
+            "aaa\nbbb\n",
+            "X\nYaa\nQ\nRbb\nZ\n",
+            &["X\nYaa", "Q\nRbb"],
+            changes.clone(),
+        );
+    }
+}
+
+#[test]
+fn joined_pattern_space_reports_output_lines_after_an_earlier_expansion() {
+    check_multiline_substitution_changes(
+        false,
+        &[],
+        &[
+            r"1s/a/X\nY/p;2N;3s/b/Q\nR/p",
+            r"1s/a/X\nY/p;2{N;s/b/Q\nR/p}",
+        ],
+        "aaa\nbbb\nccc\n",
+        "X\nYaa\nQ\nRbb\nccc\n",
+        &["X\nYaa", "Q\nRbb\nccc"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+            {"line_number": 4, "change_type": "added", "content": "Rbb", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn substitution_after_unchanged_line_uses_shifted_output_position() {
+    check_multiline_substitution_changes(
+        true,
+        &[],
+        &[r"1s/a/X\nY/p;3s/b/Q/p", r"{1s/a/X\nY/p;3s/b/Q/p}"],
+        "aaa\nkeep\nbbb\n",
+        "X\nYaa\nkeep\nQbb\n",
+        &["X\nYaa", "Qbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 4, "change_type": "modified", "content": "Qbb", "old_content": "bbb"},
+        ]),
+    );
+}
+
+#[test]
+fn adjacent_substitutions_keep_their_source_lines() {
+    check_multiline_substitution_changes(
+        true,
+        &[],
+        &[r"1s/a/X\nY/p;2s/b/Q/p", r"{1s/a/X\nY/p;2s/b/Q/p}"],
+        "aaa\nbbb\n",
+        "X\nYaa\nQbb\n",
+        &["X\nYaa", "Qbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Qbb", "old_content": "bbb"},
+        ]),
+    );
+}
+
+fn check_multiline_substitution_changes(
+    exact_for_both: bool,
+    flags: &[&str],
+    scripts: &[&str],
+    input: &str,
+    rewritten: &str,
+    snapshots: &[&str],
+    expected_changes: serde_json::Value,
+) {
+    let home = TempDir::new().unwrap();
+    let expected_changes = expected_changes.as_array().unwrap();
+    let added = expected_changes
+        .iter()
+        .filter(|change| change["change_type"] == "added")
+        .count();
+    let modified = expected_changes.len() - added;
+    for script in scripts {
+        for mode in ["--streaming", "--no-streaming"] {
+            for (options, expected_bytes) in [
+                (&["--dry-run"][..], input),
+                (&["--force", "--no-backup"][..], rewritten),
+            ] {
+                let file = write_file(home.path(), "input", input);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "-E", "--json"])
+                    .args(flags)
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &json["files"][0];
+                assert_eq!(report["is_streaming"], mode == "--streaming");
+                assert_eq!(report["printed_lines"], serde_json::json!(snapshots));
+                assert_eq!(
+                    report["summary"],
+                    serde_json::json!({
+                        "total": expected_changes.len(),
+                        "modified": modified,
+                        "added": added,
+                        "deleted": 0,
+                    }),
+                    "{mode} {script}"
+                );
+                let changes = report["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|change| change["change_type"] != "unchanged")
+                    .collect::<Vec<_>>();
+                if exact_for_both || (mode == "--streaming" && !flags.contains(&"-n")) {
+                    assert_eq!(
+                        changes,
+                        expected_changes.iter().collect::<Vec<_>>(),
+                        "{mode} {script}"
+                    );
+                } else {
+                    // File-wide comparisons can pair different old and new lines.
+                    let output_lines = |changes: Vec<&serde_json::Value>| -> Vec<_> {
+                        changes
+                            .into_iter()
+                            .map(|change| {
+                                (change["line_number"].clone(), change["content"].clone())
+                            })
+                            .collect()
+                    };
+                    assert_eq!(
+                        output_lines(changes),
+                        output_lines(expected_changes.iter().collect()),
+                        "{mode} {script}"
+                    );
+                }
+                assert_eq!(std::fs::read(&file).unwrap(), expected_bytes.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_prints_are_reported_in_order_and_only_selected_text_is_written() {
+    let home = TempDir::new().unwrap();
+    sedx_isolated(home.path())
+        .args(["-n", "s/a/X/p;P;=;F"])
+        .write_stdin("aa\n")
+        .assert()
+        .success()
+        .stdout("Xa\nXa\n1\n(stdin)\n");
+    for mode in ["--streaming", "--no-streaming"] {
+        for quiet in [false, true] {
+            for script in ["s/a/X/p;P;=;F", "{s/a/X/p;P;=;F}"] {
+                let file = write_file(home.path(), "input", "aa\n");
+                let mut cmd = sedx_isolated(home.path());
+                if quiet {
+                    cmd.arg("-n");
+                }
+                let result = cmd
+                    .args([mode, "--json", "--force", "--no-backup", script])
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &json["files"][0];
+                assert_eq!(
+                    report["printed_lines"],
+                    serde_json::json!(["Xa", "Xa", "1", report["path"]]),
+                    "{mode} {script}"
+                );
+                let expected = if quiet { "Xa\nXa\n" } else { "Xa\n" };
+                assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+            }
+        }
+        for (script, expected) in [
+            ("s/z/X/p", &b""[..]),
+            ("s/z/X/p;F", &b"aa\n"[..]),
+            ("s/aa//p;P", &b"\n\n"[..]),
+        ] {
+            let file = write_file(home.path(), "input", "aa\n");
+            sedx_isolated(home.path())
+                .args([mode, "--force", "--no-backup", "-n", script])
+                .arg(&file)
+                .assert()
+                .success();
+            assert_eq!(std::fs::read(&file).unwrap(), expected, "{mode} {script}");
+        }
+    }
+}
+
+#[test]
+fn deferred_appends_are_written_in_order_when_printing_quietly() {
+    let home = TempDir::new().unwrap();
+    for (script, data, expected) in [
+        (r"s/a/X/p;1a\Z;1a\W", "aa\n", "Xa\nZ\nW\n"),
+        (r"s/a/X/p;1a\Z;d", "aa\n", "Xa\nZ\n"),
+        (r"s/a/X/p;1a\Z;1c\W", "aa\n", "Xa\nW\nZ\n"),
+        (r"s/a/X/p;1a\Z;n;p", "aa\nbb\n", "Xa\nZ\nbb\n"),
+        (r"s/a/X/p;1a\Z;n", "aa\n", "Xa\nZ\n"),
+    ] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for expression in [script.to_owned(), format!("{{{script}}}")] {
+                let file = write_file(home.path(), "input", data);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "--json", "--force", "--no-backup", "-n", &expression])
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let report = &json["files"][0];
+                assert_eq!(report["is_streaming"], mode == "--streaming");
+                let prints = if script.ends_with(";n;p") {
+                    serde_json::json!(["Xa", "bb"])
+                } else {
+                    serde_json::json!(["Xa"])
+                };
+                assert_eq!(report["printed_lines"], prints, "{mode} {expression}");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    expected.as_bytes(),
+                    "{mode} {expression}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adjacent_literal_dollars_do_not_turn_into_capture_references() {
+    let home = TempDir::new().unwrap();
+    for (replacement, expanded) in [
+        (r"$\$1", "$$1"),
+        (r"$\$0", "$$0"),
+        (r"$\$$1", "$$a"),
+        (r"$\$x", "$$x"),
+        (r"$\$&", "$$ab"),
+        (r"$$$\$${1}_0", "$$$a_0"),
+    ] {
+        for (flags, expected) in [
+            ("", format!("{expanded}abab\n")),
+            ("2", format!("ab{expanded}ab\n")),
+            ("2g", format!("ab{expanded}{expanded}\n")),
+            ("0", format!("{expanded}{expanded}{expanded}\n")),
+        ] {
+            let script = format!("s/(a)b/{replacement}/{flags}");
+            sedx_isolated(home.path())
+                .arg(&script)
+                .write_stdin("ababab\n")
+                .assert()
+                .success()
+                .stdout(expected.clone());
+            for mode in ["--streaming", "--no-streaming"] {
+                let file = write_file(home.path(), "input", "ababab\n");
+                sedx_isolated(home.path())
+                    .args([mode, "--force", "--no-backup", &script])
+                    .arg(&file)
+                    .assert()
+                    .success();
+                assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+            }
+        }
+    }
+}
