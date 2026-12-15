@@ -861,6 +861,7 @@ fn multiline_substitution_reports_added_lines_and_preserves_print_snapshot() {
 #[test]
 fn multiline_substitution_reports_physical_lines_after_next_append() {
     check_multiline_substitution_changes(
+        false,
         &[],
         &[r"2{N;s/a/X\nY/p}", r"2N;3s/a/X\nY/p"],
         "before\naaa\nbbb\n",
@@ -876,6 +877,7 @@ fn multiline_substitution_reports_physical_lines_after_next_append() {
 #[test]
 fn quiet_multiline_substitution_still_writes_append_output() {
     check_multiline_substitution_changes(
+        false,
         &["-n"],
         &[r"s/a/X\nY/p;a\Z", r"{s/a/X\nY/p;a\Z}"],
         "aaa\n",
@@ -892,6 +894,7 @@ fn quiet_multiline_substitution_still_writes_append_output() {
 #[test]
 fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle() {
     check_multiline_substitution_changes(
+        false,
         &[],
         &[
             r"s/a/X\nY/p;2a\Z",
@@ -912,6 +915,7 @@ fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle()
 #[test]
 fn insert_reports_output_line_after_multiline_substitution() {
     check_multiline_substitution_changes(
+        false,
         &[],
         &[
             r"1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z",
@@ -933,6 +937,7 @@ fn insert_reports_output_line_after_multiline_substitution() {
 #[test]
 fn change_reports_output_line_after_multiline_substitution() {
     check_multiline_substitution_changes(
+        false,
         &[],
         &[r"1s/a/X\nY/p;2c\Z", r"{1s/a/X\nY/p;2c\Z}"],
         "aaa\nbbb\n",
@@ -967,6 +972,7 @@ fn successive_substitutions_report_output_lines_across_cycles() {
         (&["-n"][..], &[r"{1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z}"][..]),
     ] {
         check_multiline_substitution_changes(
+            false,
             flags,
             scripts,
             "aaa\nbbb\n",
@@ -980,6 +986,7 @@ fn successive_substitutions_report_output_lines_across_cycles() {
 #[test]
 fn joined_pattern_space_reports_output_lines_after_an_earlier_expansion() {
     check_multiline_substitution_changes(
+        false,
         &[],
         &[
             r"1s/a/X\nY/p;2N;3s/b/Q\nR/p",
@@ -1000,6 +1007,7 @@ fn joined_pattern_space_reports_output_lines_after_an_earlier_expansion() {
 #[test]
 fn substitution_after_unchanged_line_uses_shifted_output_position() {
     check_multiline_substitution_changes(
+        true,
         &[],
         &[r"1s/a/X\nY/p;3s/b/Q/p", r"{1s/a/X\nY/p;3s/b/Q/p}"],
         "aaa\nkeep\nbbb\n",
@@ -1013,7 +1021,25 @@ fn substitution_after_unchanged_line_uses_shifted_output_position() {
     );
 }
 
+#[test]
+fn adjacent_substitutions_keep_their_source_lines() {
+    check_multiline_substitution_changes(
+        true,
+        &[],
+        &[r"1s/a/X\nY/p;2s/b/Q/p", r"{1s/a/X\nY/p;2s/b/Q/p}"],
+        "aaa\nbbb\n",
+        "X\nYaa\nQbb\n",
+        &["X\nYaa", "Qbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Qbb", "old_content": "bbb"},
+        ]),
+    );
+}
+
 fn check_multiline_substitution_changes(
+    exact_for_both: bool,
     flags: &[&str],
     scripts: &[&str],
     input: &str,
@@ -1064,7 +1090,7 @@ fn check_multiline_substitution_changes(
                     .iter()
                     .filter(|change| change["change_type"] != "unchanged")
                     .collect::<Vec<_>>();
-                if mode == "--streaming" && !flags.contains(&"-n") {
+                if exact_for_both || (mode == "--streaming" && !flags.contains(&"-n")) {
                     assert_eq!(
                         changes,
                         expected_changes.iter().collect::<Vec<_>>(),

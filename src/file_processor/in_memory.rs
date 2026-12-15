@@ -1,6 +1,7 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, SubstitutionEngine, diff_line_changes, matches_address,
+    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, diff_line_changes,
+    matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -205,6 +206,48 @@ fn lines_as_diff_text(lines: &[String]) -> String {
     text
 }
 
+fn preserves_substitution_cycles(commands: &[Command]) -> bool {
+    commands.iter().all(|command| match command {
+        Command::Substitution { .. } | Command::Print { .. } => true,
+        Command::Group { commands, .. } => preserves_substitution_cycles(commands),
+        _ => false,
+    })
+}
+
+fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<LineChange> {
+    let mut changes = Vec::new();
+    let mut output_line = 1;
+    for (old, new) in original.iter().zip(rewritten) {
+        if new.contains('\n') {
+            let old_text = lines_as_diff_text(std::slice::from_ref(old));
+            let new_text = lines_as_diff_text(std::slice::from_ref(new));
+            changes.extend(
+                diff_line_changes(&old_text, &new_text, true)
+                    .into_iter()
+                    .map(|mut change| {
+                        change.line_number += output_line - 1;
+                        change
+                    }),
+            );
+            output_line += new.split('\n').count();
+        } else {
+            let (change_type, old_content) = if old == new {
+                (ChangeType::Unchanged, None)
+            } else {
+                (ChangeType::Modified, Some(old.clone()))
+            };
+            changes.push(LineChange {
+                line_number: output_line,
+                change_type,
+                content: new.clone(),
+                old_content,
+            });
+            output_line += 1;
+        }
+    }
+    changes
+}
+
 impl FileProcessor {
     pub fn with_regex_flavor(
         commands: Vec<Command>,
@@ -246,9 +289,14 @@ impl FileProcessor {
         let filename = file_path.to_string_lossy();
         let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
 
-        let old_text = lines_as_diff_text(&original_lines);
-        let new_text = lines_as_diff_text(&modified_lines);
-        let diff = diff_line_changes(&old_text, &new_text, true);
+        let diff = if !self.no_default_output && preserves_substitution_cycles(&self.commands) {
+            // These scripts emit exactly one pattern space for each input line.
+            diff_substitution_cycles(&original_lines, &modified_lines)
+        } else {
+            let old_text = lines_as_diff_text(&original_lines);
+            let new_text = lines_as_diff_text(&modified_lines);
+            diff_line_changes(&old_text, &new_text, true)
+        };
         let changes = diff
             .iter()
             .filter(|line| line.change_type != ChangeType::Unchanged)
