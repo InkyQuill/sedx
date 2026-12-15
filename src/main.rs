@@ -216,7 +216,9 @@ fn execute_command(
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
                     .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(!json)
+                    .with_print_line_to_stdout(
+                        !json && (!can_modify_files || quiet_print && (dry_run || interactive)),
+                    )
                     .with_dry_run(true);
             if quiet_print {
                 let preview = if interactive && !dry_run {
@@ -388,7 +390,7 @@ fn execute_command(
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
                     .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(!json && !quiet_print)
+                    .with_print_line_to_stdout(false)
                     .with_dry_run(false);
             sp.without_changes().process_streaming_forced(file_path)?;
         } else {
@@ -507,6 +509,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
 fn contains_explicit_print(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
         Command::Print { .. } => true,
+        Command::Substitution { flags, .. } => flags.print,
         Command::Group { commands, .. } => contains_explicit_print(commands),
         _ => false,
     })

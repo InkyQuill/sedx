@@ -67,6 +67,8 @@ An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
+The substitution flag `p` emits the pattern space immediately after that substitution changes it. With default output enabled, file reports show these snapshots and the file receives the final pattern space. With `-n`, the snapshots are also part of the output written to the file.
+
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
 
 In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.

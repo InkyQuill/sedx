@@ -654,3 +654,58 @@ fn numbered_global_substitution_has_the_same_text_diff_in_both_modes() {
         assert_eq!(std::fs::read(path).unwrap(), b"aXX\n");
     }
 }
+
+#[test]
+fn substitution_print_captures_each_command_result_before_later_edits() {
+    let home = TempDir::new().unwrap();
+    for script in [
+        r"s/(a)/[\1]/2gp;s/\[/</gp;s/]/>/g",
+        r"{s/(a)/[\1]/2gp;{s/\[/</gp};s/]/>/g}",
+        r"s/(a)/[\1]/2gp;s/\[/</g;p;s/]/>/g",
+    ] {
+        sedx_isolated(home.path())
+            .args(["-n", script])
+            .write_stdin("aaa\n")
+            .assert()
+            .success()
+            .stdout("a[a][a]\na<a]<a]\n");
+
+        for mode in ["--streaming", "--no-streaming"] {
+            for options in [&[][..], &["-n"][..]] {
+                let file = write_file(home.path(), "input", "aaa\n");
+                let output = sedx_isolated(home.path())
+                    .args([mode, "--json", "--force", "--no-backup"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&output.get_output().stdout).unwrap();
+                assert_eq!(json["files"][0]["is_streaming"], mode == "--streaming");
+                assert_eq!(
+                    json["files"][0]["printed_lines"],
+                    serde_json::json!(["a[a][a]", "a<a]<a]"]),
+                    "{mode} {options:?} {script}"
+                );
+                let expected = if options.is_empty() {
+                    "a<a><a>\n"
+                } else {
+                    "a[a][a]\na<a]<a]\n"
+                };
+                assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+
+                let file = write_file(home.path(), "input", "aaa\n");
+                sedx_isolated(home.path())
+                    .args([mode, "--force", "--no-backup"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stdout(format!("{}\na[a][a]\na<a]<a]\n", file.display()));
+                assert_eq!(std::fs::read(file).unwrap(), expected.as_bytes());
+            }
+        }
+    }
+}
