@@ -1,7 +1,6 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, diff_line_changes,
-    matches_address,
+    AddressContext, ChangeType, FileDiff, SubstitutionEngine, diff_line_changes, matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -198,6 +197,14 @@ pub struct FileProcessor {
     sub_engine: SubstitutionEngine,
 }
 
+fn lines_as_diff_text(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    if !lines.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
 impl FileProcessor {
     pub fn with_regex_flavor(
         commands: Vec<Command>,
@@ -239,8 +246,18 @@ impl FileProcessor {
         let filename = file_path.to_string_lossy();
         let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
 
-        let changes = self.generate_line_changes(&original_lines, &modified_lines);
-        let all_lines = self.generate_diff_lines(&original_lines, &modified_lines);
+        let old_text = lines_as_diff_text(&original_lines);
+        let new_text = lines_as_diff_text(&modified_lines);
+        let diff = diff_line_changes(&old_text, &new_text, true);
+        let changes = diff
+            .iter()
+            .filter(|line| line.change_type != ChangeType::Unchanged)
+            .cloned()
+            .collect();
+        let all_lines = diff
+            .into_iter()
+            .map(|line| (line.line_number, line.content, line.change_type))
+            .collect();
 
         Ok(FileDiff {
             file_path: filename.into_owned(),
@@ -249,100 +266,6 @@ impl FileProcessor {
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
         })
-    }
-
-    fn generate_line_changes(&self, original: &[String], modified: &[String]) -> Vec<LineChange> {
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        diff_line_changes(&old_text, &new_text)
-    }
-
-    fn generate_diff_lines(
-        &self,
-        original: &[String],
-        modified: &[String],
-    ) -> Vec<(usize, String, ChangeType)> {
-        use similar::{ChangeTag, TextDiff};
-
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut diff_items = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Equal => {
-                    diff_items.push((
-                        change.old_index().unwrap_or(0) + 1,
-                        change.value().trim_end_matches('\n').to_string(),
-                        ChangeType::Unchanged,
-                    ));
-                }
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Added));
-                }
-            }
-        }
-
-        let mut result = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for (line_num, _, ct) in diff_items {
-            match ct {
-                ChangeType::Unchanged => {
-                    if let Some(content) = original.get(line_num - 1) {
-                        result.push((line_num, content.clone(), ChangeType::Unchanged));
-                    }
-                }
-                ChangeType::Deleted if !handled_deletes.contains(&line_num) => {
-                    if let Some(new_content) = insertions.get(&line_num) {
-                        result.push((line_num, new_content.clone(), ChangeType::Modified));
-                        handled_deletes.insert(line_num);
-                        handled_inserts.insert(line_num);
-                    } else {
-                        result.push((
-                            line_num,
-                            deletions.get(&line_num).unwrap().clone(),
-                            ChangeType::Deleted,
-                        ));
-                        handled_deletes.insert(line_num);
-                    }
-                }
-                ChangeType::Added if !handled_inserts.contains(&line_num) => {
-                    result.push((
-                        line_num,
-                        insertions.get(&line_num).unwrap().clone(),
-                        ChangeType::Added,
-                    ));
-                    handled_inserts.insert(line_num);
-                }
-                _ => {}
-            }
-        }
-        result
     }
 
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {

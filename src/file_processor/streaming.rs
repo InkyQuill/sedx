@@ -1257,17 +1257,19 @@ impl StreamProcessor {
             // an empty last line when the pattern space ends in a newline.
             let old_text = current_original_line + "\n";
             let new_text = processed_line + "\n";
-            changes.extend(diff_line_changes(&old_text, &new_text).into_iter().map(
-                |mut change| {
-                    let start = if change.change_type == ChangeType::Deleted {
-                        input_start
-                    } else {
-                        output_start
-                    };
-                    change.line_number += start - 1;
-                    change
-                },
-            ));
+            changes.extend(
+                diff_line_changes(&old_text, &new_text, false)
+                    .into_iter()
+                    .map(|mut change| {
+                        let start = if change.change_type == ChangeType::Deleted {
+                            input_start
+                        } else {
+                            output_start
+                        };
+                        change.line_number += start - 1;
+                        change
+                    }),
+            );
             self.context_lines_to_read = self.context_size;
             return;
         }

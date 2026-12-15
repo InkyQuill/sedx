@@ -997,6 +997,22 @@ fn joined_pattern_space_reports_output_lines_after_an_earlier_expansion() {
     );
 }
 
+#[test]
+fn substitution_after_unchanged_line_uses_shifted_output_position() {
+    check_multiline_substitution_changes(
+        &[],
+        &[r"1s/a/X\nY/p;3s/b/Q/p", r"{1s/a/X\nY/p;3s/b/Q/p}"],
+        "aaa\nkeep\nbbb\n",
+        "X\nYaa\nkeep\nQbb\n",
+        &["X\nYaa", "Qbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 4, "change_type": "modified", "content": "Qbb", "old_content": "bbb"},
+        ]),
+    );
+}
+
 fn check_multiline_substitution_changes(
     flags: &[&str],
     scripts: &[&str],
@@ -1011,6 +1027,7 @@ fn check_multiline_substitution_changes(
         .iter()
         .filter(|change| change["change_type"] == "added")
         .count();
+    let modified = expected_changes.len() - added;
     for script in scripts {
         for mode in ["--streaming", "--no-streaming"] {
             for (options, expected_bytes) in [
@@ -1031,7 +1048,16 @@ fn check_multiline_substitution_changes(
                 let report = &json["files"][0];
                 assert_eq!(report["is_streaming"], mode == "--streaming");
                 assert_eq!(report["printed_lines"], serde_json::json!(snapshots));
-                assert_eq!(report["summary"]["added"], added, "{mode} {script}");
+                assert_eq!(
+                    report["summary"],
+                    serde_json::json!({
+                        "total": expected_changes.len(),
+                        "modified": modified,
+                        "added": added,
+                        "deleted": 0,
+                    }),
+                    "{mode} {script}"
+                );
                 let changes = report["changes"]
                     .as_array()
                     .unwrap()
