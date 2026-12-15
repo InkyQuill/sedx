@@ -53,7 +53,7 @@ Separate consecutive commands with a semicolon, including after a closing group 
 
 Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.
 
-Close both fields of each substitution. For example, `{s/foo/bar/sXbarXbaz}` is rejected before any edits. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
+Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 

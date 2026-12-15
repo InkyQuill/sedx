@@ -31,11 +31,14 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
     parse_substitution_at(cmd, pos)
 }
 
+fn is_substitution_flag(ch: char) -> bool {
+    matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9')
+}
+
 // Inspect the whole tail before splitting. An adjacent address or substitution
 // can use a semicolon or closing brace within its fields.
 pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
-    let after_flags =
-        tail.trim_start_matches(|ch: char| matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9'));
+    let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
     let joined_insert = flags.ends_with('i') && after_flags.starts_with('\\');
@@ -45,22 +48,23 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
     let missing_separator = match find_command_char(next) {
         Some((pos, 's')) => {
             let fields = &next[pos + 1..];
-            // A digit alone can be a match number. Other address syntax and
-            // non-structural symbol delimiters identify a second command even
-            // when its fields are incomplete.
+            // A digit alone can be a match number.
             let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
                 if matches!(delimiter, ';' | '}') {
                     return false;
                 }
-                if !delimiter.is_alphanumeric() && !delimiter.is_whitespace() {
-                    return true;
-                }
-                // A repeated delimiter before the next command boundary
-                // identifies a pattern field even if the replacement is open.
-                let pattern = &fields[delimiter.len_utf8()..];
-                super::find_unescaped(pattern, |ch| ch == delimiter || matches!(ch, ';' | '}'))
-                    .is_some_and(|end| pattern[end..].starts_with(delimiter))
+                let end = super::find_unescaped(fields, |ch| matches!(ch, ';' | '}'))
+                    .unwrap_or(fields.len());
+                let field_prefix = &fields[..end];
+                // Preserve ambiguous legacy suffixes such as "sg" and "2s".
+                // Anything beyond flags and trailing whitespace makes this a
+                // second command, even when its pattern is still open.
+                !field_prefix.trim_end().chars().all(is_substitution_flag)
+                    || super::find_unescaped(&field_prefix[delimiter.len_utf8()..], |ch| {
+                        ch == delimiter
+                    })
+                    .is_some()
             });
             // A complete second substitution can contain command boundaries
             // within its fields or use one as its delimiter.
