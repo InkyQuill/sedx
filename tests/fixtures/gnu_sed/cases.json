@@ -1,0 +1,649 @@
+[
+  {
+    "id": "range-01",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,4c\\X",
+    "gnu": {"status": 0, "stdout": "X\nX\n", "stderr": ""},
+    "file": "X\nX\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\nX\n4\n5\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-02",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,4c\\X",
+    "gnu": {"status": 0, "stdout": "X\nX\n6\n", "stderr": ""},
+    "file": "X\nX\n6\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\nX\n4\n5\n6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-03",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,4{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n5\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-04",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,4{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n6\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n6\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "6\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n5\n6\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-05",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,$c\\X",
+    "gnu": {"status": 0, "stdout": "X\n", "stderr": ""},
+    "file": "X\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-06",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,$c\\X",
+    "gnu": {"status": 0, "stdout": "X\n", "stderr": ""},
+    "file": "X\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-07",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,${c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-08",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,${c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-09",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,+1c\\X",
+    "gnu": {"status": 0, "stdout": "X\nX\n", "stderr": ""},
+    "file": "X\nX\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-10",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,+1c\\X",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-11",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,+1{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-12",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,+1{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-13",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,/^4$/c\\X",
+    "gnu": {"status": 0, "stdout": "X\n", "stderr": ""},
+    "file": "X\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-14",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,/^4$/c\\X",
+    "gnu": {"status": 0, "stdout": "X\n", "stderr": ""},
+    "file": "X\n",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-15",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,/^4$/{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-16",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,/^4$/{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-17",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,/^9$/c\\X",
+    "gnu": {"status": 0, "stdout": "", "stderr": ""},
+    "file": "",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-18",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,/^9$/c\\X",
+    "gnu": {"status": 0, "stdout": "", "stderr": ""},
+    "file": "",
+    "known": {
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-19",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n",
+    "gnu_script": "1~2,/^9$/{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\nX\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "range-20",
+    "source": "457d5858-4bd1-4417-9f0d-df4ac3a64f51",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "1\n2\n3\n4\n5\n6\n",
+    "gnu_script": "1~2,/^9$/{c\\X\n}",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nX\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nX\n",
+    "known": {
+      "stdin": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "2\n4\n6\n", "printed": []},
+      "--no-streaming": {"task": "0c2989f5-606b-4fce-8d82-f9e8b7126ccf", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "bre-01",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\x61-c]$/d; /^.$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-02",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\x61-c]$/d; s/^.$/X/",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-03",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\x61-c]$/d; /^[^z]$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-04",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\x61-c]$/d; /z/d",
+    "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
+    "file": [255, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-05",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\o141-c]$/d; /^.$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-06",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\o141-c]$/d; s/^.$/X/",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-07",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\o141-c]$/d; /^[^z]$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-08",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\o141-c]$/d; /z/d",
+    "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
+    "file": [255, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-09",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\d97-c]$/d; /^.$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-10",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\d97-c]$/d; s/^.$/X/",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-11",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\d97-c]$/d; /^[^z]$/d",
+    "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
+    "file": [255, 10, 122, 90, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "bre-12",
+    "source": "05982184-8241-41d0-b00d-9f6816f5a542",
+    "locale": "en_US.utf8",
+    "dialect": "BRE",
+    "input": [98, 10, 255, 10, 122, 90, 10],
+    "gnu_script": "/^[\\d97-c]$/d; /z/d",
+    "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
+    "file": [255, 10],
+    "known": {
+      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
+      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
+      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
+    }
+  },
+  {
+    "id": "insert-01",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4h;4g",
+    "sedx_script": "1i\\aa;1d;4h;4g",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-02",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4h;4G;4s/\\n.*//",
+    "sedx_script": "1i\\aa;1d;4h;4G;4s/\\n.*//",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-03",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4q",
+    "sedx_script": "1i\\aa;1d;4q",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-04",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4h;4x",
+    "sedx_script": "1i\\aa;1d;4h;4x",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-05",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4s/Z/Y/",
+    "sedx_script": "1i\\aa;1d;4s/Z/Y/",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-06",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4h;4H;4g;4s/\\n.*//",
+    "sedx_script": "1i\\aa;1d;4h;4H;4g;4s/\\n.*//",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
+    }
+  },
+  {
+    "id": "insert-print-number",
+    "source": "8c194a60-680e-426e-9b9b-99d6af68b37d",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "1i\\\naa\n1d\n4=",
+    "sedx_script": "1i\\aa;1d;4=",
+    "gnu": {"status": 0, "stdout": "aa\nbb\ncc\n4\ndd\r\n", "stderr": ""},
+    "file": "aa\nbb\ncc\ndd\r\n",
+    "printed": ["4"],
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\n4\ndd\n", "stderr": ""},
+      "stdin-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "stderr": ""},
+      "--streaming-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []},
+      "--no-streaming-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []}
+    },
+    "check_original": true
+  },
+  {
+    "id": "bre-parentheses",
+    "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "ab\n(ab)\n",
+    "gnu_script": "s/(ab)/X/",
+    "gnu": {"status": 0, "stdout": "ab\nX\n", "stderr": ""},
+    "file": "ab\nX\n"
+  },
+  {
+    "id": "ere-parentheses",
+    "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "ab\n(ab)\n",
+    "gnu_script": "s/(ab)/X/",
+    "gnu": {"status": 0, "stdout": "X\n(X)\n", "stderr": ""},
+    "file": "X\n(X)\n"
+  },
+  {
+    "id": "ere-no-final-lf",
+    "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "ab",
+    "gnu_script": "s/(ab)/X/",
+    "gnu": {"status": 0, "stdout": "X", "stderr": ""},
+    "file": "X",
+    "known": {
+      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "X\n", "stderr": ""},
+      "--streaming": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []},
+      "--no-streaming": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
+    }
+  },
+  {
+    "id": "ere-invalid",
+    "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "ab\n",
+    "gnu_script": "s/(/X/",
+    "gnu": {"status": 1, "stdout": "", "stderr": "sed: -e expression #1, char 6: Unmatched ( or \\(\n"},
+    "file": "ab\n",
+    "sedx_error": "Regex Error in ERE (extended regex, -E flag) mode\n  Pattern: \"(\"\n  Type: Unclosed delimiter\n  Missing closing ')' for opening '(' at position 0\n  Suggestion: Add a closing ')' to match the opening '(' at position 0. Pattern: \"()\"\n\n"
+  },
+  {
+    "id": "mixed-eol-edit",
+    "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\ncc\ndd\r\n",
+    "gnu_script": "2s/bb/XX/",
+    "gnu": {
+      "status": 0,
+      "stdout": "aa\nXX\ncc\ndd\r\n",
+      "stderr": ""
+    },
+    "file": "aa\nXX\ncc\ndd\r\n",
+    "known": {
+      "stdin": {
+        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+        "status": 0,
+        "stdout": "aa\nXX\ncc\ndd\n",
+        "stderr": ""
+      },
+      "--streaming": {
+        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+        "status": 0,
+        "stdout": "",
+        "stderr": "",
+        "file": "aa\nXX\ncc\ndd\n",
+        "printed": []
+      },
+      "--no-streaming": {
+        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+        "status": 0,
+        "stdout": "",
+        "stderr": "",
+        "file": "aa\nXX\ncc\ndd\n",
+        "printed": []
+      }
+    }
+  }
+]

@@ -36,8 +36,46 @@ cargo test -- --ignored
 | `regex_flavors.rs` | PCRE/ERE/BRE regex mode behaviour |
 | `errors.rs` | Error handling: bad expressions, missing files, permissions |
 | `property_tests.rs` | Generated checks for parser and processor behavior |
+| `gnu_sed_diff.rs` | Fixed GNU sed byte fixtures across stdin and both file processors |
 
 ## Recheck compatibility
+
+Run the differential suite from the repository root with GNU sed 4.10 and
+the `C` and `en_US.utf8` locales:
+
+```bash
+SEDX_REQUIRE_GNU_SED=1 cargo test --locked --all-features --test gnu_sed_diff -- --nocapture
+```
+
+Set `SEDX_GNU_SED` to an absolute executable path if GNU sed 4.10 is
+installed under a different name. The required run fails if the binary or
+UTF-8 locale is unavailable. The regular Cargo suite runs the same SedX
+matrix against the recorded GNU results, so it needs no GNU sed installation.
+
+The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
+cases, 12 BRE cases, six insertion combinations, an explicit line-number
+print and five neighboring controls. The report logs each ID, input, locale,
+dialect and argument vector, with the first differing byte offset and final
+LF for byte differences. Each file run uses a fresh file. GNU sed writes its
+transformed data to stdout. SedX writes transformed bytes to disk and reports
+explicit prints in the JSON `printed_lines` array. The suite also checks
+preview and apply, backup payloads, rollback and identity of unchanged files.
+
+The insertion cases preserve two forms from the audit. GNU sed uses a
+backslash followed by a physical newline before the inserted text, followed
+by a newline before the next command. The corresponding SedX form uses
+inline text and semicolon separators. The line-number control also runs
+the original GNU form through all three SedX routes to track that parser gap.
+
+For a new case, add an ID, source task, locale, dialect, input, scripts and
+the GNU sed 4.10 observation. JSON strings represent UTF-8 bytes and arrays
+represent raw bytes. Include expected file bytes and explicit prints when
+applicable. Use small fixed scripts without external commands or file I/O.
+An exception records the exact current observation for one case and route,
+with the responsible task ID under `known`. A changed result or newly
+passing exception fails the suite. Remove the corresponding exception when
+fixing a case and rerun the required comparison. The self-test deliberately
+alters one expected byte and checks the failure message.
 
 Use the CLI test suites for quiet mode, multiple expressions, multiline
 commands, and backup behavior. When comparing an older script, keep a small

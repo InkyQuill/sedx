@@ -1,0 +1,605 @@
+mod common;
+#[path = "common/differential.rs"]
+mod differential;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::path::Path;
+use std::process::Output;
+use std::time::{Duration, UNIX_EPOCH};
+
+use assert_cmd::Command;
+use differential::{Bytes, run};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+const CORPUS: &str = include_str!("fixtures/gnu_sed/cases.json");
+const MODES: [Mode; 3] = [Mode::Stdin, Mode::Streaming, Mode::Memory];
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Stdin,
+    Streaming,
+    Memory,
+}
+
+impl Mode {
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::Stdin => None,
+            Self::Streaming => Some("--streaming"),
+            Self::Memory => Some("--no-streaming"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+enum Dialect {
+    #[serde(rename = "BRE")]
+    Bre,
+    #[serde(rename = "ERE")]
+    Ere,
+}
+
+impl Dialect {
+    fn gnu_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Bre => None,
+            Self::Ere => Some("-E"),
+        }
+    }
+
+    fn sedx_flag(self) -> &'static str {
+        self.gnu_flag().unwrap_or("-B")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    status: i32,
+    stdout: Bytes,
+    stderr: Bytes,
+    file: Option<Bytes>,
+    printed: Option<Vec<String>>,
+}
+
+impl Observation {
+    fn from_output(output: Output) -> Result<Self, String> {
+        Ok(Self {
+            status: output
+                .status
+                .code()
+                .ok_or_else(|| format!("timed out or terminated by signal ({})", output.status))?,
+            stdout: Bytes(output.stdout),
+            stderr: Bytes(output.stderr),
+            file: None,
+            printed: None,
+        })
+    }
+
+    fn differences(&self, actual: &Self) -> Vec<String> {
+        let mut differences = Vec::new();
+        if self.status != actual.status {
+            differences.push(format!(
+                "status: expected {}, got {}",
+                self.status, actual.status
+            ));
+        }
+        for (channel, expected, actual) in [
+            ("stdout", Some(&self.stdout), Some(&actual.stdout)),
+            ("stderr", Some(&self.stderr), Some(&actual.stderr)),
+            ("file", self.file.as_ref(), actual.file.as_ref()),
+        ] {
+            match (expected, actual) {
+                (Some(expected), Some(actual)) => {
+                    if let Some(diff) = expected.difference(actual) {
+                        differences.push(format!("{channel}: {diff}"));
+                    }
+                }
+                (None, None) => {}
+                _ => differences.push(format!("{channel}: expected {expected:?}, got {actual:?}")),
+            }
+        }
+        if self.printed != actual.printed {
+            differences.push(format!(
+                "printed_lines: expected {:?}, got {:?}",
+                self.printed, actual.printed
+            ));
+        }
+        differences
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Known {
+    task: String,
+    #[serde(flatten)]
+    observation: Observation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    id: String,
+    source: String,
+    locale: String,
+    dialect: Dialect,
+    input: Bytes,
+    gnu_script: String,
+    sedx_script: Option<String>,
+    gnu: Observation,
+    file: Bytes,
+    #[serde(default)]
+    printed: Vec<String>,
+    sedx_error: Option<String>,
+    #[serde(default)]
+    check_original: bool,
+    #[serde(default)]
+    known: BTreeMap<String, Known>,
+}
+
+impl Case {
+    fn gnu_args(&self, file: bool) -> Vec<&str> {
+        self.dialect
+            .gnu_flag()
+            .into_iter()
+            .chain(["--sandbox", "-e", &self.gnu_script])
+            .chain(file.then_some("input"))
+            .collect()
+    }
+
+    fn sedx_args(&self, mode: Mode, original: bool) -> Vec<&str> {
+        let script = if original {
+            &self.gnu_script
+        } else {
+            self.sedx_script.as_ref().unwrap_or(&self.gnu_script)
+        };
+        let mut args = vec![self.dialect.sedx_flag(), "-e", script];
+        if let Some(flag) = mode.flag() {
+            args.extend([flag, "--force", "--no-backup", "--json", "input"]);
+        }
+        args
+    }
+
+    fn expected(&self, mode: Mode) -> Observation {
+        let mut expected = self.gnu.clone();
+        if mode.flag().is_some() {
+            expected.file = Some(self.file.clone());
+            expected.stdout = Bytes::default();
+            expected.printed = (expected.status == 0).then(|| self.printed.clone());
+        }
+        // Invalid ERE has a tool-specific diagnostic.
+        if let Some(error) = &self.sedx_error {
+            let prefix = if mode.flag().is_some() {
+                "Error processing <input>: "
+            } else {
+                "Error: "
+            };
+            expected.stderr = Bytes(format!("{prefix}{error}").into_bytes());
+        }
+        expected
+    }
+
+    fn context(&self) -> String {
+        format!(
+            "{} locale={} {:?} input={:?} source=/t/{}",
+            self.id, self.locale, self.dialect, self.input, self.source
+        )
+    }
+}
+
+struct Report {
+    failures: Vec<String>,
+}
+
+impl Report {
+    fn new() -> Self {
+        Self { failures: vec![] }
+    }
+
+    fn compare(
+        &mut self,
+        label: &str,
+        expected: &Observation,
+        actual: Result<Observation, String>,
+        known: Option<&Known>,
+    ) {
+        let actual = match actual {
+            Ok(actual) => actual,
+            Err(error) => {
+                self.failures
+                    .push(format!("{label}: infrastructure error: {error}"));
+                return;
+            }
+        };
+        let diff = expected.differences(&actual);
+        let failure = match (diff.is_empty(), known) {
+            (true, None) => {
+                println!("PASS {label}: {actual:?}");
+                return;
+            }
+            (true, Some(known)) => format!("unexpected match; remove exception /t/{}", known.task),
+            (false, None) => format!("new difference: {}", diff.join("; ")),
+            (false, Some(known)) => {
+                let changed = known.observation.differences(&actual);
+                if changed.is_empty() {
+                    println!("KNOWN {label} /t/{}: {}", known.task, diff.join("; "));
+                    return;
+                }
+                format!(
+                    "known result changed /t/{}: {}; current difference: {}",
+                    known.task,
+                    changed.join("; "),
+                    diff.join("; ")
+                )
+            }
+        };
+        self.failures.push(format!("{label}: {failure}"));
+    }
+
+    fn finish(self) {
+        assert!(
+            self.failures.is_empty(),
+            "{} failed checks:\n{}",
+            self.failures.len(),
+            self.failures.join("\n")
+        );
+    }
+}
+
+fn probe_gnu(program: &Path) -> Result<String, String> {
+    let dir = tempdir().map_err(|e| e.to_string())?;
+    let output = run(Command::new(program).arg("--version"), dir.path(), "C", b"")
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text.lines().next().unwrap_or_default();
+    if !output.status.success() || !version.ends_with(" (GNU sed) 4.10") {
+        return Err(format!(
+            "expected GNU sed 4.10, got {} {version:?}",
+            output.status
+        ));
+    }
+    Ok(version.to_owned())
+}
+
+fn check_locale(program: &Path, locale: &str) -> Result<(), String> {
+    let dir = tempdir().map_err(|e| e.to_string())?;
+    let output = run(
+        Command::new(program).args(["--sandbox", "-e", "s/^.$/X/"]),
+        dir.path(),
+        locale,
+        "é\n".as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    if !output.status.success() || !output.stderr.is_empty() || output.stdout != b"X\n" {
+        return Err(format!(
+            "{locale} did not match one UTF-8 character: {output:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn observe_gnu(case: &Case, program: &Path, file: bool) -> Result<Observation, String> {
+    let dir = tempdir().map_err(|e| e.to_string())?;
+    let path = dir.path().join("input");
+    if file {
+        fs::write(&path, &case.input.0).map_err(|e| e.to_string())?;
+    }
+    let input = if file { &[][..] } else { &case.input.0 };
+    let output = run(
+        Command::new(program).args(case.gnu_args(file)),
+        dir.path(),
+        &case.locale,
+        input,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut observation = Observation::from_output(output)?;
+    let prefix = format!("{}: ", program.display());
+    if let Some(message) = observation.stderr.0.strip_prefix(prefix.as_bytes()) {
+        observation.stderr = Bytes([b"sed: ", message].concat());
+    }
+    if file {
+        observation.file = Some(Bytes(fs::read(path).map_err(|e| e.to_string())?));
+    }
+    Ok(observation)
+}
+
+fn normalize_path(stderr: &mut Bytes, file: &Path) -> Result<(), String> {
+    let canonical = file.canonicalize().map_err(|e| e.to_string())?;
+    let mut diagnostic = std::str::from_utf8(&stderr.0)
+        .map_err(|e| e.to_string())?
+        .to_owned();
+    for path in [&canonical, file] {
+        diagnostic = diagnostic.replace(path.to_string_lossy().as_ref(), "<input>");
+    }
+    stderr.0 = diagnostic.into_bytes();
+    Ok(())
+}
+
+fn observe_sedx(case: &Case, mode: Mode, original: bool) -> Result<Observation, String> {
+    let dir = tempdir().map_err(|e| e.to_string())?;
+    let file = dir.path().join("input");
+    let state = dir.path().join("state");
+    let args = case.sedx_args(mode, original);
+    let input = if mode.flag().is_some() {
+        fs::write(&file, &case.input.0).map_err(|e| e.to_string())?;
+        &[][..]
+    } else {
+        &case.input.0
+    };
+    let output = run(
+        common::sedx_isolated(&state).args(&args),
+        dir.path(),
+        &case.locale,
+        input,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut actual = Observation::from_output(output)?;
+    if let Some(flag) = mode.flag() {
+        normalize_path(&mut actual.stderr, &file)?;
+        actual.file = Some(Bytes(fs::read(&file).map_err(|e| e.to_string())?));
+        if !actual.stdout.0.is_empty() {
+            let doc: Value = serde_json::from_slice(&actual.stdout.0)
+                .map_err(|e| format!("invalid JSON: {e}; stdout={:?}", actual.stdout))?;
+            let files = doc["files"].as_array().ok_or("missing JSON files array")?;
+            if doc["expression"] != args[2] {
+                return Err(format!("wrong JSON expression: {doc}"));
+            }
+            if actual.status == 0 {
+                if files.len() != 1 || files[0]["is_streaming"] != (flag == "--streaming") {
+                    return Err(format!("wrong file processor or file count: {doc}"));
+                }
+                actual.printed = Some(
+                    serde_json::from_value(files[0]["printed_lines"].clone())
+                        .map_err(|e| e.to_string())?,
+                );
+            } else if !files.is_empty() {
+                return Err(format!("failed edit reported a processed file: {doc}"));
+            }
+            actual.stdout = Bytes::default();
+        } else {
+            return Err("missing file-mode JSON".into());
+        }
+    }
+    if state.join(".sedx/backups").exists() {
+        return Err("unexpected backup".into());
+    }
+    Ok(actual)
+}
+
+#[test]
+fn compatibility_matrix() {
+    let cases: Vec<Case> = serde_json::from_str(CORPUS).expect("well-formed corpus");
+    let required = std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some();
+    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let program = Path::new(&program);
+    let mut report = Report::new();
+    let mut reference_locales = BTreeSet::new();
+    if required {
+        match probe_gnu(program) {
+            Ok(version) => {
+                println!("Reference: {version} ({program:?})");
+                for locale in cases
+                    .iter()
+                    .map(|case| case.locale.as_str())
+                    .collect::<BTreeSet<_>>()
+                {
+                    if locale != "C"
+                        && let Err(error) = check_locale(program, locale)
+                    {
+                        report
+                            .failures
+                            .push(format!("required GNU sed locale: {error}"));
+                        continue;
+                    }
+                    reference_locales.insert(locale);
+                }
+            }
+            Err(error) => report
+                .failures
+                .push(format!("required GNU sed reference: {error}")),
+        }
+    } else {
+        println!("Reference: recorded GNU sed 4.10 bytes");
+    }
+    let mut ids = BTreeSet::new();
+    for case in &cases {
+        assert!(ids.insert(&case.id), "duplicate case {}", case.id);
+        let context = case.context();
+        let expected_file = if case.gnu.status != 0 {
+            Some(&case.input)
+        } else if case.printed.is_empty() {
+            Some(&case.gnu.stdout)
+        } else {
+            None
+        };
+        if let Some(diff) = expected_file.and_then(|expected| expected.difference(&case.file)) {
+            report
+                .failures
+                .push(format!("{context}: inconsistent file fixture: {diff}"));
+        }
+        if reference_locales.contains(case.locale.as_str()) {
+            for file in [false, true] {
+                let mut expected = case.gnu.clone();
+                expected.file = file.then(|| case.input.clone());
+                let args = case.gnu_args(file);
+                let label = format!("{context} GNU {program:?} {args:?}");
+                report.compare(&label, &expected, observe_gnu(case, program, file), None);
+            }
+        }
+        let mut used = BTreeSet::new();
+        for original in [false, true] {
+            if original && !case.check_original {
+                continue;
+            }
+            for mode in MODES {
+                let suffix = if original { "-original" } else { "" };
+                let key = format!("{}{suffix}", mode.flag().unwrap_or("stdin"));
+                let known = case.known.get(&key);
+                if known.is_some() {
+                    used.insert(key.clone());
+                }
+                let args = case.sedx_args(mode, original);
+                let label = format!("{context} {key} sedx {args:?}");
+                report.compare(
+                    &label,
+                    &case.expected(mode),
+                    observe_sedx(case, mode, original),
+                    known,
+                );
+            }
+        }
+        for unused in case.known.keys().filter(|key| !used.contains(*key)) {
+            report
+                .failures
+                .push(format!("{context}: unused exception {unused}"));
+        }
+    }
+    report.finish();
+}
+
+#[test]
+#[should_panic(expected = "injected-fixture stdin: new difference: stdout: byte offset 1")]
+fn changed_fixture_byte_fails_the_check() {
+    let mut expected = Observation {
+        status: 0,
+        stdout: Bytes(b"ab\n".to_vec()),
+        stderr: Bytes::default(),
+        file: None,
+        printed: None,
+    };
+    let actual = expected.clone();
+    expected.stdout.0[1] = b'Z';
+    let mut report = Report::new();
+    report.compare("injected-fixture stdin", &expected, Ok(actual), None);
+    report.finish();
+}
+
+fn contract_command(dir: &Path, args: &[&str]) -> Output {
+    let output = run(
+        common::sedx_isolated(&dir.join("state")).args(args),
+        dir,
+        "C",
+        b"",
+    )
+    .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    output
+}
+
+fn check_file_contract(mode: &str) {
+    use std::io::Read;
+
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let file = dir.join("input");
+    let backups = dir.join("state/.sedx/backups");
+    let input = b"aa\nbb\ncc\ndd\r\n";
+    fs::write(&file, input).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800)))
+        .unwrap();
+    let pristine = file.metadata().unwrap();
+
+    let check_untouched = || {
+        assert_eq!(fs::read(&file).unwrap(), input);
+        let current = file.metadata().unwrap();
+        assert_eq!(current.modified().unwrap(), pristine.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(current.ino(), pristine.ino());
+            assert_eq!(current.dev(), pristine.dev());
+        }
+        assert!(!backups.exists());
+    };
+    let run_edit = |script: &str, preview: bool| {
+        let mut args = vec![mode, "--json", "--no-context", "-B", "-e", script];
+        args.extend(preview.then_some("--dry-run"));
+        args.push("input");
+        let output = contract_command(dir, &args);
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["expression"], script);
+        assert_eq!(document["files"].as_array().unwrap().len(), 1);
+        let result = document["files"][0].clone();
+        assert_eq!(result["is_streaming"], mode == "--streaming");
+        result
+    };
+
+    let print = r"1i\aa;1d;4=";
+    let preview = run_edit(print, true);
+    check_untouched();
+    let applied = run_edit(print, false);
+    check_untouched();
+    assert_eq!(preview, applied);
+    assert_eq!(applied["printed_lines"], json!(["4"]));
+    assert_eq!(applied["changes"], json!([]));
+    assert_eq!(
+        applied["summary"],
+        json!({"total": 0, "modified": 0, "added": 0, "deleted": 0})
+    );
+
+    let change = "2s/bb/XX/";
+    let preview = run_edit(change, true);
+    check_untouched();
+    let applied = run_edit(change, false);
+    assert_eq!(preview, applied);
+    assert_eq!(applied["printed_lines"], json!([]));
+    assert_eq!(
+        applied["changes"],
+        json!([{
+            "line_number": 2, "change_type": "modified", "old_content": "bb", "content": "XX"
+        }])
+    );
+    assert_eq!(
+        applied["summary"],
+        json!({"total": 1, "modified": 1, "added": 0, "deleted": 0})
+    );
+    let cases: Vec<Case> = serde_json::from_str(CORPUS).unwrap();
+    let fixture = cases
+        .iter()
+        .find(|case| case.id == "mixed-eol-edit")
+        .unwrap();
+    assert_eq!(fixture.input.0, input);
+    assert_eq!(fixture.gnu_script, change);
+    let edited = fixture.known.get(mode).map_or(&fixture.file, |known| {
+        known.observation.file.as_ref().unwrap()
+    });
+    assert_eq!(fs::read(&file).unwrap(), edited.0);
+
+    let operations: Vec<_> = fs::read_dir(backups)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(operations.len(), 1);
+    let operation = operations[0].path();
+    let metadata: Value =
+        serde_json::from_slice(&fs::read(operation.join("operation.json")).unwrap()).unwrap();
+    assert_eq!(metadata["files"].as_array().unwrap().len(), 1);
+    let payload = operation.join(metadata["files"][0]["backup_path"].as_str().unwrap());
+    let mut original = Vec::new();
+    flate2::read::GzDecoder::new(File::open(payload).unwrap())
+        .read_to_end(&mut original)
+        .unwrap();
+    assert_eq!(original, input);
+    let id = metadata["id"].as_str().unwrap();
+    contract_command(dir, &["rollback", id]);
+    assert_eq!(fs::read(file).unwrap(), input);
+}
+
+#[test]
+fn streaming_file_contract() {
+    check_file_contract("--streaming");
+}
+
+#[test]
+fn in_memory_file_contract() {
+    check_file_contract("--no-streaming");
+}
