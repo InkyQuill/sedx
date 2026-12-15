@@ -245,8 +245,9 @@ impl Origins {
         let mut after = 0;
         self.0.retain_mut(|(at, _)| {
             while let Some((old, new_len)) = edits.peek()
-                && old.start < *at
                 && old.end <= *at
+                // An insertion at an anchor precedes the original text.
+                && (old.start < *at || old.is_empty())
             {
                 after += old.start - before + new_len;
                 before = old.end;

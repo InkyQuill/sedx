@@ -701,6 +701,155 @@ fn record_provenance_matches_in_both_file_reports() {
 }
 
 #[test]
+fn zero_width_prefix_keeps_the_original_record_origin() {
+    for (script, quiet, input, rewritten, printed) in [
+        (r"s/^/X\n/", false, "a\n", "X\na\n", None),
+        (r"s/^/X\n/", false, "\n", "X\n\n", None),
+        (r"s/^/X\n/", false, "a\r", "X\na\r", None),
+        (
+            r"1N;s/^/X\n/;p",
+            false,
+            "a\na\n",
+            "X\na\na\n",
+            Some("X\na\na"),
+        ),
+        (
+            r"1N;s/^/X\n/;p",
+            true,
+            "a\na\n",
+            "X\na\na\n",
+            Some("X\na\na"),
+        ),
+    ] {
+        check_record_reports(
+            script,
+            quiet,
+            input,
+            rewritten,
+            printed,
+            &json!([{"line_number": 1, "change_type": "added", "content": "X", "old_content": null}]),
+            "L1: + X\n",
+        );
+    }
+}
+
+#[test]
+fn queued_append_reports_the_separator_written_before_it() {
+    for (input, content, rewritten) in [
+        ("a", "a", "a\nM\n"),
+        ("a\r", "a\r", "a\r\nM\n"),
+        ("a\n", "a", "a\nM\n"),
+        ("a\r\n", "a\r", "a\r\nM\n"),
+    ] {
+        let mut changes = Vec::new();
+        let mut text = String::new();
+        if !input.ends_with('\n') {
+            changes.push(json!({"line_number": 1, "change_type": "modified",
+                                "content": content, "old_content": content}));
+            text.push_str(&format!("L1: ~ {content}\n"));
+        }
+        changes.push(json!({"line_number": 2, "change_type": "added",
+                            "content": "M", "old_content": null}));
+        text.push_str("L2: + M\n");
+        for script in [r"1a\M", r"1a\M;n", r"1a\M;N", r"1a\M;N;q"] {
+            check_record_reports(
+                script,
+                false,
+                input,
+                rewritten,
+                None,
+                &json!(changes),
+                &text,
+            );
+        }
+        check_record_reports(
+            r"1a\M;p",
+            true,
+            input,
+            rewritten,
+            Some(content),
+            &json!(changes),
+            &text,
+        );
+    }
+    check_record_reports(
+        r"1i\M;N",
+        false,
+        "a\r",
+        "M\na\r",
+        None,
+        &json!([{"line_number": 1, "change_type": "added", "content": "M", "old_content": null}]),
+        "L1: + M\n",
+    );
+}
+
+fn check_record_reports(
+    script: &str,
+    quiet: bool,
+    input: &str,
+    rewritten: &str,
+    printed: Option<&str>,
+    expected: &Value,
+    expected_text: &str,
+) {
+    let total = expected.as_array().unwrap().len();
+    let modified = total - 1;
+    for mode in ["--streaming", "--no-streaming"] {
+        let dir = tempdir().unwrap();
+        for name in ["preview", "apply"] {
+            fs::write(dir.path().join(name), input).unwrap();
+        }
+        let mut args = vec![mode, "--no-context", "-B"];
+        args.extend(quiet.then_some("-n"));
+        args.extend(["-e", script]);
+        let command = |suffix: &[&str]| {
+            contract_command(dir.path(), &[args.as_slice(), suffix].concat()).stdout
+        };
+        for suffix in [
+            ["--json", "--dry-run", "preview"].as_slice(),
+            &["--json", "apply"],
+        ] {
+            let report: Value = serde_json::from_slice(&command(suffix)).unwrap();
+            let file = &report["files"][0];
+            assert_eq!(file["is_streaming"], mode == "--streaming");
+            let changes: Vec<_> = file["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|change| change["change_type"] != "unchanged")
+                .collect();
+            assert_eq!(json!(changes), *expected, "{mode} {script} {input:?}");
+            assert_eq!(
+                file["printed_lines"],
+                json!(printed.into_iter().collect::<Vec<_>>())
+            );
+            assert_eq!(
+                file["summary"],
+                json!({
+                    "total": total, "modified": modified, "added": 1, "deleted": 0
+                })
+            );
+        }
+        let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
+        assert!(
+            text.contains(expected_text),
+            "{mode} {script} {input:?}: {text:?}"
+        );
+        assert!(text.contains(&format!(
+            "Total: {total} changes ({modified} modified, 1 added, 0 deleted)"
+        )));
+        assert_eq!(
+            fs::read(dir.path().join("preview")).unwrap(),
+            input.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.path().join("apply")).unwrap(),
+            rewritten.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn decoding_failure_leaves_source_bytes_untouched() {
     for mode in ["--streaming", "--no-streaming"] {
         let dir = tempdir().unwrap();

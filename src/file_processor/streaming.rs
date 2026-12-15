@@ -1119,10 +1119,12 @@ impl StreamProcessor {
                     self.context_lines_to_read = self.context_size;
                 }
             } else {
+                let has_append = !appended_after.is_empty();
+                let terminated = pattern_terminated || flush_on_quit;
                 if !self.no_default_output && !suppress_default_output {
                     pattern_output_line = writer.next_line;
                     writer
-                        .emit(&processed_line, pattern_terminated || flush_on_quit)
+                        .emit(&processed_line, terminated)
                         .with_context(|| "Failed to write to writer")?;
                 }
 
@@ -1131,14 +1133,15 @@ impl StreamProcessor {
                         &mut changes,
                         PatternPosition {
                             original_bytes: &original_bytes,
-                            terminated: pattern_terminated || flush_on_quit,
+                            // The queued output materializes the pending LF.
+                            terminated: terminated || has_append,
                             origins: &pattern_origins,
                             input_end: line_num,
                             output_start: pattern_output_line,
                         },
                         current_original_line,
                         processed_line,
-                        !appended_after.is_empty(),
+                        has_append,
                     );
                 }
             }
@@ -1232,7 +1235,7 @@ impl StreamProcessor {
             && (processed_line.contains('\n')
                 || current_original_line.contains('\n')
                 || single_source.as_slice() != [Some(position.input_end - 1)]
-                || processed_line.is_empty() && !position.terminated && !has_append)
+                || processed_line.is_empty() && !position.terminated)
         {
             let old: Vec<_> = position.original_bytes.split_inclusive('\n').collect();
             let input_start = position.input_end - old.len();
