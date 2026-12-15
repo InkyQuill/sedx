@@ -65,7 +65,9 @@ SedX validates regex addresses before executing any command, even for empty inpu
 
 The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four. A range that opens at `$` and ends at a regex, a positive relative offset, or a line number beyond the input removes the final line without inserting replacement text, since its closing address requires a later line.
 
-**Known compatibility gap in streaming mode.** In GNU sed, `1~2` alone selects odd lines. In `1~2,4`, odd lines are possible starts of continuous ranges ending at line 4. On five lines, the first range includes lines 1–4 and the next starts and ends on line 5 because line 4 has already passed. With `$` as the end address, the first range extends to the last line. Streaming SedX can incorrectly skip intervening lines. Check these scripts against GNU sed before editing files.
+In GNU sed, `1~2` alone selects odd lines. In `1~2,4`, odd lines are possible starts of continuous ranges ending at line 4. On five lines, the first range includes lines 1–4 and the next starts and ends on line 5 because line 4 has already passed. With `$` as the end address, the first range extends to the last line. A negated change such as `1~2,4!c\X` replaces each line outside those ranges with `X`. On six lines, it replaces line 6.
+
+**Known compatibility gap in streaming mode.** Other commands using a stepped start can incorrectly skip intervening lines. Check those scripts against GNU sed before editing files.
 
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 

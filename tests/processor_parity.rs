@@ -5,6 +5,89 @@ use sedx::{cli::RegexFlavor, file_processor::FileProcessor, parser::parse_sed_ex
 use tempfile::TempDir;
 
 #[test]
+fn negated_step_start_change_matches_gnu_sed() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let five = "1\n2\n3\n4\n5\n";
+    let eight = "1\n2\n3\n4\n5\n6\n7\n8\n";
+    // Expected bytes from GNU sed 4.10 under LC_ALL=C.
+    for (script, input, expected, modified) in [
+        (r"1~2,4!c\X", five, five, &[][..]),
+        (r"1~2,$!c\X", five, five, &[]),
+        ("{ { 1~2,4!c\\X\n} }", five, five, &[]),
+        ("{ { 1~2,$!c\\X\n} }", five, five, &[]),
+        (r"1~2,4!c\X", eight, "1\n2\n3\n4\n5\nX\n7\nX\n", &[6, 8]),
+        (r"2~3,7!c\X", eight, "X\n2\n3\n4\n5\n6\n7\n8\n", &[1]),
+        (
+            "4!{ { 1~2,4!c\\X\n} }",
+            eight,
+            "1\n2\n3\n4\nX\nX\n7\nX\n",
+            &[5, 6, 8],
+        ),
+        (
+            "2,7{ { 3~2,$!c\\X\n} }",
+            eight,
+            "1\nX\n3\n4\n5\n6\n7\n8\n",
+            &[2],
+        ),
+        (r"3~2,$!c\X", "1\n2", "X\nX\n", &[1, 2]),
+        (r"1~2,$!c\X", "", "", &[]),
+    ] {
+        for dialect in ["-B", "-E"] {
+            sedx_isolated(dir)
+                .env("LC_ALL", "C")
+                .args([dialect, script])
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr("");
+            for (mode, streaming) in [("--streaming", true), ("--no-streaming", false)] {
+                let file = write_file(dir, "step-change.txt", input);
+                let preview = sedx_isolated(dir)
+                    .env("LC_ALL", "C")
+                    .args([dialect, mode, "--dry-run", "--json", script])
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stderr("");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&preview.get_output().stdout).unwrap();
+                let report = &json["files"][0];
+                assert_eq!(report["is_streaming"], streaming, "{script}");
+                let changes: Vec<_> = report["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|change| change["change_type"] != "unchanged")
+                    .map(|change| {
+                        assert_eq!(change["change_type"], "modified", "{mode} {script}");
+                        assert_eq!(change["content"], "X", "{mode} {script}");
+                        let number = change["line_number"].as_u64().unwrap();
+                        assert_eq!(change["old_content"], number.to_string(), "{mode} {script}");
+                        number
+                    })
+                    .collect();
+                assert_eq!(changes, modified, "{mode} {script}");
+                assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+                sedx_isolated(dir)
+                    .env("LC_ALL", "C")
+                    .args([dialect, mode, "--force", "--no-backup", script])
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stderr("");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    expected.as_bytes(),
+                    "{mode} {script}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn no_streaming_pattern_range_delete_removes_middle_lines() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

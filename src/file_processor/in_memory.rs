@@ -873,6 +873,11 @@ impl FileProcessor {
                 return RangeMatch::Outside;
             }
             ranges.states.remove(ranges.path.as_slice());
+            // GNU sed closes a stepped range on the first visit past a
+            // skipped numeric endpoint without testing the start again.
+            if matches!(start, Address::Step { .. }) && matches!(end, Address::LineNumber(_)) {
+                return RangeMatch::Outside;
+            }
             opened_at = None;
         }
 

@@ -506,6 +506,7 @@ impl StreamProcessor {
         path_policy::validate_script(&self.commands)?;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
+        let mut negated_step_changes = HashMap::new();
         let track_edits = self.pattern_edits.is_some() && !stepped_changes.finding_endpoints;
         let mut writer = OutputWriter {
             inner: writer,
@@ -645,11 +646,27 @@ impl StreamProcessor {
                         appended_after.push(text.as_str());
                     }
                     Command::Change { text, range } => {
-                        let should_apply = self.should_apply_command_with_range(
-                            &processed_line,
-                            range,
-                            range_key,
-                        )?;
+                        let negated_step_end = match range {
+                            (Address::Step { .. }, Address::Negated(end))
+                                if matches!(
+                                    end.as_ref(),
+                                    Address::LineNumber(_) | Address::LastLine
+                                ) =>
+                            {
+                                Some(end.as_ref())
+                            }
+                            _ => None,
+                        };
+                        let should_apply = if let Some(end) = negated_step_end {
+                            !self.step_start_range_contains(
+                                &range.0,
+                                end,
+                                &processed_line,
+                                negated_step_changes.entry(range_key).or_insert(false),
+                            )
+                        } else {
+                            self.should_apply_command_with_range(&processed_line, range, range_key)?
+                        };
                         if should_apply {
                             if self.range_ends_here(
                                 range,
@@ -661,8 +678,13 @@ impl StreamProcessor {
                                 let replacement_line = writer.report_line();
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
-                                change_replacement = replacement_line
-                                    .map(|line| (line, text, is_bounded_step(range)));
+                                change_replacement = replacement_line.map(|line| {
+                                    (
+                                        line,
+                                        text,
+                                        is_bounded_step(range) || negated_step_end.is_some(),
+                                    )
+                                });
                             }
                             skip_line = true;
                             break;
@@ -1306,6 +1328,25 @@ impl StreamProcessor {
         } else {
             (self.current_line - start).is_multiple_of(step)
         }
+    }
+
+    fn step_start_range_contains(
+        &self,
+        start: &Address,
+        end: &Address,
+        line: &str,
+        open: &mut bool,
+    ) -> bool {
+        let past_end = matches!(end, Address::LineNumber(end) if self.current_line > *end);
+        if *open && past_end {
+            // A group can skip the closing line. GNU sed closes the active
+            // range on this visit and only looks for a start on a later visit.
+            *open = false;
+            return false;
+        }
+        let selected = *open || self.address_matches_current(start, line);
+        *open = selected && !past_end && !self.address_matches_current(end, line);
+        selected
     }
 
     fn clear_pattern_space(&self, address: Option<&Address>, line: &mut String) -> bool {
