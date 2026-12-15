@@ -179,7 +179,9 @@ fn execute_command(
 
     path_policy::validate_script(&commands)?;
     let can_modify_files = commands_can_modify_files(&commands);
-    let quiet_print = quiet && contains_explicit_print(&commands);
+    let quiet_print = quiet && contains_explicit_print(&commands, false);
+    let show_selection_diff =
+        quiet_print && (dry_run || interactive) && !contains_explicit_print(&commands, true);
     let supports_streaming = can_use_streaming(&commands);
 
     let mut file_paths = Vec::new();
@@ -224,9 +226,7 @@ fn execute_command(
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
                     .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(
-                        !json && (!can_modify_files || quiet_print && (dry_run || interactive)),
-                    )
+                    .with_print_line_to_stdout(!json && (!can_modify_files || show_selection_diff))
                     .with_dry_run(true);
             if quiet_print {
                 let preview = if interactive && !dry_run {
@@ -311,7 +311,7 @@ fn execute_command(
                 );
             }
             for (diff, _) in &diffs {
-                let formatted = if quiet_print && diff.is_streaming && (dry_run || interactive) {
+                let formatted = if show_selection_diff && diff.is_streaming {
                     diff_formatter::DiffFormatter::format_file_changes(diff, context)
                 } else {
                     diff_formatter::DiffFormatter::format_diff_with_context(
@@ -515,11 +515,11 @@ fn can_use_streaming(commands: &[Command]) -> bool {
     true
 }
 
-fn contains_explicit_print(commands: &[Command]) -> bool {
+fn contains_explicit_print(commands: &[Command], substitutions_only: bool) -> bool {
     commands.iter().any(|command| match command {
-        Command::Print { .. } => true,
+        Command::Print { .. } => !substitutions_only,
         Command::Substitution { flags, .. } => flags.print,
-        Command::Group { commands, .. } => contains_explicit_print(commands),
+        Command::Group { commands, .. } => contains_explicit_print(commands, substitutions_only),
         _ => false,
     })
 }

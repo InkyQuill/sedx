@@ -452,6 +452,16 @@ impl StreamProcessor {
                                     let next_line = next_result.with_context(|| {
                                         format!("Failed to read line from {}", source_name)
                                     })?;
+                                    if collect_changes && !self.no_default_output {
+                                        self.record_line_change(
+                                            &mut changes,
+                                            line_num,
+                                            current_original_line,
+                                            processed_line,
+                                            line_changed,
+                                            false,
+                                        );
+                                    }
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
@@ -755,6 +765,16 @@ impl StreamProcessor {
                                                                 source_name
                                                             )
                                                         })?;
+                                                    if collect_changes && !self.no_default_output {
+                                                        self.record_line_change(
+                                                            &mut changes,
+                                                            line_num,
+                                                            current_original_line,
+                                                            processed_line,
+                                                            line_changed,
+                                                            false,
+                                                        );
+                                                    }
                                                     line_num += 1;
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
@@ -1028,43 +1048,14 @@ impl StreamProcessor {
             }
 
             if collect_changes {
-                let change_type = if line_changed {
-                    ChangeType::Modified
-                } else {
-                    ChangeType::Unchanged
-                };
-
-                let is_changed = line_changed || skip_line || append_text.is_some();
-
-                if is_changed {
-                    self.flush_buffer_to_changes(&mut changes);
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type,
-                        content: processed_line,
-                        old_content: if line_changed {
-                            Some(current_original_line)
-                        } else {
-                            None
-                        },
-                    });
-                    self.context_lines_to_read = self.context_size;
-                } else if self.context_lines_to_read > 0 {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type,
-                        content: processed_line,
-                        old_content: None,
-                    });
-                    self.context_lines_to_read -= 1;
-                } else {
-                    self.context_buffer
-                        .push_back((line_num, processed_line, change_type));
-
-                    while self.context_buffer.len() > self.context_size {
-                        self.context_buffer.pop_front();
-                    }
-                }
+                self.record_line_change(
+                    &mut changes,
+                    line_num,
+                    current_original_line,
+                    processed_line,
+                    line_changed,
+                    append_text.is_some(),
+                );
             }
 
             if let Some(text) = &append_text {
@@ -1103,6 +1094,48 @@ impl StreamProcessor {
             printed_lines,
             is_streaming: true,
         })
+    }
+
+    fn record_line_change(
+        &mut self,
+        changes: &mut Vec<LineChange>,
+        line_num: usize,
+        current_original_line: String,
+        processed_line: String,
+        line_changed: bool,
+        has_append: bool,
+    ) {
+        let change_type = if line_changed {
+            ChangeType::Modified
+        } else {
+            ChangeType::Unchanged
+        };
+
+        if line_changed || has_append {
+            self.flush_buffer_to_changes(changes);
+            changes.push(LineChange {
+                line_number: line_num,
+                change_type,
+                content: processed_line,
+                old_content: line_changed.then_some(current_original_line),
+            });
+            self.context_lines_to_read = self.context_size;
+        } else if self.context_lines_to_read > 0 {
+            changes.push(LineChange {
+                line_number: line_num,
+                change_type,
+                content: processed_line,
+                old_content: None,
+            });
+            self.context_lines_to_read -= 1;
+        } else {
+            self.context_buffer
+                .push_back((line_num, processed_line, change_type));
+
+            while self.context_buffer.len() > self.context_size {
+                self.context_buffer.pop_front();
+            }
+        }
     }
 
     fn emit_explicit_print(

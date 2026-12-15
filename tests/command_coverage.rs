@@ -709,3 +709,73 @@ fn substitution_print_captures_each_command_result_before_later_edits() {
         }
     }
 }
+
+#[test]
+fn quiet_substitution_preview_reports_each_print_once() {
+    let home = TempDir::new().unwrap();
+    let script = r"s/(a)/[\1]/2gp;s/\[/</g";
+    let file = write_file(home.path(), "input", "aaa\n");
+    let expected = format!("Dry run: {script}\n\n\n{}\na[a][a]\n", file.display());
+
+    for mode in ["--streaming", "--no-streaming"] {
+        sedx_isolated(home.path())
+            .args([mode, "-n", "--dry-run", script])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout(expected.clone());
+        assert_eq!(std::fs::read(&file).unwrap(), b"aaa\n");
+
+        sedx_isolated(home.path())
+            .args([
+                mode,
+                "-n",
+                "--interactive",
+                "--force",
+                "--no-backup",
+                script,
+            ])
+            .arg(&file)
+            .write_stdin("y\n")
+            .assert()
+            .success()
+            .stdout(format!("{expected}\nApply changes to 1 file(s)? [y/N] "));
+        assert_eq!(std::fs::read(&file).unwrap(), b"a[a][a]\n");
+        std::fs::write(&file, b"aaa\n").unwrap();
+    }
+}
+
+#[test]
+fn next_keeps_default_output_in_file_and_out_of_print_reports() {
+    let home = TempDir::new().unwrap();
+    for script in ["s/a/X/p;n;s/a/Y/p", "{s/a/X/p;n;s/a/Y/p}"] {
+        for (input, rewritten, prints) in [
+            ("aaa\naaa\n", "Xaa\nYaa\n", &["Xaa", "Yaa"][..]),
+            ("aaa\nbbb\n", "Xaa\nbbb\n", &["Xaa"][..]),
+            ("aaa\n", "Xaa\n", &["Xaa"][..]),
+        ] {
+            for mode in ["--streaming", "--no-streaming"] {
+                for (options, expected) in [
+                    (&["--dry-run"][..], input),
+                    (&["--force", "--no-backup"][..], rewritten),
+                ] {
+                    let file = write_file(home.path(), "input", input);
+                    let result = sedx_isolated(home.path())
+                        .args([mode, "--json"])
+                        .args(options)
+                        .arg(script)
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    let report = &json["files"][0];
+                    assert_eq!(report["is_streaming"], mode == "--streaming");
+                    assert_eq!(report["printed_lines"], serde_json::json!(prints));
+                    assert_eq!(report["summary"]["modified"], prints.len());
+                    assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+                }
+            }
+        }
+    }
+}

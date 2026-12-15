@@ -75,7 +75,7 @@ An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
-The substitution flag `p` emits the pattern space immediately after that substitution changes it. With default output enabled, file reports show these snapshots and the file receives the final pattern space. With `-n`, the snapshots are also part of the output written to the file.
+The substitution flag `p` emits the pattern space immediately after that substitution changes it. With default output enabled, file reports show these snapshots and the file receives the final pattern space. With `-n`, the snapshots are also part of the output written to the file. In a text preview, each substitution print appears once under the file path. In JSON, `printed_lines` contains the explicit prints. Automatic output from `n` is part of the file rewrite.
 
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
 
