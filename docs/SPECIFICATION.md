@@ -49,6 +49,8 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 
+On stdin and with `--no-streaming`, a regex range includes its opening line and the next line that matches the closing regex, along with every selected line in between. For example, `/MARK/,/MARK/p` includes the lines between two occurrences of `MARK`. When the second line number precedes the first, as in `4,2p`, the range selects only the first addressed line. Each command, including a command inside a nested group, evaluates its own addresses. Range state starts fresh for each input file.
+
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
 Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.

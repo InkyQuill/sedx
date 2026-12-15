@@ -33,7 +33,7 @@ BRE uses escaped groups and alternation (`\(…\)`, `\|`). ERE and the default m
 
 SedX does not implement `y` (transliterate), `l` (escaped listing), `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or GNU replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
-Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. In particular, a substitution addressed by two patterns (such as `/start/,/end/s/old/new/`) can fail to parse. Use a numeric range when the line boundaries are known, or retain GNU sed for that script. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
+Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
 
 ## Upgrading an older SedX installation
 
