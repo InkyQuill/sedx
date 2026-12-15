@@ -7,7 +7,10 @@ pub fn parse_label(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
 
     // Remove the leading ':'
-    let label_name = cmd[1..].trim();
+    let label_name = cmd
+        .strip_prefix(':')
+        .ok_or_else(|| anyhow!("Label command missing ':'"))?
+        .trim();
 
     if label_name.is_empty() {
         return Err(anyhow!(
@@ -46,80 +49,51 @@ pub fn parse_label(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_branch(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
-    let b_pos = cmd
-        .find('b')
-        .ok_or_else(|| anyhow!("Branch command missing 'b'"))?;
-
-    let address_part = &cmd[..b_pos];
-    let rest_part = &cmd[b_pos..];
-
-    let range = parse_optional_range(address_part)?;
-
-    let label_part = &rest_part[1..];
-    let label = if label_part.trim().is_empty() {
-        None
-    } else {
-        let label_name = label_part.trim();
-        if !label_name.is_empty() {
-            Some(label_name.to_string())
-        } else {
-            None
-        }
-    };
-
-    Ok(Command::Branch { label, range })
+    parse_flow(cmd, flow_position(cmd, 'b')?, 'b')
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_test(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
-    let t_pos = cmd
-        .find('t')
-        .ok_or_else(|| anyhow!("Test command missing 't'"))?;
-
-    let address_part = &cmd[..t_pos];
-    let rest_part = &cmd[t_pos..];
-
-    let range = parse_optional_range(address_part)?;
-
-    let label_part = &rest_part[1..];
-    let label = if label_part.trim().is_empty() {
-        None
-    } else {
-        let label_name = label_part.trim();
-        if !label_name.is_empty() {
-            Some(label_name.to_string())
-        } else {
-            None
-        }
-    };
-
-    Ok(Command::Test { label, range })
+    parse_flow(cmd, flow_position(cmd, 't')?, 't')
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_test_false(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
-    let t_pos = cmd
-        .find('T')
-        .ok_or_else(|| anyhow!("Test false command missing 'T'"))?;
+    parse_flow(cmd, flow_position(cmd, 'T')?, 'T')
+}
 
-    let address_part = &cmd[..t_pos];
-    let rest_part = &cmd[t_pos..];
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
+fn flow_position(cmd: &str, expected: char) -> Result<usize> {
+    super::commands::find_command_char(cmd)
+        .filter(|&(_, ch)| ch == expected)
+        .map(|(pos, _)| pos)
+        .ok_or_else(|| anyhow!("Flow command missing '{expected}'"))
+}
 
-    let range = parse_optional_range(address_part)?;
+pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char) -> Result<Command> {
+    let (address, label) = super::split_at_command(cmd, pos, expected)?;
+    let range = parse_optional_range(address)?;
+    let label = Some(label.trim())
+        .filter(|label| !label.is_empty())
+        .map(str::to_owned);
+    match expected {
+        'b' => Ok(Command::Branch { label, range }),
+        't' => Ok(Command::Test { label, range }),
+        'T' => Ok(Command::TestFalse { label, range }),
+        _ => Err(anyhow!("Invalid flow command '{expected}'")),
+    }
+}
 
-    let label_part = &rest_part[1..];
-    let label = if label_part.trim().is_empty() {
-        None
-    } else {
-        let label_name = label_part.trim();
-        if !label_name.is_empty() {
-            Some(label_name.to_string())
-        } else {
-            None
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_command_positions_return_errors() {
+        for pos in [1, 2, 4, usize::MAX] {
+            assert!(parse_flow("éb", pos, 't').is_err());
         }
-    };
-
-    Ok(Command::TestFalse { label, range })
+    }
 }

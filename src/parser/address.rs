@@ -1,25 +1,21 @@
 use crate::command::Address;
 use crate::parser::errors::format_parse_error;
-use crate::parser::io::is_inside_pattern_address;
 use anyhow::{Result, anyhow, bail};
 
 /// Parse an optional address range (e.g., "1,5", "/foo/", "10", etc.)
 /// Returns None if no address (applies to all lines)
 /// Returns Some((start, end)) if address or range specified
 pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)>> {
-    let addr_part = addr_part.trim();
+    let addr_part = addr_part.trim_start();
 
     if addr_part.is_empty() {
         return Ok(None); // No address = applies to all lines
     }
 
-    if let Some((comma_pos, _)) = addr_part
-        .match_indices(',')
-        .find(|&(pos, _)| !is_inside_pattern_address(addr_part, pos))
-    {
+    if let (_, Some(comma_pos)) = scan_address_prefix(addr_part)? {
         // Range: addr1,addr2
         let start = &addr_part[..comma_pos];
-        let end = &addr_part[comma_pos + 1..];
+        let end = addr_part[comma_pos + 1..].trim_start();
 
         // Chunk 8: Check if end has relative offset (+N or -N)
         if end.starts_with('+') || end.starts_with('-') {
@@ -27,7 +23,7 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
             let start_addr = parse_address(start)?;
 
             // Parse the offset
-            let offset_str = &end[1..]; // Skip +/-
+            let offset_str = end[1..].trim_end(); // Skip +/-
             let offset: isize = offset_str.parse().map_err(|_| {
                 anyhow!(
                     "{}",
@@ -67,19 +63,39 @@ fn parse_address_with_pattern(
     addr: &str,
     pattern_address: fn(String) -> Address,
 ) -> Result<Address> {
-    let addr = addr.trim();
+    // Trailing whitespace may be the closing delimiter of a pattern address.
+    let addr = addr.trim_start();
 
     // Empty address (not valid in our context)
     if addr.is_empty() {
         return Err(anyhow!("Empty address"));
     }
 
-    // Check for negation operator (! as suffix)
-    if let Some(inner_addr) = addr.strip_suffix('!') {
-        let parsed = parse_address_with_pattern(inner_addr, pattern_address)?;
-        return Ok(Address::Negated(Box::new(parsed)));
+    let (address, suffix) = if let Some((delimiter, field_start)) = pattern_opener(addr) {
+        let field = &addr[field_start..];
+        let close = pattern_close(field, delimiter)?;
+        (
+            pattern_address(field[..close].to_string()),
+            &field[close + delimiter.len_utf8()..],
+        )
+    } else {
+        let inner = addr.trim_end_matches(|ch: char| ch == '!' || ch.is_whitespace());
+        (parse_non_pattern_address(inner)?, &addr[inner.len()..])
+    };
+    if !suffix.chars().all(|ch| ch == '!' || ch.is_whitespace()) {
+        bail!(
+            "unexpected trailing content after pattern address: {}",
+            suffix.trim()
+        );
     }
+    let count = suffix.matches('!').count();
+    if count > super::MAX_NESTING {
+        bail!("too many address negations");
+    }
+    Ok((0..count).fold(address, |inner, _| Address::Negated(Box::new(inner))))
+}
 
+fn parse_non_pattern_address(addr: &str) -> Result<Address> {
     // Special address: 0 (for first-match substitution)
     if addr == "0" {
         return Ok(Address::FirstLine);
@@ -140,27 +156,6 @@ fn parse_address_with_pattern(
         return Ok(Address::LineNumber(num));
     }
 
-    // Pattern: /pattern/
-    if addr.starts_with('/') && addr.ends_with('/') {
-        let pattern = &addr[1..addr.len() - 1];
-        return Ok(pattern_address(pattern.to_string()));
-    }
-
-    // Pattern missing closing slash
-    if addr.starts_with('/') && !addr.ends_with('/') {
-        return Err(anyhow!(
-            "{}",
-            format_parse_error(
-                addr,
-                Some(addr.len()),
-                "pattern address is missing closing '/'",
-                Some(
-                    "Pattern addresses must be enclosed in slashes:\n  /pattern/\n  /^hello/\n  /goodbye$/"
-                ),
-            )
-        ));
-    }
-
     // Pattern missing opening slash
     if addr.ends_with('/') && !addr.starts_with('/') {
         return Err(anyhow!(
@@ -187,4 +182,40 @@ fn parse_address_with_pattern(
             ),
         )
     ))
+}
+
+// Scan the address prefix and record its first structural comma.
+pub(super) fn scan_address_prefix(input: &str) -> Result<(usize, Option<usize>)> {
+    let mut pos = 0;
+    let mut comma = None;
+    while let Some(ch) = input[pos..].chars().next() {
+        if let Some((delimiter, field_start)) = pattern_opener(&input[pos..]) {
+            pos += field_start;
+            pos += pattern_close(&input[pos..], delimiter)? + delimiter.len_utf8();
+        } else if ch == '\\' {
+            bail!("missing custom delimiter after backslash in pattern address");
+        } else if ch.is_ascii_digit() || ch.is_whitespace() || "$~!,+-".contains(ch) {
+            if ch == ',' {
+                comma.get_or_insert(pos);
+            }
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Ok((pos, comma))
+}
+
+fn pattern_opener(input: &str) -> Option<(char, usize)> {
+    if input.starts_with('/') {
+        Some(('/', 1))
+    } else {
+        let delimiter = input.strip_prefix('\\')?.chars().next()?;
+        Some((delimiter, 1 + delimiter.len_utf8()))
+    }
+}
+
+fn pattern_close(field: &str, delimiter: char) -> Result<usize> {
+    super::find_unescaped(field, |ch| ch == delimiter)
+        .ok_or_else(|| anyhow!("pattern address is missing closing '{delimiter}'"))
 }

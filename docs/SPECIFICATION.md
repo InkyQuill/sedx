@@ -49,6 +49,26 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 
+Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
+
+Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.
+
+Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
+
+For compatibility, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
+
+A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
+
+An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`. A flag letter can also serve as a delimiter. In `{s/foo/bar/;sp;:xpBAZp}`, the first semicolon separates the commands and the second belongs to the pattern `;:x`. Omitting the first semicolon makes the script ambiguous.
+
+Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
+
+A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
+
+In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
+
+For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
+
 The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
 
 ## Backup storage
