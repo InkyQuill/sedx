@@ -748,21 +748,28 @@ fn quiet_substitution_preview_reports_each_print_once() {
 #[test]
 fn next_keeps_default_output_in_file_and_out_of_print_reports() {
     let home = TempDir::new().unwrap();
-    for script in [
-        "s/a/X/p;n;s/a/Y/p",
-        "{s/a/X/p;n;s/a/Y/p}",
-        "s/a/X/p;n;s/a/Y/p;q",
-        "{s/a/X/p;n;s/a/Y/p;q}",
+    for (script, inserts) in [
+        ("s/a/X/p;n;s/a/Y/p", false),
+        ("{s/a/X/p;n;s/a/Y/p}", false),
+        ("s/a/X/p;n;s/a/Y/p;q", false),
+        ("{s/a/X/p;n;s/a/Y/p;q}", false),
+        (r"s/a/X/p;n;2i\Z;s/a/Y/p;q", true),
+        (r"{s/a/X/p;n;2i\Z;s/a/Y/p;q}", true),
     ] {
         for (input, rewritten, prints) in [
             ("aaa\naaa\n", "Xaa\nYaa\n", &["Xaa", "Yaa"][..]),
             ("aaa\nbbb\n", "Xaa\nbbb\n", &["Xaa"][..]),
             ("aaa\n", "Xaa\n", &["Xaa"][..]),
         ] {
+            let rewritten = if inserts && input.lines().count() > 1 {
+                rewritten.replacen('\n', "\nZ\n", 1)
+            } else {
+                rewritten.to_owned()
+            };
             for mode in ["--streaming", "--no-streaming"] {
                 for (options, expected) in [
                     (&["--dry-run"][..], input),
-                    (&["--force", "--no-backup"][..], rewritten),
+                    (&["--force", "--no-backup"][..], rewritten.as_str()),
                 ] {
                     let file = write_file(home.path(), "input", input);
                     let result = sedx_isolated(home.path())
@@ -777,7 +784,9 @@ fn next_keeps_default_output_in_file_and_out_of_print_reports() {
                     let report = &json["files"][0];
                     assert_eq!(report["is_streaming"], mode == "--streaming");
                     assert_eq!(report["printed_lines"], serde_json::json!(prints));
-                    assert_eq!(report["summary"]["modified"], prints.len());
+                    if !inserts {
+                        assert_eq!(report["summary"]["modified"], prints.len());
+                    }
                     assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
                 }
             }
@@ -793,45 +802,57 @@ fn multiline_substitution_reports_added_lines_and_preserves_print_snapshot() {
         (r"s/aaa/X\n\n/p", "X", &["", ""][..]),
         (r"s/aaa/&\nY/p", "aaa", &["Y"][..]),
     ] {
-        let snapshot = format!("{first}\n{}", added.join("\n"));
-        let rewritten = format!("{snapshot}\n");
-        let modified = usize::from(first != "aaa");
-        for mode in ["--streaming", "--no-streaming"] {
-            for (options, expected) in [
-                (&["--dry-run"][..], "aaa\n"),
-                (&["--force", "--no-backup"][..], rewritten.as_str()),
-            ] {
-                let file = write_file(home.path(), "input", "aaa\n");
-                let result = sedx_isolated(home.path())
-                    .args([mode, "-E", "--json"])
-                    .args(options)
-                    .arg(script)
-                    .arg(&file)
-                    .assert()
-                    .success();
-                let json: serde_json::Value =
-                    serde_json::from_slice(&result.get_output().stdout).unwrap();
-                let report = &json["files"][0];
-                assert_eq!(report["is_streaming"], mode == "--streaming");
-                assert_eq!(report["printed_lines"], serde_json::json!([snapshot]));
-                assert_eq!(
-                    report["summary"],
-                    serde_json::json!({
-                        "total": modified + added.len(),
-                        "modified": modified,
-                        "added": added.len(),
-                        "deleted": 0,
-                    }),
-                    "{mode} {script}"
-                );
-                let changes = report["changes"].as_array().unwrap();
-                for (index, content) in added.iter().enumerate() {
-                    let change = &changes[modified + index];
-                    assert_eq!(change["line_number"], index + 2);
-                    assert_eq!(change["change_type"], "added");
-                    assert_eq!(change["content"], *content);
+        for append in [false, true] {
+            let snapshot = format!("{first}\n{}", added.join("\n"));
+            let (script, rewritten) = if append {
+                (format!(r"{script};a\Z"), format!("{snapshot}\nZ\n"))
+            } else {
+                (script.to_owned(), format!("{snapshot}\n"))
+            };
+            let added = added
+                .iter()
+                .copied()
+                .chain(append.then_some("Z"))
+                .collect::<Vec<_>>();
+            let modified = usize::from(first != "aaa");
+            for mode in ["--streaming", "--no-streaming"] {
+                for (options, expected) in [
+                    (&["--dry-run"][..], "aaa\n"),
+                    (&["--force", "--no-backup"][..], rewritten.as_str()),
+                ] {
+                    let file = write_file(home.path(), "input", "aaa\n");
+                    let result = sedx_isolated(home.path())
+                        .args([mode, "-E", "--json"])
+                        .args(options)
+                        .arg(&script)
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    let report = &json["files"][0];
+                    assert_eq!(report["is_streaming"], mode == "--streaming");
+                    assert_eq!(report["printed_lines"], serde_json::json!([snapshot]));
+                    assert_eq!(
+                        report["summary"],
+                        serde_json::json!({
+                            "total": modified + added.len(),
+                            "modified": modified,
+                            "added": added.len(),
+                            "deleted": 0,
+                        }),
+                        "{mode} {script}"
+                    );
+                    let changes = report["changes"].as_array().unwrap();
+                    let additions = changes
+                        .iter()
+                        .filter(|change| change["change_type"] == "added");
+                    for (index, (change, content)) in additions.zip(added.iter()).enumerate() {
+                        assert_eq!(change["line_number"], index + 2, "{mode} {script}");
+                        assert_eq!(change["content"], *content, "{mode} {script}");
+                    }
+                    assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
                 }
-                assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
             }
         }
     }

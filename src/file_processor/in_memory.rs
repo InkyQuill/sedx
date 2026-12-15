@@ -86,13 +86,17 @@ pub struct CycleState {
     /// Pattern space marked for deletion (d command)
     pub deleted: bool,
 
-    /// Output from print commands (p, P) and automatic output
+    /// Ordered prints, inserted text, and automatic output
     pub output_lines: Vec<String>,
 
     /// Output from commands that print to stdout but not to the output stream (=, F)
     pub side_effects: Vec<String>,
 
-    /// Text to be inserted BEFORE the pattern space (i command)
+    /// Legacy insertion buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub inserted_before: Vec<String>,
 
     /// Text to be appended AFTER the pattern space (a, r commands)
@@ -166,6 +170,7 @@ impl RangeMatch {
 #[derive(Clone, Copy)]
 enum CycleOutput {
     Default,
+    Insert,
     Print,
     PrintFirstLine,
 }
@@ -444,7 +449,6 @@ impl FileProcessor {
             state.line_num += 1;
             state.substitution_made = false;
             state.deleted = false;
-            state.inserted_before.clear();
             state.appended_after.clear();
             state.output_lines.clear();
             state.side_effects.clear();
@@ -491,9 +495,6 @@ impl FileProcessor {
                         pc = 0;
                     }
                     CycleResult::Quit(_code) => {
-                        for text in state.inserted_before.drain(..) {
-                            full_output.push(text);
-                        }
                         self.collect_cycle_output(
                             &mut state,
                             &mut output_kinds,
@@ -519,10 +520,6 @@ impl FileProcessor {
                         break 'cycles;
                     }
                 }
-            }
-
-            for text in state.inserted_before.drain(..) {
-                full_output.push(text);
             }
 
             reported_filename |= self.collect_side_effects(
@@ -589,7 +586,7 @@ impl FileProcessor {
         include_prints_in_output: bool,
     ) {
         for (text, kind) in state.output_lines.drain(..).zip(output_kinds.drain(..)) {
-            if matches!(kind, CycleOutput::Default) {
+            if matches!(kind, CycleOutput::Default | CycleOutput::Insert) {
                 full_output.push(text);
             } else if matches!(kind, CycleOutput::Print)
                 && !include_prints_in_output
@@ -814,7 +811,8 @@ impl FileProcessor {
                 ..
             } => self.apply_substitution_cycle(state, pattern, replacement, flags, output_kinds),
             Command::Insert { text, .. } => {
-                state.inserted_before.push(text.clone());
+                output_kinds.push(CycleOutput::Insert);
+                state.output_lines.push(text.clone());
                 Ok(CycleResult::Continue)
             }
             Command::Append { text, .. } => {
@@ -823,7 +821,8 @@ impl FileProcessor {
             }
             Command::Change { text, .. } => {
                 if selection == RangeMatch::End {
-                    state.inserted_before.push(text.clone());
+                    output_kinds.push(CycleOutput::Insert);
+                    state.output_lines.push(text.clone());
                 }
                 Ok(CycleResult::DeleteLine)
             }

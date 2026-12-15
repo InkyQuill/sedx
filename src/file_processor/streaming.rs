@@ -1047,7 +1047,7 @@ impl StreamProcessor {
                     .with_context(|| "Failed to write to writer")?;
             }
 
-            if collect_changes {
+            let last_reported_line = if collect_changes {
                 self.record_line_change(
                     &mut changes,
                     line_num,
@@ -1055,8 +1055,10 @@ impl StreamProcessor {
                     processed_line,
                     line_changed,
                     append_text.is_some(),
-                );
-            }
+                )
+            } else {
+                line_num
+            };
 
             if let Some(text) = &append_text {
                 if !self.no_default_output {
@@ -1065,7 +1067,7 @@ impl StreamProcessor {
                 }
                 if collect_changes {
                     changes.push(LineChange {
-                        line_number: line_num + 1,
+                        line_number: last_reported_line + 1,
                         change_type: ChangeType::Added,
                         content: text.clone(),
                         old_content: None,
@@ -1104,7 +1106,7 @@ impl StreamProcessor {
         processed_line: String,
         line_changed: bool,
         has_append: bool,
-    ) {
+    ) -> usize {
         // A pattern space built by N already spans multiple input lines.
         // For a single input line, the writer's terminator makes even an
         // empty segment after a trailing newline an added line.
@@ -1121,18 +1123,18 @@ impl StreamProcessor {
                     old_content: Some(current_original_line),
                 });
             }
-            changes.extend(
-                rest.split('\n')
-                    .enumerate()
-                    .map(|(index, content)| LineChange {
-                        line_number: line_num + index + 1,
-                        change_type: ChangeType::Added,
-                        content: content.to_owned(),
-                        old_content: None,
-                    }),
-            );
+            let mut last_line = line_num;
+            for content in rest.split('\n') {
+                last_line += 1;
+                changes.push(LineChange {
+                    line_number: last_line,
+                    change_type: ChangeType::Added,
+                    content: content.to_owned(),
+                    old_content: None,
+                });
+            }
             self.context_lines_to_read = self.context_size;
-            return;
+            return last_line;
         }
 
         let change_type = if line_changed {
@@ -1166,6 +1168,7 @@ impl StreamProcessor {
                 self.context_buffer.pop_front();
             }
         }
+        line_num
     }
 
     fn emit_explicit_print(
