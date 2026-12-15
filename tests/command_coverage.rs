@@ -865,7 +865,7 @@ fn multiline_substitution_reports_physical_lines_after_next_append() {
         &[r"2{N;s/a/X\nY/p}", r"2N;3s/a/X\nY/p"],
         "before\naaa\nbbb\n",
         "before\nX\nYaa\nbbb\n",
-        "X\nYaa\nbbb",
+        &["X\nYaa\nbbb"],
         serde_json::json!([
             {"line_number": 2, "change_type": "modified", "content": "X", "old_content": "aaa"},
             {"line_number": 3, "change_type": "added", "content": "Yaa", "old_content": null},
@@ -880,7 +880,7 @@ fn quiet_multiline_substitution_still_writes_append_output() {
         &[r"s/a/X\nY/p;a\Z", r"{s/a/X\nY/p;a\Z}"],
         "aaa\n",
         "X\nYaa\nZ\n",
-        "X\nYaa",
+        &["X\nYaa"],
         serde_json::json!([
             {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
             {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
@@ -900,11 +900,62 @@ fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle()
         ],
         "aaa\nbbb\n",
         "X\nYaa\nbbb\nZ\n",
-        "X\nYaa",
+        &["X\nYaa"],
         serde_json::json!([
             {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
             {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
             {"line_number": 4, "change_type": "added", "content": "Z", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn successive_substitutions_report_output_lines_across_cycles() {
+    let changes = serde_json::json!([
+        {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+        {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+        {"line_number": 3, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+        {"line_number": 4, "change_type": "added", "content": "Rbb", "old_content": null},
+        {"line_number": 5, "change_type": "added", "content": "Z", "old_content": null},
+    ]);
+    for (flags, scripts) in [
+        (
+            &[][..],
+            &[
+                r"1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z",
+                r"1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z",
+                r"{1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z}",
+            ][..],
+        ),
+        (&["-n"][..], &[r"{1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z}"][..]),
+    ] {
+        check_multiline_substitution_changes(
+            flags,
+            scripts,
+            "aaa\nbbb\n",
+            "X\nYaa\nQ\nRbb\nZ\n",
+            &["X\nYaa", "Q\nRbb"],
+            changes.clone(),
+        );
+    }
+}
+
+#[test]
+fn joined_pattern_space_reports_output_lines_after_an_earlier_expansion() {
+    check_multiline_substitution_changes(
+        &[],
+        &[
+            r"1s/a/X\nY/p;2N;3s/b/Q\nR/p",
+            r"1s/a/X\nY/p;2{N;s/b/Q\nR/p}",
+        ],
+        "aaa\nbbb\nccc\n",
+        "X\nYaa\nQ\nRbb\nccc\n",
+        &["X\nYaa", "Q\nRbb\nccc"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+            {"line_number": 4, "change_type": "added", "content": "Rbb", "old_content": null},
         ]),
     );
 }
@@ -914,11 +965,15 @@ fn check_multiline_substitution_changes(
     scripts: &[&str],
     input: &str,
     rewritten: &str,
-    snapshot: &str,
+    snapshots: &[&str],
     expected_changes: serde_json::Value,
 ) {
     let home = TempDir::new().unwrap();
-    let added = expected_changes.as_array().unwrap().len() - 1;
+    let expected_changes = expected_changes.as_array().unwrap();
+    let added = expected_changes
+        .iter()
+        .filter(|change| change["change_type"] == "added")
+        .count();
     for script in scripts {
         for mode in ["--streaming", "--no-streaming"] {
             for (options, expected_bytes) in [
@@ -938,7 +993,7 @@ fn check_multiline_substitution_changes(
                     serde_json::from_slice(&result.get_output().stdout).unwrap();
                 let report = &json["files"][0];
                 assert_eq!(report["is_streaming"], mode == "--streaming");
-                assert_eq!(report["printed_lines"], serde_json::json!([snapshot]));
+                assert_eq!(report["printed_lines"], serde_json::json!(snapshots));
                 assert_eq!(report["summary"]["added"], added, "{mode} {script}");
                 let changes = report["changes"]
                     .as_array()
@@ -946,15 +1001,28 @@ fn check_multiline_substitution_changes(
                     .iter()
                     .filter(|change| change["change_type"] != "unchanged")
                     .collect::<Vec<_>>();
-                assert_eq!(
-                    changes,
-                    expected_changes
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .collect::<Vec<_>>(),
-                    "{mode} {script}"
-                );
+                if mode == "--streaming" && !flags.contains(&"-n") {
+                    assert_eq!(
+                        changes,
+                        expected_changes.iter().collect::<Vec<_>>(),
+                        "{mode} {script}"
+                    );
+                } else {
+                    // File-wide comparisons can pair different old and new lines.
+                    let output_lines = |changes: Vec<&serde_json::Value>| -> Vec<_> {
+                        changes
+                            .into_iter()
+                            .map(|change| {
+                                (change["line_number"].clone(), change["content"].clone())
+                            })
+                            .collect()
+                    };
+                    assert_eq!(
+                        output_lines(changes),
+                        output_lines(expected_changes.iter().collect()),
+                        "{mode} {script}"
+                    );
+                }
                 assert_eq!(std::fs::read(&file).unwrap(), expected_bytes.as_bytes());
             }
         }

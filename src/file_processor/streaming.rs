@@ -63,6 +63,11 @@ struct OutputWriter<W> {
     next_line: Option<usize>,
 }
 
+struct PatternPosition {
+    input_end: usize,
+    output_start: Option<usize>,
+}
+
 impl<W: Write> Write for OutputWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buf)?;
@@ -417,6 +422,7 @@ impl StreamProcessor {
             let mut terminate_after_line = false;
             let mut suppress_default_output = false;
             let mut change_replacement_emitted = false;
+            let mut pattern_output_line = None;
 
             'commands: for (command_index, cmd) in commands.iter().enumerate() {
                 let range_key = MixedRangeKey {
@@ -565,6 +571,7 @@ impl StreamProcessor {
                         };
                         if should_apply {
                             if !self.no_default_output {
+                                pattern_output_line = writer.next_line;
                                 writeln!(writer, "{}", processed_line)
                                     .with_context(|| "Failed to write next output line")?;
                             }
@@ -576,7 +583,10 @@ impl StreamProcessor {
                                     if collect_changes && !self.no_default_output {
                                         self.record_line_change(
                                             &mut changes,
-                                            line_num,
+                                            PatternPosition {
+                                                input_end: line_num,
+                                                output_start: pattern_output_line,
+                                            },
                                             current_original_line,
                                             processed_line,
                                             line_changed,
@@ -590,6 +600,7 @@ impl StreamProcessor {
                                     processed_line = next_line;
                                     line_changed = false;
                                     append_text = None;
+                                    pattern_output_line = None;
                                 }
                                 None => {
                                     suppress_default_output = true;
@@ -861,6 +872,7 @@ impl StreamProcessor {
                                         };
                                         if should_apply {
                                             if !self.no_default_output {
+                                                pattern_output_line = writer.next_line;
                                                 writeln!(writer, "{}", processed_line)
                                                     .with_context(
                                                         || "Failed to write next output line",
@@ -878,7 +890,10 @@ impl StreamProcessor {
                                                     if collect_changes && !self.no_default_output {
                                                         self.record_line_change(
                                                             &mut changes,
-                                                            line_num,
+                                                            PatternPosition {
+                                                                input_end: line_num,
+                                                                output_start: pattern_output_line,
+                                                            },
                                                             current_original_line,
                                                             processed_line,
                                                             line_changed,
@@ -893,6 +908,7 @@ impl StreamProcessor {
                                                     processed_line = next_line;
                                                     line_changed = false;
                                                     append_text = None;
+                                                    pattern_output_line = None;
                                                 }
                                                 None => {
                                                     suppress_default_output = true;
@@ -1145,6 +1161,7 @@ impl StreamProcessor {
             }
 
             if !self.no_default_output && !suppress_default_output {
+                pattern_output_line = writer.next_line;
                 writeln!(writer, "{}", processed_line)
                     .with_context(|| "Failed to write to writer")?;
             }
@@ -1152,7 +1169,10 @@ impl StreamProcessor {
             if collect_changes {
                 self.record_line_change(
                     &mut changes,
-                    line_num,
+                    PatternPosition {
+                        input_end: line_num,
+                        output_start: pattern_output_line,
+                    },
                     current_original_line,
                     processed_line,
                     line_changed,
@@ -1199,7 +1219,7 @@ impl StreamProcessor {
     fn record_line_change(
         &mut self,
         changes: &mut Vec<LineChange>,
-        line_num: usize,
+        position: PatternPosition,
         current_original_line: String,
         processed_line: String,
         line_changed: bool,
@@ -1209,7 +1229,8 @@ impl StreamProcessor {
             && (processed_line.contains('\n') || current_original_line.contains('\n'))
         {
             // N advances the input address to the last line of the pattern space.
-            let first_line = line_num + 1 - current_original_line.split('\n').count();
+            let input_start = position.input_end + 1 - current_original_line.split('\n').count();
+            let output_start = position.output_start.unwrap_or(input_start);
             self.flush_buffer_to_changes(changes);
             // Compare the same physical lines that the writer emits, including
             // an empty last line when the pattern space ends in a newline.
@@ -1217,7 +1238,12 @@ impl StreamProcessor {
             let new_text = processed_line + "\n";
             changes.extend(diff_line_changes(&old_text, &new_text).into_iter().map(
                 |mut change| {
-                    change.line_number += first_line - 1;
+                    let start = if change.change_type == ChangeType::Deleted {
+                        input_start
+                    } else {
+                        output_start
+                    };
+                    change.line_number += start - 1;
                     change
                 },
             ));
@@ -1225,6 +1251,7 @@ impl StreamProcessor {
             return;
         }
 
+        let line_num = position.output_start.unwrap_or(position.input_end);
         let change_type = if line_changed {
             ChangeType::Modified
         } else {
