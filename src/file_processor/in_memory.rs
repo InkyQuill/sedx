@@ -1,7 +1,7 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, PatternEdit, SelectedPrefix,
-    SubstitutionEngine, contains_input_read, diff_line_changes, matches_address,
+    SubstitutionEngine, contains_input_read, diff_line_changes, matches_address, negated_step_end,
     original_line_text, output_line_text, rewrite_diff_input, source_line_content,
     tracks_quiet_selection,
 };
@@ -178,7 +178,7 @@ impl RangeMatch {
 enum CycleOutput {
     Default,
     Insert,
-    Change,
+    Change { report_source: bool },
     Print(usize),
     LineNumber,
     Filename,
@@ -216,6 +216,7 @@ fn record_selected_patterns(
         let output_start = output;
         let mut prefixes = Vec::new();
         let mut replacement = None;
+        let mut report_replacement_source = false;
         for (line, kind) in lines[event_start..event_end]
             .iter()
             .zip(&kinds[event_start..event_end])
@@ -229,8 +230,9 @@ fn record_selected_patterns(
                     output_start: output,
                     input_count: count.min(read_end - input_start),
                 });
-            } else if matches!(kind, CycleOutput::Change) {
+            } else if let CycleOutput::Change { report_source } = *kind {
                 replacement = Some(output);
+                report_replacement_source = report_source;
             }
             output += count;
         }
@@ -238,6 +240,7 @@ fn record_selected_patterns(
             input: input_start..input_end,
             output: output_start..output,
             replacement,
+            report_replacement_source,
             selection: Some(prefixes),
         });
         event_start = event_end;
@@ -271,6 +274,7 @@ fn diff_around_pattern_edits(
         input: original.len()..original.len(),
         output: rewritten.len()..rewritten.len(),
         replacement: None,
+        report_replacement_source: false,
         selection: None,
     };
     for edit in edits.iter().chain(std::iter::once(&end)) {
@@ -303,7 +307,11 @@ fn diff_around_pattern_edits(
                 |line| original_line_text(line.as_bytes()),
                 |line| output_line_text(line.as_bytes()),
             ));
-        } else if old.iter().map(String::as_str).ne(new.iter().copied()) {
+        } else if old.iter().map(String::as_str).ne(new.iter().copied())
+            || edit.report_replacement_source
+                && edit.input.end == original.len()
+                && !content.ends_with('\n')
+        {
             changes.extend(edit.changes(
                 old.iter().cloned(),
                 new.iter().map(|line| (*line).to_owned()),
@@ -605,7 +613,13 @@ impl FileProcessor {
                 false
             };
 
-            let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change));
+            let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change { .. }));
+            let report_replacement_source = matches!(
+                output_kinds.last(),
+                Some(CycleOutput::Change {
+                    report_source: true
+                })
+            );
             let prefix_lines = state.output_lines[..ranges.output_start]
                 .iter()
                 .zip(&output_kinds)
@@ -645,6 +659,7 @@ impl FileProcessor {
                         input: start..start,
                         output: output..output,
                         replacement: None,
+                        report_replacement_source: false,
                         selection: None,
                     });
                 }
@@ -659,6 +674,7 @@ impl FileProcessor {
                         output: output_count + prefix_lines..pattern_output_end,
                         replacement: replaces_pattern
                             .then(|| pattern_output_end - replacement_lines),
+                        report_replacement_source,
                         selection: None,
                     });
                 }
@@ -673,6 +689,7 @@ impl FileProcessor {
                         input: state.line_num..state.line_num,
                         output: output_count..output_count,
                         replacement: None,
+                        report_replacement_source: false,
                         selection: None,
                     });
                 }
@@ -702,7 +719,7 @@ impl FileProcessor {
     fn writes_cycle_output(&self, kind: CycleOutput, stdin: bool) -> bool {
         matches!(
             kind,
-            CycleOutput::Default | CycleOutput::Insert | CycleOutput::Change
+            CycleOutput::Default | CycleOutput::Insert | CycleOutput::Change { .. }
         ) || stdin
             || matches!(kind, CycleOutput::Print(_)) && self.no_default_output
     }
@@ -717,7 +734,7 @@ impl FileProcessor {
         let mut reported_filename = false;
         for (text, kind) in state.output_lines.drain(..).zip(output_kinds.drain(..)) {
             match kind {
-                CycleOutput::Default | CycleOutput::Insert | CycleOutput::Change => {
+                CycleOutput::Default | CycleOutput::Insert | CycleOutput::Change { .. } => {
                     full_output.push(text)
                 }
                 _ => {
@@ -958,10 +975,12 @@ impl FileProcessor {
                 state.appended_after.push(text.clone());
                 Ok(CycleResult::Continue)
             }
-            Command::Change { text, .. } => {
+            Command::Change { text, range } => {
                 ranges.discards_pattern = true;
                 if selection == RangeMatch::End {
-                    output_kinds.push(CycleOutput::Change);
+                    output_kinds.push(CycleOutput::Change {
+                        report_source: negated_step_end(range).is_some(),
+                    });
                     state.output_lines.push(text.clone());
                 }
                 Ok(CycleResult::DeleteLine)

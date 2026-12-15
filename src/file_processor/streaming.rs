@@ -3,8 +3,8 @@ use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, PatternEdit,
     PatternRangeState, SelectedPrefix, SubstitutionEngine, contains_input_read, deleted_line,
-    diff_line_changes, matches_address, original_line_text, output_line_text, rewrite_diff_input,
-    source_line_content, tracks_quiet_selection,
+    diff_line_changes, matches_address, negated_step_end, original_line_text, output_line_text,
+    rewrite_diff_input, source_line_content, tracks_quiet_selection,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -108,6 +108,7 @@ fn record_selected_pattern(
     input: std::ops::Range<usize>,
     output_start: Option<usize>,
     replacement: Option<usize>,
+    report_replacement_source: bool,
 ) -> Result<()> {
     if let (Some(spool), Some(start), Some(end), Some(prefixes)) = (
         spool,
@@ -121,6 +122,7 @@ fn record_selected_pattern(
                 input,
                 output: start - 1..end - 1,
                 replacement: replacement.map(|line| line - 1),
+                report_replacement_source,
                 selection: Some(std::mem::take(prefixes)),
             },
         )?;
@@ -550,6 +552,7 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement = None;
             let mut replacement_position = None;
+            let mut report_replacement_source = false;
             let mut pattern_output_line = None;
 
             let mut next_index = 0;
@@ -646,17 +649,7 @@ impl StreamProcessor {
                         appended_after.push(text.as_str());
                     }
                     Command::Change { text, range } => {
-                        let negated_step_end = match range {
-                            (Address::Step { .. }, Address::Negated(end))
-                                if matches!(
-                                    end.as_ref(),
-                                    Address::LineNumber(_) | Address::LastLine
-                                ) =>
-                            {
-                                Some(end.as_ref())
-                            }
-                            _ => None,
-                        };
+                        let negated_step_end = negated_step_end(range);
                         let should_apply = if let Some(end) = negated_step_end {
                             !self.step_start_range_contains(
                                 &range.0,
@@ -675,6 +668,7 @@ impl StreamProcessor {
                                 stepped_changes,
                             ) {
                                 replacement_position = writer.next_line;
+                                report_replacement_source = negated_step_end.is_some();
                                 let replacement_line = writer.report_line();
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
@@ -737,6 +731,7 @@ impl StreamProcessor {
                                         input_start..line_num,
                                         output_start,
                                         None,
+                                        false,
                                     )?;
                                     input_start = line_num;
                                     line_num += 1;
@@ -943,6 +938,7 @@ impl StreamProcessor {
                             input: input_start - 1..line_num,
                             output: start - 1..end - 1,
                             replacement: replacement_position.map(|line| line - 1),
+                            report_replacement_source,
                             selection: None,
                         },
                     )?;
@@ -952,22 +948,18 @@ impl StreamProcessor {
                     let originals = current_original_line.split('\n');
                     if let Some((output_line, replacement, stepped)) = change_replacement {
                         let new = replacement.split('\n');
-                        if originals.clone().ne(new.clone()) {
+                        if originals.clone().ne(new.clone())
+                            || report_replacement_source && !original_bytes.ends_with('\n')
+                        {
                             let edit = PatternEdit {
                                 input: input_start - 1..line_num,
                                 output: output_line - 1..output_line - 1 + new.clone().count(),
                                 replacement: Some(output_line - 1),
+                                report_replacement_source: stepped,
                                 selection: None,
                             };
                             changes.extend(
-                                edit.changes(originals.map(str::to_owned), new.map(str::to_owned))
-                                    .map(|mut change| {
-                                        // Keep the closing input address used by stepped ranges.
-                                        if stepped && change.change_type == ChangeType::Modified {
-                                            change.line_number = input_start;
-                                        }
-                                        change
-                                    }),
+                                edit.changes(originals.map(str::to_owned), new.map(str::to_owned)),
                             );
                         }
                     } else {
@@ -1008,6 +1000,7 @@ impl StreamProcessor {
                     input_start..line_num,
                     output_start,
                     replacement_position,
+                    report_replacement_source,
                 )?;
             }
             write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
@@ -1022,6 +1015,7 @@ impl StreamProcessor {
                             input: line_num..line_num,
                             output: output - 1..output - 1,
                             replacement: None,
+                            report_replacement_source: false,
                             selection: None,
                         },
                     )?;

@@ -88,6 +88,117 @@ fn negated_step_start_change_matches_gnu_sed() {
 }
 
 #[test]
+fn negated_step_change_previews_preserve_source_lines_and_final_lf() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let five = "1\n2\n3\n4\n5\n";
+    let six = "1\n2\n3\n4\n5\n6\n";
+    let eight = "1\n2\n3\n4\n5\n6\n7\n8\n";
+
+    // Expected output bytes from GNU sed 4.10 under LC_ALL=C.
+    for (script, input, quiet, expected, modified, deleted) in [
+        (
+            r"1~2,4!c\X",
+            six,
+            false,
+            "1\n2\n3\n4\n5\nX\n",
+            &[6][..],
+            &[][..],
+        ),
+        (r"1~2,$!c\X", six, false, six, &[], &[]),
+        (r"1~2,4!c\X", six, true, "X\n", &[6], &[1, 2, 3, 4, 5]),
+        (
+            "4!{ { 1~2,4!c\\X\n} }",
+            five,
+            true,
+            "X\n",
+            &[5],
+            &[1, 2, 3, 4],
+        ),
+        (
+            "4d; { { 1~2,4!c\\X\n} }",
+            eight,
+            false,
+            "1\n2\n3\nX\nX\n7\nX\n",
+            &[5, 6, 8],
+            &[4],
+        ),
+        (r"2~2,$!c\X", "X", false, "X\n", &[1], &[]),
+        (r"2~2,4!c\X", "X", false, "X\n", &[1], &[]),
+        ("{ { 2~2,$!c\\X\n} }", "X", true, "X\n", &[1], &[]),
+        ("{ { 2~2,4!c\\X\n} }", "X", false, "X\n", &[1], &[]),
+        (r"2~2,$!c\X", "X\n", false, "X\n", &[], &[]),
+        (r"2~2,4!c\X", "X\n", true, "X\n", &[], &[]),
+    ] {
+        for dialect in ["-B", "-E"] {
+            let options = quiet.then_some("-n");
+            sedx_isolated(dir)
+                .env("LC_ALL", "C")
+                .arg(dialect)
+                .args(options)
+                .arg(script)
+                .write_stdin(input)
+                .assert()
+                .success()
+                .stdout(expected)
+                .stderr("");
+
+            for mode in ["--streaming", "--no-streaming"] {
+                let file = write_file(dir, "step-change.txt", input);
+                let preview = sedx_isolated(dir)
+                    .env("LC_ALL", "C")
+                    .args([dialect, mode, "--dry-run", "--json"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stderr("");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&preview.get_output().stdout).unwrap();
+                let mut found_modified = Vec::new();
+                let mut found_deleted = Vec::new();
+                for change in json["files"][0]["changes"].as_array().unwrap() {
+                    let number = change["line_number"].as_u64().unwrap() as usize;
+                    let original = input.lines().nth(number - 1).unwrap();
+                    match change["change_type"].as_str().unwrap() {
+                        "modified" => {
+                            assert_eq!(change["old_content"], original, "{mode} {script}");
+                            assert_eq!(change["content"], "X", "{mode} {script}");
+                            found_modified.push(number);
+                        }
+                        "deleted" => {
+                            assert_eq!(change["content"], original, "{mode} {script}");
+                            found_deleted.push(number);
+                        }
+                        "unchanged" => {}
+                        kind => panic!("unexpected {kind} in {mode} {script}"),
+                    }
+                }
+                assert_eq!(found_modified, modified, "{mode} {script}");
+                assert_eq!(found_deleted, deleted, "{mode} {script}");
+                assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+
+                sedx_isolated(dir)
+                    .env("LC_ALL", "C")
+                    .args([dialect, mode, "--force", "--no-backup"])
+                    .args(options)
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success()
+                    .stderr("");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    expected.as_bytes(),
+                    "{mode} {script}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn no_streaming_pattern_range_delete_removes_middle_lines() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

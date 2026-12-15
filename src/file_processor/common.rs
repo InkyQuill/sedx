@@ -218,6 +218,7 @@ pub(super) struct PatternEdit {
     pub input: std::ops::Range<usize>,
     pub output: std::ops::Range<usize>,
     pub replacement: Option<usize>,
+    pub report_replacement_source: bool,
     pub selection: Option<Vec<SelectedPrefix>>,
 }
 
@@ -261,7 +262,15 @@ impl PatternEdit {
                 None => ChangeType::Added,
             };
             changes.push(LineChange {
-                line_number: self.output.start + index + 1,
+                line_number: match source {
+                    Some(source)
+                        if self.report_replacement_source
+                            && self.replacement == Some(self.output.start + index) =>
+                    {
+                        self.input.start + source + 1
+                    }
+                    _ => self.output.start + index + 1,
+                },
                 old_content: previous
                     .filter(|_| change_type == ChangeType::Modified)
                     .map(&old_text),
@@ -291,7 +300,11 @@ impl PatternEdit {
             .map(|(index, content)| {
                 let replaced = self.replacement == Some(index);
                 LineChange {
-                    line_number: index + 1,
+                    line_number: if replaced && self.report_replacement_source {
+                        self.input.start + 1
+                    } else {
+                        index + 1
+                    },
                     change_type: if replaced {
                         ChangeType::Modified
                     } else {
@@ -308,6 +321,17 @@ impl PatternEdit {
                 .zip(old)
                 .map(|(index, line)| deleted_line(index + 1, line)),
         )
+    }
+}
+
+pub(super) fn negated_step_end(range: &(Address, Address)) -> Option<&Address> {
+    match range {
+        (Address::Step { .. }, Address::Negated(end))
+            if matches!(end.as_ref(), Address::LineNumber(_) | Address::LastLine) =>
+        {
+            Some(end)
+        }
+        _ => None,
     }
 }
 
