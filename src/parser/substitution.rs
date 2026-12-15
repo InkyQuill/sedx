@@ -52,23 +52,22 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
             let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
                 if matches!(delimiter, ';' | '}') {
-                    return false;
+                    // A boundary character can itself open a substitution.
+                    return substitution_fields(fields).is_ok();
                 }
                 let end = super::find_unescaped(fields, |ch| matches!(ch, ';' | '}'))
                     .unwrap_or(fields.len());
                 let field_prefix = &fields[..end];
-                // Preserve ambiguous legacy suffixes such as "sg" and "2s".
-                // Anything beyond flags and trailing whitespace makes this a
-                // second command, even when its pattern is still open.
+                // Resolve ambiguous legacy suffixes such as "sg" before looking
+                // at the next command. A non-flag or a second delimiter before
+                // the boundary marks a joined substitution, even if incomplete.
                 !field_prefix.trim_end().chars().all(is_substitution_flag)
                     || super::find_unescaped(&field_prefix[delimiter.len_utf8()..], |ch| {
                         ch == delimiter
                     })
                     .is_some()
             });
-            // A complete second substitution can contain command boundaries
-            // within its fields or use one as its delimiter.
-            has_explicit_address || starts_substitution || substitution_fields(fields).is_ok()
+            has_explicit_address || starts_substitution
         }
         Some((_, '}')) | None => false,
         Some(_) => true,

@@ -634,6 +634,36 @@ fn substitution_requires_a_separator_before_the_next_command() {
 }
 
 #[test]
+fn legacy_substitution_suffix_stops_at_the_command_boundary() {
+    let home = TempDir::new().unwrap();
+    for (script, expected) in [
+        ("s/foo/bar/sg;s/g/g/", "bar\n"),
+        ("{s/foo/bar/sg;s/g/g/}", "bar\n"),
+        ("{s/foo/bar/sg};s/g/g/", "bar\n"),
+        ("{{s/foo/bar/sg;s/bar/egg/}}", "egg\n"),
+    ] {
+        common::sedx_isolated(home.path())
+            .args(["-e", script])
+            .write_stdin("foo\n")
+            .assert()
+            .success()
+            .stdout(expected)
+            .stderr(predicate::str::is_empty());
+
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            common::sedx_isolated(home.path())
+                .args([mode, "-e", script])
+                .arg(&path)
+                .assert()
+                .success()
+                .stderr(predicate::str::is_empty());
+            assert_eq!(common::read_file(&path), expected, "{mode}: {script}");
+        }
+    }
+}
+
+#[test]
 fn whitespace_address_delimiters_survive_command_dispatch() {
     use sedx::parser::{address, commands, io};
 

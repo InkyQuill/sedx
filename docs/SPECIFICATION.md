@@ -55,6 +55,8 @@ Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the nex
 
 Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
 
+For compatibility, the legacy suffix `sg` is accepted before a command or group boundary. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions.
+
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
 In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
