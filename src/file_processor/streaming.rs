@@ -1,8 +1,8 @@
 use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, Origins,
-    PatternEdit, PatternRangeState, Record, SelectedPrefix, SubstitutionEngine,
+    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, MixedRangeKey, MixedRangeState,
+    Origins, PatternEdit, PatternRangeState, Record, SelectedPrefix, SubstitutionEngine,
     contains_input_read, deleted_line, matches_address, negated_step_end, original_line_text,
     output_line_text, source_line_content, write_record,
 };
@@ -288,7 +288,8 @@ pub struct StreamProcessor {
     print_line_to_stdout: bool,
     collect_changes: bool,
     preserve_filename_only_input: bool,
-    quit_added_lf: bool,
+    effects: FileEffects,
+    preview_selection: bool,
     pattern_edits: Option<BufWriter<File>>,
     change_records: Option<BufWriter<File>>,
 }
@@ -313,7 +314,8 @@ impl StreamProcessor {
             print_line_to_stdout: true,
             collect_changes: true,
             preserve_filename_only_input: false,
-            quit_added_lf: false,
+            effects: FileEffects::default(),
+            preview_selection: false,
             pattern_edits: None,
             change_records: None,
         }
@@ -410,6 +412,12 @@ impl StreamProcessor {
         ))
     }
 
+    #[allow(dead_code, reason = "only the CLI reports read-only selections")]
+    pub(crate) fn with_read_only_selection_preview(mut self) -> Self {
+        self.preview_selection = true;
+        self
+    }
+
     fn compare_file_rewrite(
         &mut self,
         path: &Path,
@@ -434,10 +442,14 @@ impl StreamProcessor {
         let edits = self.pattern_edits.take();
         let changes = self.change_records.take();
         let mut diff = result?;
-        if self.preserve_filename_only_input
-            && !contains_input_read(&self.commands)
-            && rewritten.as_file().metadata()?.len() == 0
+        if self
+            .effects
+            .preserves_input(self.no_default_output, self.preview_selection)
+            || self.preserve_filename_only_input
+                && !contains_input_read(&self.commands)
+                && rewritten.as_file().metadata()?.len() == 0
         {
+            diff.changes.clear();
             return Ok((diff, false));
         }
         reader.rewind()?;
@@ -497,7 +509,14 @@ impl StreamProcessor {
             self.process_reader_to_writer(&mut reader, writer, &source_name)
         }?;
 
-        let quit_flush = self.quit_added_lf && !self.no_default_output;
+        if self
+            .effects
+            .preserves_input(self.no_default_output, self.preview_selection)
+        {
+            diff.changes.clear();
+            return Ok((diff, false));
+        }
+        let quit_flush = self.effects.quit_added_lf && !self.no_default_output;
         if (quit_flush || !self.dry_run)
             && !(self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
         {
@@ -519,7 +538,7 @@ impl StreamProcessor {
         input: &mut (impl BufRead + Seek),
         output: &mut BufReader<File>,
     ) -> io::Result<bool> {
-        if self.quit_added_lf && !self.no_default_output {
+        if self.effects.quit_added_lf && !self.no_default_output {
             // Compare without the stdout-only flush. If other bytes changed,
             // the complete output (including the LF) is the rewrite.
             let len = output.get_ref().metadata()?.len();
@@ -618,7 +637,7 @@ impl StreamProcessor {
         stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
-        self.quit_added_lf = false;
+        self.effects = FileEffects::default();
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
         let mut negated_step_changes = HashMap::new();
@@ -754,6 +773,7 @@ impl StreamProcessor {
                     Command::Insert { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
+                        self.effects.edited = true;
                         writer
                             .emit_added(text, &mut changes)
                             .context("Failed to write inserted text")?;
@@ -761,6 +781,7 @@ impl StreamProcessor {
                     Command::Append { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
+                        self.effects.edited = true;
                         appended_after.push(text.as_str());
                     }
                     Command::Change { text, range } => {
@@ -848,6 +869,8 @@ impl StreamProcessor {
                             )?,
                         };
                         if should_apply {
+                            self.effects.edited |= processed_line != current_original_line
+                                || original_bytes.ends_with('\n') != pattern_terminated;
                             if !self.no_default_output {
                                 pattern_output_line = writer.next_line;
                                 writer
@@ -979,6 +1002,7 @@ impl StreamProcessor {
                             self.address_matches_current(address, &processed_line)
                         });
                         if should_apply {
+                            self.effects.metadata = true;
                             let line_number = self.current_line.to_string();
                             self.record_print(&mut printed_lines, &line_number);
                         }
@@ -988,6 +1012,7 @@ impl StreamProcessor {
                             self.address_matches_current(address, &processed_line)
                         });
                         if should_apply {
+                            self.effects.metadata = true;
                             reported_filename = true;
                             self.record_print(&mut printed_lines, source_name);
                         }
@@ -1090,6 +1115,10 @@ impl StreamProcessor {
                 }
             }
 
+            self.effects.quit |= should_quit_after_line;
+            self.effects.edited |= (skip_line && !should_quit_after_line)
+                || processed_line != current_original_line
+                || original_bytes.ends_with('\n') != pattern_terminated;
             unchanged_cycles &= !skip_line
                 && current_original_line == processed_line
                 && original_bytes.ends_with('\n') == pattern_terminated
@@ -1148,7 +1177,8 @@ impl StreamProcessor {
                 let has_append = !appended_after.is_empty();
                 let terminated = pattern_terminated || flush_on_quit;
                 if !self.no_default_output && !suppress_default_output {
-                    self.quit_added_lf = flush_on_quit && !pattern_terminated && !has_append;
+                    self.effects.quit_added_lf =
+                        flush_on_quit && !pattern_terminated && !has_append;
                     pattern_output_line = writer.next_line;
                     writer
                         .emit(&processed_line, terminated)
@@ -1189,7 +1219,7 @@ impl StreamProcessor {
                 if flush_on_quit && writer.pending_lf {
                     writer.inner.write_all(b"\n")?;
                     writer.pending_lf = false;
-                    self.quit_added_lf = true;
+                    self.effects.quit_added_lf = true;
                 }
                 if track_edits
                     && let (Some(edits), Some(output)) = (&mut self.pattern_edits, writer.next_line)
@@ -1205,7 +1235,11 @@ impl StreamProcessor {
                         },
                     )?;
                 }
-                if collect_changes {
+                if collect_changes
+                    && !self
+                        .effects
+                        .preserves_input(self.no_default_output, self.preview_selection)
+                {
                     self.flush_buffer_to_changes(&mut changes);
                     for remaining in lines.by_ref() {
                         let original = remaining
@@ -1331,12 +1365,13 @@ impl StreamProcessor {
     }
 
     fn emit_explicit_print(
-        &self,
+        &mut self,
         writer: &mut OutputWriter<impl Write>,
         printed_lines: &mut Option<Vec<String>>,
         record: Record<&str>,
         origins: &Origins,
     ) -> Result<()> {
+        self.effects.selected = true;
         if self.no_default_output {
             if let (Some(prefixes), Some(output)) =
                 (&mut writer.selected_prefixes, writer.next_line)

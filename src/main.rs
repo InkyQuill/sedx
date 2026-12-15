@@ -178,14 +178,13 @@ fn execute_command(
     path_policy::validate_script(&commands)?;
     let can_rewrite =
         commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
-    // Quiet previews also report the selected output. In ordinary file mode,
-    // output from a read-only script does not describe edits to the file.
-    let report_changes = can_rewrite || quiet;
     let has_quit = contains_quit(&commands);
-    let quiet_read_preview = quiet
-        && json
+    // Retain the selection preview for quiet input-control scripts. Other
+    // read-only scripts report only what they explicitly print.
+    let preview_selection = quiet
         && !can_rewrite
         && (has_quit || file_processor::common::contains_input_read(&commands));
+    let report_changes = can_rewrite || preview_selection;
     let supports_streaming = can_use_streaming(&commands);
 
     let mut seen = HashSet::new();
@@ -244,6 +243,7 @@ fn execute_command(
                         commands.clone(),
                         regex_flavor,
                     )
+                    .with_no_default_output(quiet)
                     .with_print_line_to_stdout(false)
                     .without_changes()
                     .process_reader_to_writer(
@@ -252,8 +252,12 @@ fn execute_command(
                         &file_path.to_string_lossy(),
                     )?
                 } else {
-                    file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor)
-                        .preview_file_rewrite(file_path, Some(&mut writer))?
+                    let mut fp = file_processor::FileProcessor::with_regex_flavor(
+                        commands.clone(),
+                        regex_flavor,
+                    );
+                    fp.set_no_default_output(quiet);
+                    fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
                 };
                 writer.flush()?;
@@ -311,7 +315,8 @@ fn execute_command(
                     diff.changes.extend(text_changes);
                     Ok((diff, changed, json_changes))
                 })()
-            } else if quiet_read_preview {
+            } else if json {
+                let mut sp = sp.with_read_only_selection_preview();
                 (|| {
                     let mut changes = JsonChanges::new()?;
                     let (diff, _) =
@@ -320,7 +325,8 @@ fn execute_command(
                     Ok((diff, false, Some(changes)))
                 })()
             } else {
-                sp.process_streaming_forced(file_path)
+                sp.with_read_only_selection_preview()
+                    .process_streaming_forced(file_path)
                     .map(|diff| (diff, false, None))
             }
         } else {
@@ -328,7 +334,7 @@ fn execute_command(
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
-            fp.preview_file_rewrite(file_path, None)
+            fp.preview_file_rewrite(file_path, None, preview_selection)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);
                     let changed = rewrite.is_some();

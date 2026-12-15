@@ -411,6 +411,24 @@ pub(super) fn negated_step_end(range: &(Address, Address)) -> Option<&Address> {
     }
 }
 
+/// File-writing effects observed during execution, independent of stdout.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileEffects {
+    pub edited: bool,
+    pub selected: bool,
+    pub metadata: bool,
+    pub quit: bool,
+    pub quit_added_lf: bool,
+}
+
+impl FileEffects {
+    pub fn preserves_input(self, quiet: bool, preview_selection: bool) -> bool {
+        !self.edited
+            && !(quiet && self.selected)
+            && ((quiet && self.metadata) || (self.quit && !preview_selection))
+    }
+}
+
 /// A record in LF mode. A carriage return is ordinary payload.
 #[derive(Clone, Copy)]
 pub(super) struct Record<T> {

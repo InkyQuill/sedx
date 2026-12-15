@@ -854,7 +854,7 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
     // file mode q only stops execution, so there is no file change to report.
     for mode in ["--streaming", "--no-streaming"] {
         for dialect in ["-B", "-E"] {
-            for input in ["a", "a\r", "a\n", "a\r\n", "a\nb"] {
+            for input in ["a", "a\r", "a\n", "a\r\n", "a\nb", "a\r\nb"] {
                 for (script, printed, read_only) in [
                     ("q", vec![], true),
                     ("1{q;}", vec![], true),
@@ -863,6 +863,9 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                     ("q;s/a/A/", vec![], false),
                     ("s/z/Z/;q", vec![], false),
                     ("s/a/a/;q", vec![], false),
+                    ("s/a/A/;s/A/a/;q", vec![], false),
+                    ("h;q", vec![], false),
+                    ("Q;d", vec![], false),
                     ("1{q;};1d", vec![], false),
                     (
                         "=;p;q;1d",
@@ -870,9 +873,6 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                         false,
                     ),
                 ] {
-                    if !read_only && input == "a\nb" {
-                        continue;
-                    }
                     let dir = tempdir().unwrap();
                     if !read_only && printed.is_empty() {
                         let stdout = contract_command_with_input(
@@ -883,7 +883,11 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                         .stdout;
                         assert_eq!(
                             stdout,
-                            format!("{}\n", input.trim_end_matches('\n')).as_bytes()
+                            if script.starts_with('Q') {
+                                Vec::new()
+                            } else {
+                                format!("{}\n", input.split('\n').next().unwrap()).into_bytes()
+                            }
                         );
                     }
                     for name in ["preview", "apply"] {
@@ -936,6 +940,70 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                             .stdout
                             .is_empty()
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quiet_metadata_is_separate_from_file_selection() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for (script, input, printed, selected) in [
+                ("=", "a\r", vec!["1"], None),
+                ("2=", "a\r", vec![], None),
+                ("1=", "a\r\nb", vec!["1"], None),
+                ("1{=;}", "a\r\nb", vec!["1"], None),
+                ("=;1q", "a\r\nb", vec!["1"], None),
+                ("=;2p", "a\r\nb", vec!["1", "2", "b"], Some("b")),
+            ] {
+                let dir = tempdir().unwrap();
+                let args = [mode, dialect, "-n", "--no-context", "-e", script];
+                let command = |suffix: &[&str]| {
+                    contract_command(dir.path(), &[args.as_slice(), suffix].concat()).stdout
+                };
+                for name in ["preview", "apply"] {
+                    fs::write(dir.path().join(name), input).unwrap();
+                }
+                let path = dir.path().join("apply");
+                let before = fs::metadata(&path).unwrap();
+                for suffix in [
+                    ["--dry-run", "--json", "preview"].as_slice(),
+                    &["--json", "apply"],
+                ] {
+                    let report: Value = serde_json::from_slice(&command(suffix)).unwrap();
+                    let file = &report["files"][0];
+                    assert_eq!(file["is_streaming"], mode == "--streaming");
+                    assert_eq!(file["printed_lines"], json!(printed));
+                    assert_eq!(file["summary"]["total"], usize::from(selected.is_some()));
+                    let changes = match selected {
+                        Some(_) => json!([{"line_number": 1, "change_type": "deleted",
+                            "content": "a\r", "old_content": null}]),
+                        None => json!([]),
+                    };
+                    assert_eq!(file["changes"], changes, "{mode} {script}");
+                }
+                let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
+                assert_eq!(text.contains("L1: - "), selected.is_some(), "{text:?}");
+                assert_eq!(
+                    fs::read(dir.path().join("preview")).unwrap(),
+                    input.as_bytes()
+                );
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    selected.unwrap_or(input).as_bytes()
+                );
+                let backups = contract_command(dir.path(), &["backup", "list"]).stdout;
+                assert_eq!(backups.is_empty(), selected.is_none());
+                if selected.is_none() {
+                    let after = fs::metadata(&path).unwrap();
+                    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        assert_eq!(after.ino(), before.ino());
+                    }
                 }
             }
         }

@@ -1256,7 +1256,17 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
         (
             "aa\nbb\n", "s/a/X/p;", r"1c\Z", ";n", "Z\nbb\n", "Xa\nZ\n", snapshots,
         ),
-        ("aa\nbb\n", "", "q", ";s/a/X/p", "aa\n", "", &[][..]),
+        // GNU sed emits only aa (or nothing under -n). In SedX file mode
+        // the unreachable substitution and print cannot authorize a rewrite.
+        (
+            "aa\nbb\n",
+            "",
+            "q",
+            ";s/a/X/p",
+            "aa\nbb\n",
+            "aa\nbb\n",
+            &[][..],
+        ),
         (
             "aa\nbb\n", "s/a/X/p;", "q", ";s/b/Y/p", "Xa\n", "Xa\n", snapshots,
         ),

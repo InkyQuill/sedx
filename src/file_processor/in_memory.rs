@@ -1,8 +1,8 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, Origins, PatternEdit, Record, SelectedPrefix,
-    SubstitutionEngine, contains_input_read, diff_line_changes, matches_address, negated_step_end,
-    original_line_text, output_line_text, source_line_content, write_record,
+    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit, Record,
+    SelectedPrefix, SubstitutionEngine, contains_input_read, diff_line_changes, matches_address,
+    negated_step_end, original_line_text, output_line_text, source_line_content, write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -223,6 +223,7 @@ struct CommandRanges {
     output_start: usize,
     discards_pattern: bool,
     flush_on_quit: bool,
+    effects: FileEffects,
     completed_patterns: Vec<(usize, usize, usize)>,
 }
 
@@ -383,6 +384,16 @@ pub struct FileProcessor {
     sub_engine: SubstitutionEngine,
 }
 
+fn pattern_changed(state: &CycleState, start: usize) -> bool {
+    state.pattern_terminated != state.line_iter.terminated()
+        || state
+            .pattern_space
+            .split('\n')
+            .ne(state.line_iter.lines[start..state.line_num]
+                .iter()
+                .map(String::as_str))
+}
+
 // A quit-only flush is a stdout effect when the file bytes otherwise match.
 fn preserve_file_ending(original: &str, output: &mut String, quit_added_lf: bool) {
     if quit_added_lf && output.strip_suffix('\n') == Some(original) {
@@ -442,7 +453,7 @@ impl FileProcessor {
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
-        self.preview_file_rewrite(file_path, None)
+        self.preview_file_rewrite(file_path, None, false)
             .map(|(diff, _)| diff)
     }
 
@@ -450,13 +461,14 @@ impl FileProcessor {
         &mut self,
         file_path: &Path,
         read_only_output: Option<&mut dyn Write>,
+        preview_selection: bool,
     ) -> Result<(FileDiff, Option<(String, String)>)> {
         let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
-        let (output, quit_added_lf) = self.apply_source(
+        let (output, effects) = self.apply_source(
             &content,
             Some(&filename),
             read_only_output.is_none().then_some(&mut edits),
@@ -473,10 +485,13 @@ impl FileProcessor {
             writer.write_all(new_text.as_bytes())?;
             return Ok((report, None));
         }
+        if effects.preserves_input(self.no_default_output, preview_selection) {
+            return Ok((report, None));
+        }
         preserve_file_ending(
             &content,
             &mut new_text,
-            quit_added_lf && !self.no_default_output,
+            effects.quit_added_lf && !self.no_default_output,
         );
         let diff = if content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
@@ -502,15 +517,18 @@ impl FileProcessor {
         let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
-        let (result, quit_added_lf) =
+        let (result, effects) =
             self.apply_source(&content, Some(&file_path.to_string_lossy()), None)?;
         let mut new_content = render_records(&result)?;
         preserve_file_ending(
             &content,
             &mut new_content,
-            quit_added_lf && !self.no_default_output,
+            effects.quit_added_lf && !self.no_default_output,
         );
-        if !self.dry_run && content != new_content {
+        if !self.dry_run
+            && !effects.preserves_input(self.no_default_output, false)
+            && content != new_content
+        {
             path_policy::open_output(file_path, false)?
                 .write_all(new_content.as_bytes())
                 .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
@@ -537,7 +555,7 @@ impl FileProcessor {
         content: &str,
         filename: Option<&str>,
         edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<(Vec<Record<String>>, bool)> {
+    ) -> Result<(Vec<Record<String>>, FileEffects)> {
         let (lines, endings) = content
             .split_inclusive('\n')
             .map(Record::from_source)
@@ -559,7 +577,7 @@ impl FileProcessor {
         lines: LineIterator,
         filename: Option<&str>,
         mut edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<(Vec<Record<String>>, bool)> {
+    ) -> Result<(Vec<Record<String>>, FileEffects)> {
         path_policy::validate_script(&self.commands)?;
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
@@ -572,7 +590,6 @@ impl FileProcessor {
         state.hold_terminated = self.hold_terminated;
         let mut ranges = CommandRanges::default();
         let mut full_output = Vec::new();
-        let mut quit_added_lf = false;
         let include_prints_in_output = filename.is_none();
         // Keep the origin of each output line in command order.
         let mut output_kinds = Vec::new();
@@ -715,6 +732,19 @@ impl FileProcessor {
                     }
                 }
             }
+            ranges.effects.edited |= !state.appended_after.is_empty()
+                || output_kinds
+                    .iter()
+                    .any(|kind| matches!(kind, CycleOutput::Insert))
+                || (state.deleted && !quit)
+                || (!state.deleted && pattern_changed(&state, ranges.pattern_start));
+            ranges.effects.selected |= output_kinds
+                .iter()
+                .any(|kind| matches!(kind, CycleOutput::Print(_)));
+            ranges.effects.metadata |= output_kinds
+                .iter()
+                .any(|kind| matches!(kind, CycleOutput::LineNumber | CycleOutput::Filename));
+
             reported_filename |= self.collect_cycle_output(
                 &mut state,
                 &mut output_kinds,
@@ -816,7 +846,7 @@ impl FileProcessor {
                 if ranges.flush_on_quit
                     && let Some(last) = full_output.last_mut()
                 {
-                    quit_added_lf = !last.terminated;
+                    ranges.effects.quit_added_lf = !last.terminated;
                     last.terminated = true;
                 }
                 break;
@@ -837,9 +867,9 @@ impl FileProcessor {
             if let Some(edits) = edits {
                 edits.clear();
             }
-            return Ok((suppressed_lines, false));
+            return Ok((suppressed_lines, ranges.effects));
         }
-        Ok((full_output, quit_added_lf))
+        Ok((full_output, ranges.effects))
     }
 
     fn writes_cycle_output(&self, kind: CycleOutput, stdin: bool) -> bool {
@@ -1105,6 +1135,7 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::Append { text, .. } => {
+                ranges.effects.edited = true;
                 state.appended_after.push(text.clone());
                 Ok(CycleResult::Continue)
             }
@@ -1155,10 +1186,13 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::Quit { .. } => {
+                ranges.effects.quit = true;
                 ranges.flush_on_quit = true;
                 Ok(CycleResult::Quit(0))
             }
             Command::QuitWithoutPrint { .. } => {
+                ranges.effects.quit = true;
+                ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
                 state.deleted = true;
                 ranges.discards_pattern = true;
                 state.appended_after.clear();
@@ -1285,6 +1319,7 @@ impl FileProcessor {
         ranges: &mut CommandRanges,
         output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
+        ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
         if !self.no_default_output {
             output_kinds.push(CycleOutput::Default(
                 state.pattern_terminated,
@@ -1320,7 +1355,7 @@ impl FileProcessor {
     fn apply_next_append_cycle(
         &mut self,
         state: &mut CycleState,
-        ranges: &CommandRanges,
+        ranges: &mut CommandRanges,
         output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
         if let Some(next) = state.line_iter.read_next() {
@@ -1335,6 +1370,7 @@ impl FileProcessor {
             state.line_num += 1;
             Ok(CycleResult::Continue)
         } else {
+            ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
             if !self.no_default_output {
                 output_kinds.push(CycleOutput::Default(
                     state.pattern_terminated,
