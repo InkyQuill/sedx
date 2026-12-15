@@ -68,6 +68,15 @@ struct PatternPosition {
     output_start: Option<usize>,
 }
 
+fn change_report_line(range: &(Address, Address), input_line: usize, output_line: usize) -> usize {
+    // Range changes report their closing input line alongside the deleted input lines.
+    if range.0 == range.1 {
+        output_line
+    } else {
+        input_line
+    }
+}
+
 impl<W: Write> Write for OutputWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buf)?;
@@ -503,11 +512,12 @@ impl StreamProcessor {
                     Command::Insert { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
+                        let insertion_line = writer.next_line;
                         writeln!(writer, "{}", text)
                             .with_context(|| "Failed to write inserted line")?;
-                        if collect_changes {
+                        if let Some(line_number) = insertion_line {
                             changes.push(LineChange {
-                                line_number: line_num,
+                                line_number,
                                 change_type: ChangeType::Added,
                                 content: text.clone(),
                                 old_content: None,
@@ -532,12 +542,17 @@ impl StreamProcessor {
                                 &processed_line,
                                 stepped_changes,
                             ) {
+                                let replacement_line = writer.next_line;
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
-                                if collect_changes {
+                                if let Some(output_line) = replacement_line {
                                     changes.push(LineChange {
-                                        line_number: line_num,
+                                        line_number: change_report_line(
+                                            range,
+                                            line_num,
+                                            output_line,
+                                        ),
                                         change_type: ChangeType::Modified,
                                         content: text.clone(),
                                         old_content: Some(current_original_line.clone()),
@@ -997,11 +1012,12 @@ impl StreamProcessor {
                                         if self
                                             .address_matches_current(address, &processed_line) =>
                                     {
+                                        let insertion_line = writer.next_line;
                                         writeln!(writer, "{}", text)
                                             .with_context(|| "Failed to write inserted line")?;
-                                        if collect_changes {
+                                        if let Some(line_number) = insertion_line {
                                             changes.push(LineChange {
-                                                line_number: line_num,
+                                                line_number,
                                                 change_type: ChangeType::Added,
                                                 content: text.clone(),
                                                 old_content: None,
@@ -1027,13 +1043,18 @@ impl StreamProcessor {
                                                 &processed_line,
                                                 stepped_changes,
                                             ) {
+                                                let replacement_line = writer.next_line;
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
                                                 )?;
                                                 change_replacement_emitted = true;
-                                                if collect_changes {
+                                                if let Some(output_line) = replacement_line {
                                                     changes.push(LineChange {
-                                                        line_number: line_num,
+                                                        line_number: change_report_line(
+                                                            range,
+                                                            line_num,
+                                                            output_line,
+                                                        ),
                                                         change_type: ChangeType::Modified,
                                                         content: text.clone(),
                                                         old_content: Some(

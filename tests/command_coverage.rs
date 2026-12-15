@@ -910,6 +910,43 @@ fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle()
 }
 
 #[test]
+fn insert_reports_output_line_after_multiline_substitution() {
+    check_multiline_substitution_changes(
+        &[],
+        &[
+            r"1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z",
+            r"{1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z}",
+        ],
+        "aaa\nbbb\n",
+        "X\nYaa\nZ\nQ\nRbb\n",
+        &["X\nYaa", "Q\nRbb"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "added", "content": "Z", "old_content": null},
+            {"line_number": 4, "change_type": "modified", "content": "Q", "old_content": "bbb"},
+            {"line_number": 5, "change_type": "added", "content": "Rbb", "old_content": null},
+        ]),
+    );
+}
+
+#[test]
+fn change_reports_output_line_after_multiline_substitution() {
+    check_multiline_substitution_changes(
+        &[],
+        &[r"1s/a/X\nY/p;2c\Z", r"{1s/a/X\nY/p;2c\Z}"],
+        "aaa\nbbb\n",
+        "X\nYaa\nZ\n",
+        &["X\nYaa"],
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "Z", "old_content": "bbb"},
+        ]),
+    );
+}
+
+#[test]
 fn successive_substitutions_report_output_lines_across_cycles() {
     let changes = serde_json::json!([
         {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
