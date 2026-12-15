@@ -929,6 +929,42 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             text_change: Some("L1: ~ a\r\r"),
             prints: &[],
         },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: None,
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: None,
+            prints: &["a\r"],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r\nb\n",
+            neighbor: Some("c\r\n"),
+            expected: "a\r\nb\r\n",
+            text_change: Some("L2: ~ b\r"),
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\r\nb\n",
+            neighbor: Some("c\r\n"),
+            expected: "a\r\nb\r\n",
+            text_change: Some("L2: ~ b\r"),
+            prints: &["a\r", "b\r"],
+        },
     ];
 
     for mode in ["--streaming", "--no-streaming"] {
@@ -975,11 +1011,23 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
                                 case.script
                             );
                             assert_eq!(files[0]["printed_lines"], serde_json::json!(case.prints));
-                            if let Some(content) = case
+                            if let Some((line, content)) = case
                                 .text_change
-                                .and_then(|change| change.strip_prefix("L1: ~ "))
+                                .and_then(|change| change.split_once(": ~ "))
                             {
-                                assert_eq!(files[0]["changes"][0]["content"], content);
+                                let line: usize = line.strip_prefix('L').unwrap().parse().unwrap();
+                                let change = files[0]["changes"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|change| change["change_type"] == "modified")
+                                    .unwrap();
+                                assert_eq!(
+                                    change["line_number"], line,
+                                    "{mode} {context} {} {operation}: {stdout}",
+                                    case.script
+                                );
+                                assert_eq!(change["content"], content);
                             }
                             if neighbor.is_some() {
                                 assert_eq!(files[1]["summary"]["total"], 0);
@@ -998,6 +1046,9 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
                             {
                                 assert!(stdout.contains(change), "{stdout}");
                             }
+                            if case.original.contains("\r\nb\n") {
+                                assert!(!stdout.contains("L1: ~"), "{stdout}");
+                            }
                             if case.prints == ["X"] {
                                 assert_eq!(stdout.lines().filter(|line| *line == "X").count(), 1);
                             }
@@ -1009,9 +1060,12 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
                             stdout
                         };
                         assert_eq!(
-                            prompt_output.contains("Apply changes to 1 file(s)?"),
+                            prompt_output.contains("Apply changes to"),
                             changed && operation == "--interactive",
                         );
+                        if changed && operation == "--interactive" {
+                            assert!(prompt_output.contains("Apply changes to 1 file(s)?"));
+                        }
                         assert_eq!(
                             std::fs::read(&input).unwrap(),
                             if apply { case.expected } else { case.original }.as_bytes(),
@@ -1070,5 +1124,62 @@ fn backup_contains_only_unique_changed_inputs() {
         );
         assert_eq!(std::fs::read(input).unwrap(), b"aa\n");
         assert_eq!(std::fs::read(neighbor).unwrap(), b"bb\r\n");
+    }
+}
+
+#[test]
+fn restored_crlf_is_neither_rewritten_nor_backed_up() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for quiet in [false, true] {
+            let home = TempDir::new().unwrap();
+            let dir = home.path();
+            let input = write_file(dir, "input", "a\n");
+            let neighbor = write_file(dir, "neighbor", "b\r\n");
+            let backups = dir.join("backups");
+            File::open(&neighbor)
+                .unwrap()
+                .set_times(
+                    FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+                )
+                .unwrap();
+            let modified = neighbor.metadata().unwrap().modified().unwrap();
+            let script = if quiet { r"s/$/\r/p" } else { r"s/$/\r/" };
+
+            for change_input in [false, true] {
+                let mut command = sedx_isolated(dir);
+                command
+                    .current_dir(dir)
+                    .args([mode, "--json", "--interactive", "--backup-dir"])
+                    .arg(&backups)
+                    .args(quiet.then_some("-n"))
+                    .arg(script)
+                    .args(change_input.then_some("input"))
+                    .arg("neighbor");
+                let result = command.write_stdin("y\n").assert().success();
+                let stderr = std::str::from_utf8(&result.get_output().stderr).unwrap();
+                assert_eq!(stderr.contains("Apply changes to"), change_input);
+                assert_eq!(stderr.contains("Apply changes to 1 file(s)?"), change_input);
+                assert_eq!(std::fs::read(&neighbor).unwrap(), b"b\r\n");
+                assert_eq!(neighbor.metadata().unwrap().modified().unwrap(), modified);
+                assert_eq!(backups.exists(), change_input);
+            }
+
+            let entries: Vec<_> = std::fs::read_dir(backups).unwrap().collect();
+            assert_eq!(entries.len(), 1);
+            let operation = entries.into_iter().next().unwrap().unwrap().path();
+            let metadata: Value =
+                serde_json::from_slice(&std::fs::read(operation.join("operation.json")).unwrap())
+                    .unwrap();
+            let files = metadata["files"].as_array().unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(
+                files[0]["original_path"],
+                input.canonicalize().unwrap().to_string_lossy().as_ref()
+            );
+            assert_eq!(std::fs::read(input).unwrap(), b"a\r\n");
+        }
     }
 }

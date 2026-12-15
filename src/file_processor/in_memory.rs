@@ -1,7 +1,7 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, diff_line_changes,
-    matches_address,
+    matches_address, rewrite_diff_input, source_line_content,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -219,13 +219,14 @@ fn preserves_substitution_cycles(commands: &[Command]) -> bool {
     })
 }
 
-fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<LineChange> {
+fn diff_substitution_cycles(input: &str, rewritten: &[String]) -> Vec<LineChange> {
     let mut changes = Vec::new();
     let mut output_line = 1;
-    for (old, new) in original.iter().zip(rewritten) {
+    for (input_line, new) in input.split_inclusive('\n').zip(rewritten) {
+        let old = source_line_content(input_line);
         if new.contains('\n') {
-            let old_text = lines_as_diff_text(std::slice::from_ref(old));
             let new_text = lines_as_diff_text(std::slice::from_ref(new));
+            let old_text = rewrite_diff_input(input_line, &new_text);
             changes.extend(
                 diff_line_changes(&old_text, &new_text, true)
                     .into_iter()
@@ -236,11 +237,12 @@ fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<Li
             );
             output_line += new.split('\n').count();
         } else {
-            let (change_type, old_content) = if old == new {
-                (ChangeType::Unchanged, None)
-            } else {
-                (ChangeType::Modified, Some(old.clone()))
-            };
+            let (change_type, old_content) =
+                if old == new || input_line.strip_suffix('\n') == Some(new) {
+                    (ChangeType::Unchanged, None)
+                } else {
+                    (ChangeType::Modified, Some(old.to_owned()))
+                };
             changes.push(LineChange {
                 line_number: output_line,
                 change_type,
@@ -292,14 +294,14 @@ impl FileProcessor {
 
         let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let filename = file_path.to_string_lossy();
-        let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
+        let modified_lines = self.apply_cycles(original_lines, Some(&filename))?;
 
         let diff = if !self.no_default_output && preserves_substitution_cycles(&self.commands) {
             // These scripts emit exactly one pattern space for each input line.
-            diff_substitution_cycles(&original_lines, &modified_lines)
+            diff_substitution_cycles(&content, &modified_lines)
         } else {
-            let old_text = lines_as_diff_text(&original_lines);
             let new_text = lines_as_diff_text(&modified_lines);
+            let old_text = rewrite_diff_input(&content, &new_text);
             diff_line_changes(&old_text, &new_text, true)
         };
         let changes = diff

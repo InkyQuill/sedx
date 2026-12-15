@@ -181,6 +181,28 @@ pub struct LineChange {
     pub old_content: Option<String>,
 }
 
+pub(super) fn source_line_content(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+// Keep an input CRLF in the comparison when the script emits those exact
+// bytes. Otherwise compare against the line content the script received.
+pub(super) fn rewrite_diff_input(original: &str, rewritten: &str) -> String {
+    let mut rewritten = rewritten.split_inclusive('\n');
+    let mut baseline = String::with_capacity(original.len());
+    for line in original.split_inclusive('\n') {
+        if rewritten.next() == Some(line) {
+            baseline.push_str(line);
+        } else {
+            baseline.push_str(source_line_content(line));
+            baseline.push('\n');
+        }
+    }
+    baseline
+}
+
 pub(super) fn diff_line_changes(
     old_text: &str,
     new_text: &str,

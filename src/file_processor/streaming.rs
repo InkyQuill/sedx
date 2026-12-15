@@ -2,7 +2,8 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, diff_line_changes, matches_address,
+    PatternRangeState, SubstitutionEngine, diff_line_changes, matches_address, rewrite_diff_input,
+    source_line_content,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -63,9 +64,19 @@ struct OutputWriter<W> {
     next_line: Option<usize>,
 }
 
-struct PatternPosition {
+struct PatternPosition<'a> {
+    original_bytes: &'a str,
     input_end: usize,
     output_start: Option<usize>,
+}
+
+fn read_source_line(reader: &mut impl BufRead) -> Option<io::Result<String>> {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => None,
+        Ok(_) => Some(Ok(line)),
+        Err(error) => Some(Err(error)),
+    }
 }
 
 fn change_report_line(range: &(Address, Address), input_line: usize, output_line: usize) -> usize {
@@ -427,7 +438,7 @@ impl StreamProcessor {
 
     fn process_stream<R: BufRead, W: Write>(
         &mut self,
-        reader: R,
+        mut reader: R,
         writer: W,
         source_name: &str,
         collect_changes: bool,
@@ -455,20 +466,20 @@ impl StreamProcessor {
             })
             .collect();
 
-        let mut lines = reader.lines().peekable();
+        let mut lines = std::iter::from_fn(|| read_source_line(&mut reader)).peekable();
         let mut reported_filename = false;
         let mut unchanged_cycles = true;
 
         'outer: while let Some(line_result) = lines.next() {
-            let line =
+            let mut original_bytes =
                 line_result.with_context(|| format!("Failed to read line from {}", source_name))?;
 
             line_num += 1;
             self.current_line = line_num;
             self.current_is_last_line = lines.peek().is_none();
 
-            let mut processed_line = line.clone();
-            let mut current_original_line = line.clone();
+            let mut processed_line = source_line_content(&original_bytes).to_owned();
+            let mut current_original_line = processed_line.clone();
             let mut line_changed = false;
             let mut skip_line = false;
             let mut appended_after = Vec::new();
@@ -644,6 +655,7 @@ impl StreamProcessor {
                                         self.record_line_change(
                                             &mut changes,
                                             PatternPosition {
+                                                original_bytes: &original_bytes,
                                                 input_end: line_num,
                                                 output_start: pattern_output_line,
                                             },
@@ -656,8 +668,10 @@ impl StreamProcessor {
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
-                                    current_original_line = next_line.clone();
-                                    processed_line = next_line;
+                                    original_bytes = next_line;
+                                    processed_line =
+                                        source_line_content(&original_bytes).to_owned();
+                                    current_original_line = processed_line.clone();
                                     line_changed = false;
                                     unchanged_cycles = false;
                                     write_appended_lines(
@@ -690,13 +704,15 @@ impl StreamProcessor {
                                     let next_line = next_result.with_context(|| {
                                         format!("Failed to read line from {}", source_name)
                                     })?;
+                                    let next_content = source_line_content(&next_line);
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
                                     current_original_line.push('\n');
-                                    current_original_line.push_str(&next_line);
+                                    current_original_line.push_str(next_content);
                                     processed_line.push('\n');
-                                    processed_line.push_str(&next_line);
+                                    processed_line.push_str(next_content);
+                                    original_bytes.push_str(&next_line);
                                 }
                                 None => {
                                     terminate_after_line = true;
@@ -957,6 +973,7 @@ impl StreamProcessor {
                                                         self.record_line_change(
                                                             &mut changes,
                                                             PatternPosition {
+                                                                original_bytes: &original_bytes,
                                                                 input_end: line_num,
                                                                 output_start: pattern_output_line,
                                                             },
@@ -970,8 +987,11 @@ impl StreamProcessor {
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
                                                         lines.peek().is_none();
-                                                    current_original_line = next_line.clone();
-                                                    processed_line = next_line;
+                                                    original_bytes = next_line;
+                                                    processed_line =
+                                                        source_line_content(&original_bytes)
+                                                            .to_owned();
+                                                    current_original_line = processed_line.clone();
                                                     line_changed = false;
                                                     unchanged_cycles = false;
                                                     write_appended_lines(
@@ -1012,14 +1032,17 @@ impl StreamProcessor {
                                                                 source_name
                                                             )
                                                         })?;
+                                                    let next_content =
+                                                        source_line_content(&next_line);
                                                     line_num += 1;
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
                                                         lines.peek().is_none();
                                                     current_original_line.push('\n');
-                                                    current_original_line.push_str(&next_line);
+                                                    current_original_line.push_str(next_content);
                                                     processed_line.push('\n');
-                                                    processed_line.push_str(&next_line);
+                                                    processed_line.push_str(next_content);
+                                                    original_bytes.push_str(&next_line);
                                                 }
                                                 None => {
                                                     terminate_after_line = true;
@@ -1254,6 +1277,7 @@ impl StreamProcessor {
                     self.record_line_change(
                         &mut changes,
                         PatternPosition {
+                            original_bytes: &original_bytes,
                             input_end: line_num,
                             output_start: pattern_output_line,
                         },
@@ -1297,12 +1321,15 @@ impl StreamProcessor {
     fn record_line_change(
         &mut self,
         changes: &mut Vec<LineChange>,
-        position: PatternPosition,
+        position: PatternPosition<'_>,
         current_original_line: String,
         processed_line: String,
         line_changed: bool,
         has_append: bool,
     ) {
+        let restored_crlf = position.original_bytes.ends_with("\r\n")
+            && position.original_bytes.strip_suffix('\n') == Some(&processed_line);
+        let line_changed = line_changed && !restored_crlf;
         if processed_line != current_original_line
             && (processed_line.contains('\n') || current_original_line.contains('\n'))
         {
@@ -1312,8 +1339,8 @@ impl StreamProcessor {
             self.flush_buffer_to_changes(changes);
             // Compare the same physical lines that the writer emits, including
             // an empty last line when the pattern space ends in a newline.
-            let old_text = current_original_line + "\n";
             let new_text = processed_line + "\n";
+            let old_text = rewrite_diff_input(position.original_bytes, &new_text);
             changes.extend(
                 diff_line_changes(&old_text, &new_text, false)
                     .into_iter()
