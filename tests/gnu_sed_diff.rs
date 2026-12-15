@@ -531,6 +531,85 @@ fn live_regex_matrix() {
 }
 
 #[test]
+fn previous_regex_survives_file_boundaries() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let first = dir.join("first");
+    let second = dir.join("second");
+    let original = [b"b\na\n".as_slice(), b"A\n".as_slice()];
+    for (flavor, capture) in [("-B", r"\(a\)"), ("-E", "(a)")] {
+        let cases = [
+            ("2s/a/Y/I;$s//X/".to_owned(), "X"),
+            ("2s/a/Y/I;${//d;}".to_owned(), ""),
+            (format!(r"2s/{capture}/Y/I;$s//[\1]/"), "[A]"),
+            // The streaming endpoint scan leaves Z as the last expression.
+            // The output pass must still start with the incoming a pattern.
+            (r"2s/a/Y/I;1{$s//X/;$s/Z/W/;};3~1,4c\Q".to_owned(), "X"),
+        ];
+        for (script, expected) in cases {
+            let second_expected = if expected.is_empty() {
+                String::new()
+            } else {
+                format!("{expected}\n")
+            };
+            for mode in ["--streaming", "--no-streaming"] {
+                fs::write(&first, original[0]).unwrap();
+                fs::write(&second, original[1]).unwrap();
+                let args = [
+                    flavor,
+                    mode,
+                    "--force",
+                    "--no-backup",
+                    "--json",
+                    "-e",
+                    &script,
+                    "first",
+                    "second",
+                ];
+                let preview = contract_command(dir, &[args.as_slice(), &["--dry-run"]].concat());
+                assert_eq!(fs::read(&first).unwrap(), original[0], "{args:?}");
+                assert_eq!(fs::read(&second).unwrap(), original[1], "{args:?}");
+                let applied = contract_command(dir, &args);
+                assert_eq!(preview.stdout, applied.stdout, "{args:?}");
+                let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+                assert_eq!(report["files"].as_array().unwrap().len(), 2, "{args:?}");
+                assert_eq!(
+                    report["files"][1]["is_streaming"],
+                    mode == "--streaming",
+                    "{args:?}"
+                );
+                assert_eq!(report["files"][1]["summary"]["total"], 1, "{args:?}");
+                assert_eq!(fs::read(&first).unwrap(), b"b\nY\n", "{args:?}");
+                assert_eq!(
+                    fs::read(&second).unwrap(),
+                    second_expected.as_bytes(),
+                    "{args:?}"
+                );
+
+                // The same script starting with only the second file has no history.
+                fs::write(&second, original[1]).unwrap();
+                let isolated = run(
+                    common::sedx_isolated(&dir.join("state"))
+                        .args(&args[0..args.len() - 2])
+                        .arg("second"),
+                    dir,
+                    "C",
+                    b"",
+                )
+                .unwrap();
+                assert_eq!(isolated.status.code(), Some(1), "{args:?}: {isolated:?}");
+                assert!(
+                    String::from_utf8_lossy(&isolated.stderr)
+                        .contains("no previous regular expression"),
+                    "{args:?}: {isolated:?}"
+                );
+                assert_eq!(fs::read(&second).unwrap(), original[1], "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rejected_regex_fields_and_reused_captures_preserve_files() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("input");

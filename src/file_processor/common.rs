@@ -6,6 +6,7 @@ use crate::command::{Address, AddressPattern, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
+pub use sed_regex::PreviousRegex;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -674,6 +675,14 @@ impl SubstitutionEngine {
             address_regexes: RegexCache::default(),
             substitution_regexes: Default::default(),
         }
+    }
+
+    pub(super) fn set_previous_regex(&mut self, previous: PreviousRegex) {
+        self.sed = sed_regex::Engine::with_previous(previous);
+    }
+
+    pub(super) fn previous_regex(&self) -> Option<PreviousRegex> {
+        self.sed.previous_regex()
     }
 
     pub(super) fn byte_mode(&self) -> bool {

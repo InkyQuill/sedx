@@ -406,6 +406,8 @@ pub fn parse_args() -> Result<Args> {
             }),
         },
         None => {
+            // With -e or -f, the first positional argument is the first file.
+            let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
             // Combine expressions from script file (-f), -e flags, and/or positional argument
             let (expression, files) = if let Some(script_path) = &cli.script_file {
                 // When using -f flag, positional arguments are files, not expressions
@@ -420,13 +422,6 @@ pub fn parse_args() -> Result<Args> {
                     all_exprs.extend(cli.expressions.clone());
                 }
 
-                // If a positional expression was provided, treat it as a file (not an expression)
-                // This handles: sedx -f script.sed file.txt
-                let mut files = cli.files.clone();
-                if let Some(pos_expr) = &cli.expression {
-                    files.push(pos_expr.clone());
-                }
-
                 if all_exprs.is_empty() {
                     anyhow::bail!(
                         "Script file '{}' is empty or contains no valid commands",
@@ -436,7 +431,7 @@ pub fn parse_args() -> Result<Args> {
 
                 // Join with semicolons (sed syntax for multiple commands)
                 let expr = all_exprs.join("; ");
-                (expr, files)
+                (expr, file_operands())
             } else if !cli.expressions.is_empty() {
                 // -e flags were provided, combine them with semicolons
                 let exprs = cli.expressions.clone();
@@ -444,14 +439,7 @@ pub fn parse_args() -> Result<Args> {
                 // Join with semicolons (sed syntax for multiple commands)
                 let expr = exprs.join("; ");
 
-                // If a positional expression was provided, treat it as a file (not an expression)
-                // This handles: sedx -e 's/foo/BAR/' file.txt
-                let mut files = cli.files.clone();
-                if let Some(pos_expr) = &cli.expression {
-                    files.push(pos_expr.clone());
-                }
-
-                (expr, files)
+                (expr, file_operands())
             } else {
                 // No -e or -f flags, use positional expression
                 let expr = cli.expression

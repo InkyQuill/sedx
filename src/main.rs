@@ -18,6 +18,7 @@ use cli::{Args, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
+use file_processor::common::PreviousRegex;
 use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
@@ -209,6 +210,7 @@ fn execute_command(
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
 
+    let previous_regex = PreviousRegex::default();
     for file_path in &file_paths {
         let metadata = match fs::metadata(file_path) {
             Ok(metadata) => metadata,
@@ -243,6 +245,7 @@ fn execute_command(
                         commands.clone(),
                         regex_flavor,
                     )
+                    .with_previous_regex(previous_regex.clone())
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(false)
                     .without_changes()
@@ -256,6 +259,7 @@ fn execute_command(
                         commands.clone(),
                         regex_flavor,
                     );
+                    fp.set_previous_regex(previous_regex.clone());
                     fp.set_no_default_output(quiet);
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
@@ -278,6 +282,7 @@ fn execute_command(
         } else if use_streaming {
             let mut sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
+                    .with_previous_regex(previous_regex.clone())
                     .with_context_size(context)
                     .with_print_line_to_stdout(false)
                     .with_no_default_output(quiet)
@@ -332,6 +337,7 @@ fn execute_command(
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
+            fp.set_previous_regex(previous_regex.clone());
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
             fp.preview_file_rewrite(file_path, None, preview_selection)

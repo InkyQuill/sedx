@@ -1,4 +1,4 @@
-use super::common::{display_changes, display_text, sed_regex, store_literals};
+use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
 use crate::cli::RegexFlavor;
 use crate::command::AddressPattern;
 use crate::command::{Address, Command};
@@ -335,6 +335,12 @@ impl StreamProcessor {
         processor
     }
 
+    /// Share regex history with the other inputs in this script execution.
+    pub fn with_previous_regex(mut self, previous: PreviousRegex) -> Self {
+        self.sub_engine.set_previous_regex(previous);
+        self
+    }
+
     pub fn with_context_size(mut self, size: usize) -> Self {
         self.context_size = size;
         self
@@ -629,13 +635,16 @@ impl StreamProcessor {
             let initial_hold_terminated = self.hold_terminated;
             let initial_hold_origins = self.hold_origins.clone();
             stepped_changes.finding_endpoints = true;
-            let scan = self.process_stream(
-                &mut reader,
-                io::sink(),
-                source_name,
-                false,
-                &mut stepped_changes,
-            );
+            let previous = self.sub_engine.previous_regex();
+            let scan = PreviousRegex::scan(previous, || {
+                self.process_stream(
+                    &mut reader,
+                    io::sink(),
+                    source_name,
+                    false,
+                    &mut stepped_changes,
+                )
+            });
             self.hold_space = initial_hold_space;
             self.hold_terminated = initial_hold_terminated;
             self.hold_origins = initial_hold_origins;

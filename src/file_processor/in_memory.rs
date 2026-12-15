@@ -1,4 +1,4 @@
-use super::common::{display_changes, display_text, sed_regex, store_literals};
+use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit, Record,
@@ -445,6 +445,11 @@ impl FileProcessor {
             read_positions: HashMap::new(),
             sub_engine: SubstitutionEngine::new(regex_flavor),
         }
+    }
+
+    /// Share regex history with the other inputs in this script execution.
+    pub fn set_previous_regex(&mut self, previous: PreviousRegex) {
+        self.sub_engine.set_previous_regex(previous);
     }
 
     fn read_input(&self, mut reader: impl Read) -> Result<String> {

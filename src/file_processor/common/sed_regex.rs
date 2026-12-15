@@ -4,7 +4,7 @@ use crate::command::{AddressPattern, SubstitutionFlags};
 use anyhow::{Result, ensure};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use super::locale_regex::LocaleRegex as Backend;
@@ -84,7 +84,35 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
 }
 
 #[derive(Default)]
-pub(super) struct Engine(Mutex<State>);
+pub(super) struct Engine {
+    state: Mutex<State>,
+    previous: Option<PreviousRegex>,
+}
+
+/// The last expression selected during one CLI invocation.
+#[derive(Clone, Default)]
+pub struct PreviousRegex(Arc<Mutex<Option<Key>>>);
+
+impl PreviousRegex {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Lookahead must start with the incoming expression and leave it intact.
+    pub(in crate::file_processor) fn scan<T>(
+        previous: Option<Self>,
+        scan: impl FnOnce() -> T,
+    ) -> T {
+        let last = previous.as_ref().map(|previous| previous.lock().clone());
+        let result = scan();
+        if let Some((previous, last)) = previous.zip(last) {
+            *previous.lock() = last;
+        }
+        result
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -130,13 +158,19 @@ impl State {
         Ok(compiled)
     }
 
-    fn select(&mut self, key: Key, extended: bool) -> Result<&Backend> {
+    fn select(
+        &mut self,
+        key: Key,
+        extended: bool,
+        previous: Option<&PreviousRegex>,
+    ) -> Result<&Backend> {
+        let mut shared_last = previous.map(PreviousRegex::lock);
+        let last = shared_last.as_deref_mut().unwrap_or(&mut self.last);
         let key = if key.source.is_empty() {
-            self.last
-                .clone()
+            last.clone()
                 .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))?
         } else {
-            self.last = Some(key.clone());
+            *last = Some(key.clone());
             key
         };
         self.compile(&key, extended)
@@ -144,8 +178,15 @@ impl State {
 }
 
 impl Engine {
+    pub(super) fn with_previous(previous: PreviousRegex) -> Self {
+        Self {
+            previous: Some(previous),
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -154,6 +195,10 @@ impl Engine {
         let mut state = self.state();
         state.last = None;
         state.error = None;
+    }
+
+    pub(super) fn previous_regex(&self) -> Option<PreviousRegex> {
+        self.previous.clone()
     }
 
     pub(super) fn check(&self) -> Result<()> {
@@ -199,6 +244,7 @@ impl Engine {
                 pattern.multiline,
             ),
             extended,
+            self.previous.as_ref(),
         )?;
         Ok(regex.search(&bytes(line), 0)?.is_some())
     }
@@ -221,6 +267,7 @@ impl Engine {
         let regex = state.select(
             Key::new(pattern, flags.case_insensitive, flags.multiline),
             extended,
+            self.previous.as_ref(),
         )?;
         replacement.validate(regex.groups)?;
         let input = bytes(line);

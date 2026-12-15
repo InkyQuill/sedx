@@ -70,8 +70,10 @@ and ERE it leaves regex syntax and replacement references for
 `file_processor/common/sed_regex.rs`. Preflight normalizes numeric and
 control escapes and caches compiled patterns by source and modifiers.
 Replacement normalization quotes generated ampersands and backslashes
-before expanding references. The processor owns the cache and tracks
-the last regex actually searched for empty patterns. Replacement capture
+before expanding references. The regex engine caches compiled patterns and tracks the last expression
+actually searched for reuse by empty patterns. One CLI invocation shares
+that history across input files and processor selection. Streaming lookahead
+restores the incoming expression before the output pass. Replacement capture
 references are checked against that selected expression before the edit.
 BRE and ERE field scanning rejects an unescaped newline in an address,
 substitution pattern or replacement. The modern scanner retains its own
