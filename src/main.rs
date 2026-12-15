@@ -180,6 +180,10 @@ fn execute_command(
     path_policy::validate_script(&commands)?;
     let can_rewrite =
         commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
+    let quiet_read_preview = quiet
+        && json
+        && !can_rewrite
+        && (contains_quit(&commands) || file_processor::common::contains_input_read(&commands));
     let supports_streaming = can_use_streaming(&commands);
 
     let mut seen = HashSet::new();
@@ -256,6 +260,14 @@ fn execute_command(
                     }
                     diff.changes.extend(text_changes);
                     Ok((diff, changed, json_changes))
+                })()
+            } else if quiet_read_preview {
+                (|| {
+                    let mut changes = JsonChanges::new()?;
+                    let (diff, _) =
+                        sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))?;
+                    changes.finish()?;
+                    Ok((diff, false, Some(changes)))
                 })()
             } else {
                 sp.process_streaming_forced(file_path)
@@ -498,6 +510,14 @@ fn contains_explicit_print(commands: &[Command]) -> bool {
         Command::Print { .. } | Command::PrintFirstLine { .. } => true,
         Command::Substitution { flags, .. } => flags.print,
         Command::Group { commands, .. } => contains_explicit_print(commands),
+        _ => false,
+    })
+}
+
+fn contains_quit(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Quit { .. } => true,
+        Command::Group { commands, .. } => contains_quit(commands),
         _ => false,
     })
 }

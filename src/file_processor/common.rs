@@ -181,6 +181,148 @@ pub struct LineChange {
     pub old_content: Option<String>,
 }
 
+pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
+    LineChange {
+        line_number,
+        change_type: ChangeType::Deleted,
+        content,
+        old_content: None,
+    }
+}
+
+pub fn contains_input_read(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Next { .. } | Command::NextAppend { .. } => true,
+        Command::Group { commands, .. } => contains_input_read(commands),
+        _ => false,
+    })
+}
+
+pub(super) fn tracks_quiet_selection(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Next { .. } | Command::NextAppend { .. } | Command::Quit { .. } => true,
+        Command::Group { commands, .. } => tracks_quiet_selection(commands),
+        _ => false,
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SelectedPrefix {
+    pub output_start: usize,
+    pub input_count: usize,
+}
+
+/// A pattern space can span multiple physical input lines after N.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PatternEdit {
+    pub input: std::ops::Range<usize>,
+    pub output: std::ops::Range<usize>,
+    pub replacement: Option<usize>,
+    pub selection: Option<Vec<SelectedPrefix>>,
+}
+
+impl PatternEdit {
+    pub fn selected_changes<T: PartialEq>(
+        &self,
+        old: &[T],
+        new: &[T],
+        include_unchanged: bool,
+        old_text: impl Fn(&T) -> String,
+        new_text: impl Fn(&T) -> String,
+    ) -> Vec<LineChange> {
+        let prefixes = self.selection.as_deref().expect("selected pattern");
+        // Each print starts at the beginning of the pattern. A later print
+        // can duplicate that prefix and also select newly appended input.
+        let mut sources = vec![None; new.len()];
+        let mut retained = 0;
+        for prefix in prefixes {
+            for index in retained..prefix.input_count {
+                sources[prefix.output_start - self.output.start + index] = Some(index);
+            }
+            retained = retained.max(prefix.input_count);
+        }
+
+        // A change replaces the first physical line still unaccounted for
+        // after earlier prints from this pattern.
+        if let Some(replacement) = self.replacement
+            && retained < old.len()
+        {
+            sources[replacement - self.output.start] = Some(retained);
+            retained += 1;
+        }
+
+        let mut changes = Vec::new();
+        for (index, (line, source)) in new.iter().zip(sources).enumerate() {
+            let previous = source.map(|source| &old[source]);
+            let change_type = match previous {
+                Some(previous) if previous == line && include_unchanged => ChangeType::Unchanged,
+                Some(previous) if previous == line => continue,
+                Some(_) => ChangeType::Modified,
+                None => ChangeType::Added,
+            };
+            changes.push(LineChange {
+                line_number: self.output.start + index + 1,
+                old_content: previous
+                    .filter(|_| change_type == ChangeType::Modified)
+                    .map(&old_text),
+                change_type,
+                content: new_text(line),
+            });
+        }
+        changes.extend(
+            old.iter()
+                .enumerate()
+                .skip(retained)
+                .map(|(index, line)| deleted_line(self.input.start + index + 1, old_text(line))),
+        );
+        changes
+    }
+
+    pub fn changes(
+        &self,
+        old: impl IntoIterator<Item = String>,
+        new: impl IntoIterator<Item = String>,
+    ) -> impl Iterator<Item = LineChange> {
+        let mut old = old.into_iter();
+        let added_or_replaced = self
+            .output
+            .clone()
+            .zip(new)
+            .map(|(index, content)| {
+                let replaced = self.replacement == Some(index);
+                LineChange {
+                    line_number: index + 1,
+                    change_type: if replaced {
+                        ChangeType::Modified
+                    } else {
+                        ChangeType::Added
+                    },
+                    content,
+                    old_content: replaced.then(|| old.next()).flatten(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let first_deleted = self.input.start + usize::from(self.replacement.is_some());
+        added_or_replaced.into_iter().chain(
+            (first_deleted..)
+                .zip(old)
+                .map(|(index, line)| deleted_line(index + 1, line)),
+        )
+    }
+}
+
+pub(super) fn original_line_text(line: &[u8]) -> String {
+    let content = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    String::from_utf8_lossy(content).into_owned()
+}
+
+pub(super) fn output_line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(line)).into_owned()
+}
+
 pub(super) fn source_line_content(line: &str) -> &str {
     line.strip_suffix("\r\n")
         .or_else(|| line.strip_suffix('\n'))
