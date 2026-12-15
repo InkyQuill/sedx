@@ -1,6 +1,18 @@
 # SedX
 
-SedX is a command-line tool for editing text with sed-style expressions, previewing diffs, and restoring backups. It uses PCRE-style syntax by default and offers BRE and ERE modes for existing sed scripts.
+SedX is a Rust implementation of sed for modern editing and automation. Its goal is to support every GNU sed command with its familiar meaning. SedX adds previews, interactive confirmation, recoverable file edits and JSON reporting around the script.
+
+Use `-B` for traditional sed regular expressions or `-E` for extended expressions. The default uses modern, PCRE-style syntax backed by Rust's regex engine. When given filenames, SedX edits files by default. Use stdin for transformed text on stdout. Check the [migration guide](docs/MIGRATION_GUIDE.md) and [current command coverage](docs/SPECIFICATION.md) before moving existing scripts.
+
+## Product direction
+
+- Process large files efficiently while preserving the same script behavior in memory and in streaming mode.
+- Keep backups recoverable and account for available disk space and retention limits before edits.
+- Explain errors in terms of the user's script. The planned Explain mode should describe a script without applying it. Today's `--dry-run` previews changes to specific files.
+- Support reliable automation through predictable exit codes, clean stdout and machine-readable results.
+- Work toward full Unicode support, including emoji and UTF-16 input and output. Full encoding support and complete GNU sed compatibility remain goals.
+
+These features must preserve the meaning of sed commands, addresses and flags.
 
 ## Installation
 

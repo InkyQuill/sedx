@@ -1,16 +1,12 @@
 # SedX Architecture
 
-**Last Updated:** 2025-02-25
-
-This document describes the internal architecture of SedX, a safe, modern replacement for GNU sed written in Rust.
+SedX implements sed in Rust. See the [product goals](../README.md#product-direction) and the [current CLI specification](SPECIFICATION.md).
 
 ## Overview
 
-SedX processes text files using sed-like expressions with three key design goals:
+GNU sed defines command behavior. The parser and both processors should agree with it for equivalent inputs and regex dialects. A mismatch is a compatibility gap even when both processors agree with each other.
 
-1. **Safety**: Automatic backups, preview mode, and rollback functionality
-2. **Performance**: Streaming mode for processing 100GB+ files with <100MB RAM
-3. **Compatibility**: ~90% GNU sed compatibility with PCRE as the default regex flavor
+Modern regex syntax belongs in dialect handling. File safety, disk budgets, previews and automation belong in the CLI, storage and reporting layers. Explain should describe the same parsed script that execution uses. Diagnostics should point back to the user's expression. These features must preserve the script language.
 
 ## High-Level Architecture
 
@@ -142,11 +138,9 @@ User Input -> Parser -> Flavor Detection -> Converter -> PCRE Pattern -> Regex E
 This logic currently lives in the binary routing layer rather than a separate
 `capability.rs` module.
 
-**Non-Streamable Commands:**
-- Multi-line pattern space operations (`n`, `N`, `P`, `D`)
+**Examples that require in-memory processing:**
 - Flow control commands (`b`, `t`, `T`)
 - File I/O commands (`r`, `w`, `R`, `W`)
-- Commands with negated ranges
 
 **Streamable Ranges:**
 - Line-to-line: `1,10`
@@ -161,9 +155,9 @@ This logic currently lives in the binary routing layer rather than a separate
 
 #### In-Memory Mode (FileProcessor)
 
-For files < 100MB or when streaming is unsupported:
+Used when requested, when streaming is unsupported, or below the size threshold when streaming is not otherwise requested:
 - Loads entire file into `Vec<String>`
-- Supports all sed commands
+- Handles commands that require in-memory processing
 - Generates full diff with context
 - Two processing modes:
   - **Batch-based**: Apply all commands to all lines at once (faster)
@@ -187,8 +181,8 @@ struct CycleState {
 
 #### Streaming Mode (StreamProcessor)
 
-For files >= 100MB with streamable commands:
-- Constant memory usage (<100MB regardless of file size)
+For streamable scripts selected by the CLI, configuration or size threshold:
+- Avoids loading the entire input up front
 - Line-by-line processing with `BufReader`
 - Sliding window diff context (VecDeque)
 
@@ -379,13 +373,10 @@ streaming = true                 # Enable auto-detection
 | Grouping | `(foo\|bar)` | `(foo\|bar)` | `\(foo\|bar\)` |
 | Repetition | `+`, `?`, `{n,m}` | `+`, `?`, `{n,m}` | `\+`, `\?`, `\{n,m\}` |
 | Alternation | `a\|b\|c` | `a\|b\|c` | `a\|b\|c` (escaped) |
-| Backreferences (pattern) | `\1`, `\2` | `\1`, `\2` | `\1`, `\2` |
-| Backreferences (replacement) | `$1`, `$2` | `$1`, `$2` | `$1`, `$2` |
+| Backreferences (pattern) | Unsupported | Unsupported | Unsupported |
+| Capture references (replacement) | `$1`, `$2` | `\1`, `\2` | `\1`, `\2` |
 
-**Why PCRE by default?**
-- Most developers familiar with Perl/Python/JavaScript regex
-- No need to escape metacharacters
-- Unambiguous - users explicitly choose compatibility mode
+The internal name `PCRE` denotes the default PCRE-style syntax. Rust's regex engine does not provide full PCRE support. See [regex migration](MIGRATION_GUIDE.md#regex-syntax).
 
 **Conversion Examples:**
 ```bash
@@ -408,13 +399,11 @@ sedx 's/(foo)(bar)/$2$1/' file.txt
 
 **In-Memory Mode:**
 - Memory: O(n) where n = file size
-- 1GB file ~ 1GB RAM
-- Faster, supports all commands
+- Decoded lines, transformed output and diff data add overhead.
 
 **Streaming Mode:**
-- Memory: O(1) constant
-- 100GB file ~ 100MB RAM
-- Slower, command restrictions apply
+- Memory depends on line length, pattern and hold space, context and retained output. Scripts can accumulate text across cycles.
+- Profile the actual script and reporting mode. The selection threshold does not cap memory use.
 
 ### Streaming Implementation
 
@@ -502,13 +491,12 @@ For each input line:
 ### Memory Profiling
 ```bash
 # Test with large file
-/usr/bin/time -v ./target/release/sedx 's/foo/bar/g' large_file.txt
-# Expected: Peak RSS < 100MB for 100GB file
+/usr/bin/time -v ./target/release/sedx --streaming --dry-run 's/foo/bar/g' large_file.txt
 ```
 
 ## Performance Considerations
 
-1. **Streaming Threshold**: Default 100MB, configurable via `max_memory_mb`
+1. **Streaming Threshold**: The default threshold is 100 MiB. By default `processing.streaming = true` requests streaming for compatible scripts even below it.
 2. **Regex Compilation**: Patterns compiled once, reused for all lines
 3. **Atomic Writes**: Uses `tempfile` crate for safe file updates
 4. **Backup Overhead**: File copies add O(n) time but enable rollback
@@ -518,7 +506,7 @@ For each input line:
 
 1. **Parallel Processing**: Process multiple files concurrently
 2. **Backup Performance and Retention**: See the [backup evaluation](backup-evaluation/README.md) for measurements and design options.
-3. **Plugin System**: Custom commands via dynamic loading
+3. **Integrations**: Evaluate external workflows using stdin, stdout, scripts and JSON. Keep the GNU sed command language intact.
 
 ## References
 

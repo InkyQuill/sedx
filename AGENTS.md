@@ -20,6 +20,18 @@ semantics. A regex dialect changes the regex language, not how addresses,
 commands or cycles work. Explain, preview and execution must agree about
 which lines are affected and what the script does.
 
+Keep the following [product goals](README.md#product-direction) outside the
+script language. Do not invent commands or overload existing syntax to meet them.
+
+- Stream large inputs efficiently. Measure memory and throughput on representative
+  workloads. Verify that processor selection preserves script results.
+- Account for disk space and retention when creating backups. Preserve recoverable
+  data on failure and test restoration.
+- Make diagnostics actionable. Identify the problematic part of the script,
+  explain why it failed and show a valid correction where possible.
+- Keep automation reliable. Check exit status, stdout, stderr, JSON, output
+  ordering and file effects, including failures and multi-file runs.
+
 ## How to decide what is correct
 
 1. Read the current card, author decisions, related cards, base diff and
