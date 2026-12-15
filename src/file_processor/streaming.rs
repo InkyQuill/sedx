@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
@@ -288,6 +288,7 @@ pub struct StreamProcessor {
     print_line_to_stdout: bool,
     collect_changes: bool,
     preserve_filename_only_input: bool,
+    quit_added_lf: bool,
     pattern_edits: Option<BufWriter<File>>,
     change_records: Option<BufWriter<File>>,
 }
@@ -312,6 +313,7 @@ impl StreamProcessor {
             print_line_to_stdout: true,
             collect_changes: true,
             preserve_filename_only_input: false,
+            quit_added_lf: false,
             pattern_edits: None,
             change_records: None,
         }
@@ -440,7 +442,7 @@ impl StreamProcessor {
         }
         reader.rewind()?;
         let mut output = BufReader::new(rewritten.reopen()?);
-        if same_bytes(&mut reader, &mut output)? {
+        if self.rewrite_matches_input(&mut reader, &mut output)? {
             diff.changes.clear();
             return Ok((diff, false));
         }
@@ -489,22 +491,45 @@ impl StreamProcessor {
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(temp_file.as_file());
         let source_name = file_path.to_string_lossy();
-        let diff = if has_stepped_change(&self.commands) {
+        let mut diff = if has_stepped_change(&self.commands) {
             self.process_seekable_stream(&mut reader, writer, &source_name, self.collect_changes)
         } else {
             self.process_reader_to_writer(&mut reader, writer, &source_name)
         }?;
 
-        if !(self.dry_run
-            || self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
+        let quit_flush = self.quit_added_lf && !self.no_default_output;
+        if (quit_flush || !self.dry_run)
+            && !(self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
         {
             reader.rewind()?;
-            if !same_bytes(&mut reader, &mut BufReader::new(temp_file.reopen()?))? {
+            if self.rewrite_matches_input(&mut reader, &mut BufReader::new(temp_file.reopen()?))? {
+                if quit_flush {
+                    diff.changes.clear();
+                }
+            } else if !self.dry_run {
                 persist_rewrite(temp_file, file_path)?;
             }
         }
 
         Ok((diff, false))
+    }
+
+    fn rewrite_matches_input(
+        &self,
+        input: &mut (impl BufRead + Seek),
+        output: &mut BufReader<File>,
+    ) -> io::Result<bool> {
+        if self.quit_added_lf && !self.no_default_output {
+            // Compare without the stdout-only flush. If other bytes changed,
+            // the complete output (including the LF) is the rewrite.
+            let len = output.get_ref().metadata()?.len();
+            if same_bytes(input, &mut (&mut *output).take(len - 1))? {
+                return Ok(true);
+            }
+            input.rewind()?;
+            output.rewind()?;
+        }
+        same_bytes(input, output)
     }
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
@@ -593,6 +618,7 @@ impl StreamProcessor {
         stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
+        self.quit_added_lf = false;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
         let mut negated_step_changes = HashMap::new();
@@ -1122,6 +1148,7 @@ impl StreamProcessor {
                 let has_append = !appended_after.is_empty();
                 let terminated = pattern_terminated || flush_on_quit;
                 if !self.no_default_output && !suppress_default_output {
+                    self.quit_added_lf = flush_on_quit && !pattern_terminated && !has_append;
                     pattern_output_line = writer.next_line;
                     writer
                         .emit(&processed_line, terminated)
@@ -1162,6 +1189,7 @@ impl StreamProcessor {
                 if flush_on_quit && writer.pending_lf {
                     writer.inner.write_all(b"\n")?;
                     writer.pending_lf = false;
+                    self.quit_added_lf = true;
                 }
                 if track_edits
                     && let (Some(edits), Some(output)) = (&mut self.pattern_edits, writer.next_line)

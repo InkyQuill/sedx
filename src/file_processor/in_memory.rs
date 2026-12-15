@@ -383,6 +383,13 @@ pub struct FileProcessor {
     sub_engine: SubstitutionEngine,
 }
 
+// A quit-only flush is a stdout effect when the file bytes otherwise match.
+fn preserve_file_ending(original: &str, output: &mut String, quit_added_lf: bool) {
+    if quit_added_lf && output.strip_suffix('\n') == Some(original) {
+        output.pop();
+    }
+}
+
 fn render_records(records: &[Record<String>]) -> Result<String> {
     let mut bytes = Vec::new();
     let mut pending_lf = false;
@@ -449,7 +456,7 @@ impl FileProcessor {
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
-        let output = self.apply_source(
+        let (output, quit_added_lf) = self.apply_source(
             &content,
             Some(&filename),
             read_only_output.is_none().then_some(&mut edits),
@@ -461,11 +468,16 @@ impl FileProcessor {
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
         };
-        let new_text = render_records(&output)?;
+        let mut new_text = render_records(&output)?;
         if let Some(writer) = read_only_output {
             writer.write_all(new_text.as_bytes())?;
             return Ok((report, None));
         }
+        preserve_file_ending(
+            &content,
+            &mut new_text,
+            quit_added_lf && !self.no_default_output,
+        );
         let diff = if content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
         } else {
@@ -490,8 +502,14 @@ impl FileProcessor {
         let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
-        let result = self.apply_source(&content, Some(&file_path.to_string_lossy()), None)?;
-        let new_content = render_records(&result)?;
+        let (result, quit_added_lf) =
+            self.apply_source(&content, Some(&file_path.to_string_lossy()), None)?;
+        let mut new_content = render_records(&result)?;
+        preserve_file_ending(
+            &content,
+            &mut new_content,
+            quit_added_lf && !self.no_default_output,
+        );
         if !self.dry_run && content != new_content {
             path_policy::open_output(file_path, false)?
                 .write_all(new_content.as_bytes())
@@ -504,13 +522,14 @@ impl FileProcessor {
     pub fn apply_cycle_based(&mut self, lines: Vec<String>) -> Result<Vec<String>> {
         Ok(self
             .apply_cycles(LineIterator::new(lines), None, None)?
+            .0
             .into_iter()
             .map(|record| record.text)
             .collect())
     }
 
     pub fn apply_stdin(&mut self, content: &str) -> Result<String> {
-        render_records(&self.apply_source(content, None, None)?)
+        render_records(&self.apply_source(content, None, None)?.0)
     }
 
     fn apply_source(
@@ -518,7 +537,7 @@ impl FileProcessor {
         content: &str,
         filename: Option<&str>,
         edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<Vec<Record<String>>> {
+    ) -> Result<(Vec<Record<String>>, bool)> {
         let (lines, endings) = content
             .split_inclusive('\n')
             .map(Record::from_source)
@@ -540,7 +559,7 @@ impl FileProcessor {
         lines: LineIterator,
         filename: Option<&str>,
         mut edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<Vec<Record<String>>> {
+    ) -> Result<(Vec<Record<String>>, bool)> {
         path_policy::validate_script(&self.commands)?;
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
@@ -553,6 +572,7 @@ impl FileProcessor {
         state.hold_terminated = self.hold_terminated;
         let mut ranges = CommandRanges::default();
         let mut full_output = Vec::new();
+        let mut quit_added_lf = false;
         let include_prints_in_output = filename.is_none();
         // Keep the origin of each output line in command order.
         let mut output_kinds = Vec::new();
@@ -796,6 +816,7 @@ impl FileProcessor {
                 if ranges.flush_on_quit
                     && let Some(last) = full_output.last_mut()
                 {
+                    quit_added_lf = !last.terminated;
                     last.terminated = true;
                 }
                 break;
@@ -816,9 +837,9 @@ impl FileProcessor {
             if let Some(edits) = edits {
                 edits.clear();
             }
-            return Ok(suppressed_lines);
+            return Ok((suppressed_lines, false));
         }
-        Ok(full_output)
+        Ok((full_output, quit_added_lf))
     }
 
     fn writes_cycle_output(&self, kind: CycleOutput, stdin: bool) -> bool {

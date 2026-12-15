@@ -855,13 +855,37 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
     for mode in ["--streaming", "--no-streaming"] {
         for dialect in ["-B", "-E"] {
             for input in ["a", "a\r", "a\n", "a\r\n", "a\nb"] {
-                for (script, printed) in [
-                    ("q", vec![]),
-                    ("1{q;}", vec![]),
-                    ("Q", vec![]),
-                    ("=;p;q", vec!["1", input.split('\n').next().unwrap()]),
+                for (script, printed, read_only) in [
+                    ("q", vec![], true),
+                    ("1{q;}", vec![], true),
+                    ("Q", vec![], true),
+                    ("=;p;q", vec!["1", input.split('\n').next().unwrap()], true),
+                    ("q;s/a/A/", vec![], false),
+                    ("s/z/Z/;q", vec![], false),
+                    ("s/a/a/;q", vec![], false),
+                    ("1{q;};1d", vec![], false),
+                    (
+                        "=;p;q;1d",
+                        vec!["1", input.split('\n').next().unwrap()],
+                        false,
+                    ),
                 ] {
+                    if !read_only && input == "a\nb" {
+                        continue;
+                    }
                     let dir = tempdir().unwrap();
+                    if !read_only && printed.is_empty() {
+                        let stdout = contract_command_with_input(
+                            dir.path(),
+                            &[dialect, "-e", script],
+                            input.as_bytes(),
+                        )
+                        .stdout;
+                        assert_eq!(
+                            stdout,
+                            format!("{}\n", input.trim_end_matches('\n')).as_bytes()
+                        );
+                    }
                     for name in ["preview", "apply"] {
                         fs::write(dir.path().join(name), input).unwrap();
                     }
@@ -885,7 +909,7 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                     let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
                     if printed.is_empty() {
                         assert!(text.contains("Total: 0 changes"), "{text:?}");
-                        if script != "Q" {
+                        if read_only && script != "Q" {
                             let first = input.split('\n').next().unwrap();
                             assert!(text.contains(&format!("\n{first}\n")), "{text:?}");
                         }

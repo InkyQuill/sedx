@@ -738,13 +738,13 @@
     "locale": "C",
     "dialect": "BRE",
     "input": "a\r",
-    "gnu_script": "s/Z/Y/;q",
+    "gnu_script": "s/a/A/;q",
     "gnu": {
       "status": 0,
-      "stdout": "a\r\n",
+      "stdout": "A\r\n",
       "stderr": ""
     },
-    "file": "a\r\n"
+    "file": "A\r\n"
   },
   {
     "id": "record-quit-discard",
