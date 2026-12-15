@@ -670,13 +670,34 @@ fn bre_class_syntax_and_backslash_parity_survive_delimiter_changes() {
             "X\n1\n",
         ),
         ([r"s#^[]/]\+$#X#", r"s/^[]/]\+$/X/"], "]/]\n1\n", "X\n1\n"),
-        ([r"s/^[a\-z]$/X/", r"s-^[a\-z]$-X-"], "-\nm\n", "X\nm\n"),
+        ([r"s/^[a\-z]$/X/", r"s#^[a\-z]$#X#"], "-\nm\n", "X\nm\n"),
         (
             [r"s/^a\\+b$/X/", r"s+^a\\\+b$+X+"],
             "a\\+b\nab\n",
             "X\nab\n",
         ),
         ([r"s/^a\\$/X/", r"s$^a\\$X$"], "a\\\na\n", "X\na\n"),
+    ] {
+        assert_bre_substitution(scripts, input, expected);
+    }
+}
+
+#[test]
+fn bre_hyphen_delimiter_preserves_class_ranges() {
+    for (scripts, input, expected) in [
+        ([r"s-^[a-z]$-X-", r"s-^[a\-z]$-X-"], "-\nm\n", "-\nX\n"),
+        ([r"s/^[^a-z]$/X/", r"s-^[^a\-z]$-X-"], "-\nm\n", "X\nm\n"),
+        ([r"s/^[0-9]$/X/", r"s-^[0\-9]$-X-"], "-\n5\n", "-\nX\n"),
+        (
+            [r"s/^[-az]$/X/", r"s-^[-az]$-X-"],
+            "-\na\nm\nz\n",
+            "X\nX\nm\nX\n",
+        ),
+        (
+            [r"s/^[a-z-]$/X/", r"s-^[a\-z\-]$-X-"],
+            "-\nm\n5\n",
+            "X\nX\n5\n",
+        ),
     ] {
         assert_bre_substitution(scripts, input, expected);
     }

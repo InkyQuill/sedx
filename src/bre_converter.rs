@@ -32,9 +32,10 @@ pub(crate) fn convert_bre_pattern(pattern: &str, delimiter: Option<char>) -> Str
             '\\' => match chars.next() {
                 Some((_, escaped)) if Some(escaped) == delimiter => {
                     // A quoted delimiter takes precedence over a BRE operator.
-                    if in_class {
+                    if in_class && escaped != '-' {
                         result.push_str(&regex::escape(escaped.encode_utf8(&mut [0; 4])));
                     } else {
+                        // Within a class, a quoted '-' delimiter can still form a range.
                         if is_bre_operator(escaped) {
                             result.push('\\');
                         }
