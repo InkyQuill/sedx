@@ -35,6 +35,19 @@ fn is_substitution_flag(ch: char) -> bool {
     matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9')
 }
 
+// A candidate substitution may itself end in a legacy suffix. Check only
+// that suffix here, without looking for more fields in the following commands.
+fn substitution_boundary(tail: &str, group_depth: usize) -> Option<&str> {
+    let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}')).unwrap_or(tail.len());
+    let (suffix, rest) = tail.split_at(end);
+    if suffix.trim_end().contains(char::is_whitespace)
+        || check_substitution_tail(suffix, group_depth, false).is_err()
+    {
+        return None;
+    }
+    Some(rest)
+}
+
 // Inspect the whole tail before splitting. An adjacent address or substitution
 // can use a semicolon or closing brace within its fields.
 pub(super) fn check_substitution_tail(
@@ -64,9 +77,10 @@ pub(super) fn check_substitution_tail(
                 if group_depth != 0 && delimiter == '}' {
                     return check_brace_ambiguity
                         && substitution_fields(fields).is_ok_and(|(_, _, tail)| {
-                            let rest = tail.trim_start_matches(is_substitution_flag).trim_start();
-                            rest.starts_with([';', '}'])
-                                && super::closes_enclosing_groups(rest, group_depth)
+                            substitution_boundary(tail, group_depth).is_some_and(|rest| {
+                                !rest.is_empty()
+                                    && super::closes_enclosing_groups(rest, group_depth)
+                            })
                         });
                 }
                 if matches!(delimiter, ';' | '}') {
@@ -91,10 +105,9 @@ pub(super) fn check_substitution_tail(
                 // semicolon or brace. Require a command boundary after both
                 // fields so "sg;s/g/g/" keeps its legacy interpretation.
                 substitution_fields(fields).is_ok_and(|(_, _, tail)| {
-                    let rest = tail.trim_start_matches(is_substitution_flag).trim_start();
-                    rest.is_empty()
-                        || rest.starts_with(';')
-                        || (group_depth != 0 && rest.starts_with('}'))
+                    substitution_boundary(tail, group_depth).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(';') || group_depth != 0
+                    })
                 })
             });
             has_explicit_address || starts_substitution

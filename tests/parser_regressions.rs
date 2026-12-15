@@ -646,6 +646,7 @@ fn joined_substitution_can_contain_command_boundaries_in_its_fields() {
     let home = TempDir::new().unwrap();
     for (fields, input) in [
         ("p;:xpBAZp", "foo;:x\n"),
+        ("p;:xpBAZps", "foo;:x\n"),
         ("g}gBAZg", "foo}\n"),
         (r"i;:x\;iBAZi", "foo;:x;\n"),
         ("2;:x2BAZ2", "foo;:x\n"),
@@ -695,42 +696,56 @@ fn joined_substitution_can_contain_command_boundaries_in_its_fields() {
 #[test]
 fn closing_brace_can_delimit_a_joined_substitution() {
     let home = TempDir::new().unwrap();
-    let script = "{{s/foo/bar/s};p};{{{p}}}";
-    let separated = "{{s/foo/bar/;s};p};{{{p}}}";
-    let input = "foo;p\n";
-    let error = parse_sed_expression(script).unwrap_err();
-    assert!(error.to_string().contains("expected ';'"), "{error}");
+    for (script, separated, input, expected_stdout, expected_file) in [
+        (
+            "{{s/foo/bar/s};p};{{{p}}}",
+            "{{s/foo/bar/;s};p};{{{p}}}",
+            "foo;p\n",
+            "bar;{{{p\n",
+            "bar;{{{p\n",
+        ),
+        (
+            "{s/foo/bar/s};:x}}s};p",
+            "{s/foo/bar/;s};:x}}s};p",
+            "foo;:x\n",
+            "bar\nbar\n",
+            "bar\n",
+        ),
+    ] {
+        let error = parse_sed_expression(script).unwrap_err();
+        assert!(error.to_string().contains("expected ';'"), "{error}");
 
-    common::sedx_isolated(home.path())
-        .args(["-e", script])
-        .write_stdin(input)
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(predicate::str::contains("expected ';'"));
-    common::sedx_isolated(home.path())
-        .args(["-e", separated])
-        .write_stdin(input)
-        .assert()
-        .success()
-        .stdout("bar;{{{p\n");
-
-    for mode in ["--streaming", "--no-streaming"] {
-        let path = common::write_file(home.path(), "input.txt", input);
         common::sedx_isolated(home.path())
-            .args([mode, "-e", script])
-            .arg(&path)
+            .args(["-e", script])
+            .write_stdin(input)
             .assert()
             .code(1)
+            .stdout("")
             .stderr(predicate::str::contains("expected ';'"));
-        assert_eq!(common::read_file(&path), input, "{mode}");
-
         common::sedx_isolated(home.path())
-            .args([mode, "-e", separated])
-            .arg(&path)
+            .args(["-e", separated])
+            .write_stdin(input)
             .assert()
-            .success();
-        assert_eq!(common::read_file(&path), "bar;{{{p\n", "{mode}");
+            .success()
+            .stdout(expected_stdout);
+
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = common::write_file(home.path(), "input.txt", input);
+            common::sedx_isolated(home.path())
+                .args([mode, "-e", script])
+                .arg(&path)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains("expected ';'"));
+            assert_eq!(common::read_file(&path), input, "{mode}");
+
+            common::sedx_isolated(home.path())
+                .args([mode, "-e", separated])
+                .arg(&path)
+                .assert()
+                .success();
+            assert_eq!(common::read_file(&path), expected_file, "{mode}: {script}");
+        }
     }
 }
 
