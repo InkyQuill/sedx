@@ -422,7 +422,30 @@ fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
     let input = "1\n2\n3\n4\n5\n6\n7\n";
-    for script in [r"1~2,5c\X", "{ { 1~2,5c\\X\n} }"] {
+    for (script, expected_edits, expected_output) in [
+        (
+            r"1~2,5c\X",
+            &[(1, "deleted"), (3, "deleted"), (5, "modified")][..],
+            "2\n4\nX\n6\n7\n",
+        ),
+        (
+            "{ { 1~2,5c\\X\n} }",
+            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
+            "2\n4\nX\n6\n7\n",
+        ),
+        (
+            r"1~2,4c\X",
+            &[(1, "deleted"), (3, "modified")],
+            "2\nX\n4\n5\n6\n7\n",
+        ),
+        (
+            "{ { 1~2,4c\\X\n} }",
+            &[(1, "deleted"), (3, "modified")],
+            "2\nX\n4\n5\n6\n7\n",
+        ),
+        (r"2~5,6c\X", &[(2, "modified")], "1\nX\n3\n4\n5\n6\n7\n"),
+        (r"5~2,4c\X", &[], input),
+    ] {
         let file = write_file(dir, "input", input);
         let preview = sedx_isolated(dir)
             .args(["--streaming", "--dry-run", "--json", script])
@@ -444,7 +467,7 @@ fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
                 )
             })
             .collect();
-        assert_eq!(edited, [(1, "deleted"), (3, "deleted"), (5, "modified")]);
+        assert_eq!(edited, expected_edits, "{script}");
         assert_eq!(read_file(&file), input);
 
         sedx_isolated(dir)
@@ -452,7 +475,7 @@ fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
             .arg(&file)
             .assert()
             .success();
-        assert_eq!(read_file(&file), "2\n4\nX\n6\n7\n");
+        assert_eq!(read_file(&file), expected_output, "{script}");
     }
 }
 

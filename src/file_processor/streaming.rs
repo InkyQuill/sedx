@@ -1323,6 +1323,11 @@ impl StreamProcessor {
             }
             (_, Negated(_)) => true,
             (_, LastLine) => self.current_is_last_line,
+            (Step { step, .. }, LineNumber(end)) => {
+                // Selection guarantees current_line <= end. This is the last
+                // selected line if the next step would pass the numeric bound.
+                end - self.current_line < *step
+            }
             (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
             _ => {
                 !matches!(
