@@ -280,22 +280,42 @@ fn backup_restore_does_not_create_state_through_a_symlink() {
 
 #[test]
 fn backup_restore_does_not_skip_an_unreadable_latest_archive() {
-    let backup = Backup::new();
-    let older = write_file(&backup.root, "older.txt", "old foo\n");
-    sedx_isolated(&backup.root)
-        .arg("s/foo/bar/")
-        .arg(&older)
-        .assert()
-        .success();
+    for contents in [None, Some(b"{".as_slice())] {
+        let backup = Backup::new();
+        let newer = write_file(&backup.root, "newer.txt", "new foo\n");
+        sedx_isolated(&backup.root)
+            .arg("s/foo/bar/")
+            .arg(&newer)
+            .assert()
+            .success();
 
-    let id = "unreadable-archive";
-    let unreadable = backup.dir.parent().unwrap().join(id);
-    fs::create_dir(&unreadable).unwrap();
-    fs::write(unreadable.join("operation.json"), "{").unwrap();
-    backup.reject(&["rollback"], "Cannot select the latest backup");
-    assert_eq!(fs::read(older).unwrap(), b"old bar\n");
-    assert_eq!(fs::read(unreadable.join("operation.json")).unwrap(), b"{");
-    backup.restore();
+        let unreadable = fs::read_dir(backup.dir.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &backup.dir)
+            .unwrap();
+        let metadata = unreadable.join("operation.json");
+        if let Some(contents) = contents {
+            fs::write(&metadata, contents).unwrap();
+        } else {
+            fs::remove_file(&metadata).unwrap();
+        }
+
+        backup.reject(&["rollback"], "Cannot select the latest backup");
+        assert_eq!(fs::read(&newer).unwrap(), b"new bar\n");
+        assert!(unreadable.join("payloads/file-0.gz").is_file());
+        match contents {
+            Some(contents) => assert_eq!(fs::read(metadata).unwrap(), contents),
+            None => assert!(!metadata.exists()),
+        }
+        sedx_isolated(&backup.root)
+            .args(["rollback", &backup.id])
+            .assert()
+            .success();
+        assert_eq!(fs::read(&backup.first).unwrap(), b"one foo\n");
+        assert_eq!(fs::read(&backup.second).unwrap(), b"two foo\n");
+        assert_eq!(fs::read(newer).unwrap(), b"new bar\n");
+    }
 }
 
 #[cfg(unix)]

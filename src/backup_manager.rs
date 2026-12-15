@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write, copy as io_copy};
 use std::path::{Component, Path, PathBuf, absolute};
 use std::sync::LazyLock;
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 use uuid::Uuid;
 
 const MAX_BACKUPS: usize = 50;
@@ -97,6 +97,71 @@ fn archive_members(dir: &Path) -> Result<HashSet<OsString>> {
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<_>>()
         .with_context(|| format!("Cannot list backup directory: {}", dir.display()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // Both paths are live, NUL-terminated strings. Use the syscall on Linux
+    // so the binary doesn't require a newer glibc for the renameat2 wrapper.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let source = wide(source);
+    let destination = wide(destination);
+    // Both paths are live, NUL-terminated strings. Zero flags disallow
+    // replacing the destination or falling back to a copy.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Protect existing empty directories. A competing publisher's completed
+    // archive is nonempty and cannot be replaced by a directory rename.
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn validate_backup_id(id: &str) -> Result<()> {
@@ -325,14 +390,14 @@ impl BackupManager {
             Uuid::new_v4().to_string().split_at(8).0
         );
         let backup_dir = store.join(&id);
-        fs::create_dir(&backup_dir).with_context(|| {
-            format!(
-                "Failed to create backup directory: {}",
-                backup_dir.display()
-            )
-        })?;
-
-        Self::write_archive(&id, expression, &backup_dir, original_paths)?;
+        // The dot puts staging directories outside the backup ID namespace,
+        // including when a killed process leaves one behind.
+        let staging = TempDir::with_prefix_in(".backup-", &store)
+            .context("Failed to create backup staging directory")?;
+        Self::write_archive(&id, expression, staging.path(), original_paths)?;
+        publish_archive(staging.path(), &backup_dir)
+            .with_context(|| format!("Failed to publish backup: {}", backup_dir.display()))?;
+        let _ = staging.keep();
 
         // Cleanup old backups
         self.cleanup_old_backups()?;
@@ -686,6 +751,19 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn archive_publication_rejects_an_existing_directory() {
+        let store = TempDir::new().unwrap();
+        let staging = TempDir::with_prefix_in(".backup-", store.path()).unwrap();
+        fs::write(staging.path().join("operation.json"), b"new archive").unwrap();
+        let published = store.path().join("existing");
+        fs::create_dir(&published).unwrap();
+
+        assert!(publish_archive(staging.path(), &published).is_err());
+        assert!(archive_members(&published).unwrap().is_empty());
+        assert!(staging.path().join("operation.json").is_file());
+    }
 
     /// Helper function to create a test file with content
     fn create_test_file(dir: &Path, name: &str, content: &str) -> PathBuf {

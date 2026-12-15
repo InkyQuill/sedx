@@ -68,6 +68,111 @@ fn rollback_restores_exact_original_bytes() {
 }
 
 #[test]
+fn rollback_ignores_abandoned_staging_directory() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "a", "foo\r\n");
+    sedx_isolated(home.path())
+        .arg("s/foo/bar/")
+        .arg(&file)
+        .assert()
+        .success();
+
+    let staging = backups_dir(home.path()).join(".backup-abandoned");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("operation.json"), b"{").unwrap();
+
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), b"foo\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_or_interrupted_backup_leaves_previous_operation_available() {
+    use std::fs;
+    use std::io;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    for interrupt in [false, true] {
+        // Keep the absolute paths short enough for the gzip binding to fit
+        // below the limit, so the failure occurs during the metadata write.
+        let home = tempfile::Builder::new()
+            .prefix("sx-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let first = write_file(home.path(), "a", "foo\r\n");
+        let second = write_file(home.path(), "b", "foo\n");
+        sedx_isolated(home.path())
+            .arg("s/foo/bar/")
+            .arg(&first)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+
+        let mut edit = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        edit.env("SEDX_HOME", home.path())
+            .arg("s/foo/bar/")
+            .arg(&second);
+        // SAFETY: The child hook only invokes async-signal-safe operations.
+        unsafe {
+            edit.pre_exec(move || {
+                let disposition = if interrupt {
+                    libc::SIG_DFL
+                } else {
+                    libc::SIG_IGN
+                };
+                let limit = libc::rlimit {
+                    rlim_cur: 200,
+                    rlim_max: 200,
+                };
+                if libc::signal(libc::SIGXFSZ, disposition) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = edit.output().unwrap();
+        if interrupt {
+            assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Failed to serialize metadata"),
+                "{output:?}"
+            );
+        }
+        let entries: Vec<_> = fs::read_dir(backups_dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        if interrupt {
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|name| name.starts_with(".backup-")));
+            assert!(entries.contains(&id));
+        } else {
+            assert_eq!(entries.as_slice(), std::slice::from_ref(&id));
+        }
+        sedx_isolated(home.path())
+            .args(["backup", "list"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&id));
+        assert_eq!(fs::read(&first).unwrap(), b"bar\n");
+        sedx_isolated(home.path())
+            .arg("rollback")
+            .assert()
+            .success();
+        assert_eq!(fs::read(first).unwrap(), b"foo\r\n");
+        assert_eq!(fs::read(second).unwrap(), b"foo\n");
+    }
+}
+
+#[test]
 fn history_lists_recent_backups() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "in.txt", "aaa\n");
