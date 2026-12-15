@@ -16,6 +16,7 @@ use tempfile::tempdir;
 
 const CORPUS: &str = include_str!("fixtures/gnu_sed/cases.json");
 const MODES: [Mode; 3] = [Mode::Stdin, Mode::Streaming, Mode::Memory];
+const INSERT_PRINT_NUMBER: &str = "insert-print-number";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -135,8 +136,6 @@ struct Case {
     #[serde(default)]
     printed: Vec<String>,
     sedx_error: Option<String>,
-    #[serde(default)]
-    check_original: bool,
     #[serde(default)]
     known: BTreeMap<String, Known>,
 }
@@ -432,7 +431,7 @@ fn compatibility_matrix() {
         }
         let mut used = BTreeSet::new();
         for original in [false, true] {
-            if original && !case.check_original {
+            if original && case.id != INSERT_PRINT_NUMBER {
                 continue;
             }
             for mode in MODES {
@@ -457,6 +456,33 @@ fn compatibility_matrix() {
                 .failures
                 .push(format!("{context}: unused exception {unused}"));
         }
+    }
+    // Keep the coverage requirements independent of the corpus under test.
+    let audit_ids = [("range", 20), ("bre", 12), ("insert", 6)]
+        .into_iter()
+        .flat_map(|(family, count)| (1..=count).map(move |number| format!("{family}-{number:02}")));
+    let control_ids = [
+        INSERT_PRINT_NUMBER,
+        "bre-parentheses",
+        "ere-parentheses",
+        "ere-no-final-lf",
+        "ere-invalid",
+        "mixed-eol-edit",
+    ];
+    for id in audit_ids.chain(control_ids.map(str::to_owned)) {
+        if !ids.contains(&id) {
+            report.failures.push(format!("missing required case {id}"));
+        }
+    }
+    if let Some(case) = cases.iter().find(|case| case.id == INSERT_PRINT_NUMBER)
+        && case
+            .sedx_script
+            .as_ref()
+            .is_none_or(|script| script == &case.gnu_script)
+    {
+        report.failures.push(format!(
+            "{INSERT_PRINT_NUMBER}: missing distinct adapted script for stdin, --streaming and --no-streaming"
+        ));
     }
     report.finish();
 }

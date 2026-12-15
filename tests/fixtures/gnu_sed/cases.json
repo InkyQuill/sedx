@@ -556,11 +556,10 @@
     "printed": ["4"],
     "known": {
       "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\n4\ndd\n", "stderr": ""},
-      "stdin-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "stderr": ""},
-      "--streaming-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []},
-      "--no-streaming-original": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []}
-    },
-    "check_original": true
+      "stdin-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "stderr": ""},
+      "--streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []},
+      "--no-streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []}
+    }
   },
   {
     "id": "bre-parentheses",

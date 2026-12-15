@@ -66,6 +66,8 @@ backslash followed by a physical newline before the inserted text, followed
 by a newline before the next command. The corresponding SedX form uses
 inline text and semicolon separators. The line-number control also runs
 the original GNU form through all three SedX routes to track that parser gap.
+The test runner requires the audited IDs and controls independently of the
+fixture records. Both script forms are mandatory for the line-number control.
 
 For a new case, add an ID, source task, locale, dialect, input, scripts and
 the GNU sed 4.10 observation. JSON strings represent UTF-8 bytes and arrays
