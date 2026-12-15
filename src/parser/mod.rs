@@ -46,6 +46,10 @@ impl Parser {
     }
 }
 
+fn uses_bre(parser: Option<&Parser>) -> bool {
+    parser.is_some_and(|parser| parser.regex_flavor == RegexFlavor::BRE)
+}
+
 // Parsing and processing both recurse through groups and nested addresses.
 const MAX_NESTING: usize = 128;
 
@@ -115,8 +119,9 @@ fn parse_commands<'a>(
             let args = &input[args_start..];
             let trailing = match ch {
                 's' => {
-                    let tail = substitution::substitution_fields(args)?.2;
-                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity)?;
+                    let bre = uses_bre(parser);
+                    let tail = substitution::substitution_fields(args, bre)?.2;
+                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity, bre)?;
                     tail
                 }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
