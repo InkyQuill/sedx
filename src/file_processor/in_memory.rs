@@ -90,7 +90,11 @@ pub struct CycleState {
     /// Ordered prints, inserted text, and automatic output
     pub output_lines: Vec<String>,
 
-    /// Output from commands that print to stdout but not to the output stream (=, F)
+    /// Legacy reporting buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub side_effects: Vec<String>,
 
     /// Legacy insertion buffer retained for callers of the public CycleState API.
@@ -173,7 +177,8 @@ enum CycleOutput {
     Default,
     Insert,
     Print,
-    PrintFirstLine,
+    LineNumber,
+    Filename,
 }
 
 #[derive(Default)]
@@ -326,7 +331,7 @@ impl FileProcessor {
         if self.dry_run {
             return Ok(result_lines.len());
         }
-        let new_content = result_lines.join("\n") + "\n";
+        let new_content = lines_as_diff_text(&result_lines);
         path_policy::open_output(file_path, false)?
             .write_all(new_content.as_bytes())
             .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
@@ -353,7 +358,6 @@ impl FileProcessor {
         // Keep the origin of each output line in command order.
         let mut output_kinds = Vec::new();
         let mut suppressed_lines = Vec::new();
-        let mut filename_indices = Vec::new();
         let mut reported_filename = false;
 
         'cycles: while let Some(line) = state.line_iter.current_line() {
@@ -363,7 +367,6 @@ impl FileProcessor {
             state.deleted = false;
             state.appended_after.clear();
             state.output_lines.clear();
-            state.side_effects.clear();
 
             let num_commands = commands.len();
             let mut pc: usize = 0;
@@ -389,7 +392,6 @@ impl FileProcessor {
                     &mut ranges,
                     selection,
                     &mut output_kinds,
-                    &mut filename_indices,
                 )?;
 
                 match result {
@@ -407,7 +409,7 @@ impl FileProcessor {
                         pc = 0;
                     }
                     CycleResult::Quit(_code) => {
-                        self.collect_cycle_output(
+                        reported_filename |= self.collect_cycle_output(
                             &mut state,
                             &mut output_kinds,
                             &mut full_output,
@@ -423,25 +425,12 @@ impl FileProcessor {
                         for text in state.appended_after.drain(..) {
                             full_output.push(text);
                         }
-                        reported_filename |= self.collect_side_effects(
-                            &mut state,
-                            &mut full_output,
-                            &mut filename_indices,
-                            filename.is_some(),
-                        );
                         break 'cycles;
                     }
                 }
             }
 
-            reported_filename |= self.collect_side_effects(
-                &mut state,
-                &mut full_output,
-                &mut filename_indices,
-                filename.is_some(),
-            );
-
-            self.collect_cycle_output(
+            reported_filename |= self.collect_cycle_output(
                 &mut state,
                 &mut output_kinds,
                 &mut full_output,
@@ -470,46 +459,27 @@ impl FileProcessor {
         Ok(full_output)
     }
 
-    fn collect_side_effects(
-        &mut self,
-        state: &mut CycleState,
-        full_output: &mut Vec<String>,
-        filename_indices: &mut Vec<usize>,
-        file_input: bool,
-    ) -> bool {
-        let reported_filename = file_input && !filename_indices.is_empty();
-        let mut indices = filename_indices.drain(..).peekable();
-        for (index, text) in state.side_effects.drain(..).enumerate() {
-            if indices.next_if_eq(&index).is_some() && file_input {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
-        }
-        reported_filename
-    }
-
     fn collect_cycle_output(
         &mut self,
         state: &mut CycleState,
         output_kinds: &mut Vec<CycleOutput>,
         full_output: &mut Vec<String>,
-        include_prints_in_output: bool,
-    ) {
+        stdin: bool,
+    ) -> bool {
+        let mut reported_filename = false;
         for (text, kind) in state.output_lines.drain(..).zip(output_kinds.drain(..)) {
-            if matches!(kind, CycleOutput::Default | CycleOutput::Insert) {
-                full_output.push(text);
-            } else if matches!(kind, CycleOutput::Print)
-                && !include_prints_in_output
-                && !self.no_default_output
-            {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
+            match kind {
+                CycleOutput::Default | CycleOutput::Insert => full_output.push(text),
+                _ => {
+                    if stdin || matches!(kind, CycleOutput::Print) && self.no_default_output {
+                        full_output.push(text.clone());
+                    }
+                    reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
+                    self.printed_lines.push(text);
+                }
             }
         }
+        reported_filename
     }
 
     fn select_command(
@@ -701,7 +671,6 @@ impl FileProcessor {
         ranges: &mut CommandRanges,
         selection: RangeMatch,
         output_kinds: &mut Vec<CycleOutput>,
-        filename_indices: &mut Vec<usize>,
     ) -> Result<CycleResult> {
         match cmd {
             Command::Next { .. } => self.apply_next_cycle(state, output_kinds),
@@ -819,14 +788,7 @@ impl FileProcessor {
                     let result = if selection == RangeMatch::Outside {
                         CycleResult::Continue
                     } else {
-                        self.apply_command_to_cycle(
-                            inner,
-                            state,
-                            ranges,
-                            selection,
-                            output_kinds,
-                            filename_indices,
-                        )?
+                        self.apply_command_to_cycle(inner, state, ranges, selection, output_kinds)?
                     };
                     ranges.path.pop();
                     if result != CycleResult::Continue {
@@ -875,12 +837,13 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::PrintLineNumber { .. } => {
-                state.side_effects.push(state.line_num.to_string());
+                output_kinds.push(CycleOutput::LineNumber);
+                state.output_lines.push(state.line_num.to_string());
                 Ok(CycleResult::Continue)
             }
             Command::PrintFilename { .. } => {
-                filename_indices.push(state.side_effects.len());
-                state.side_effects.push(state.current_filename.clone());
+                output_kinds.push(CycleOutput::Filename);
+                state.output_lines.push(state.current_filename.clone());
                 Ok(CycleResult::Continue)
             }
             Command::ClearPatternSpace { .. } => {
@@ -899,6 +862,8 @@ impl FileProcessor {
             output_kinds.push(CycleOutput::Default);
             state.output_lines.push(state.pattern_space.clone());
         }
+        output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
+        state.output_lines.append(&mut state.appended_after);
         if let Some(next) = state.line_iter.read_next() {
             state.pattern_space = next;
             state.line_num += 1;
@@ -932,10 +897,9 @@ impl FileProcessor {
         state: &mut CycleState,
         output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
-        if let Some(line) = state.pattern_space.lines().next() {
-            output_kinds.push(CycleOutput::PrintFirstLine);
-            state.output_lines.push(line.to_string());
-        }
+        let line = state.pattern_space.lines().next().unwrap_or("");
+        output_kinds.push(CycleOutput::Print);
+        state.output_lines.push(line.to_owned());
         Ok(CycleResult::Continue)
     }
 

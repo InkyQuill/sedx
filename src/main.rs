@@ -517,7 +517,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
 
 fn contains_explicit_print(commands: &[Command], substitutions_only: bool) -> bool {
     commands.iter().any(|command| match command {
-        Command::Print { .. } => !substitutions_only,
+        Command::Print { .. } | Command::PrintFirstLine { .. } => !substitutions_only,
         Command::Substitution { flags, .. } => flags.print,
         Command::Group { commands, .. } => contains_explicit_print(commands, substitutions_only),
         _ => false,

@@ -613,22 +613,18 @@ fn substitution_requires_a_separator_before_the_next_command() {
             .stdout(output);
     }
 
-    for (script, streaming_output, in_memory_output) in [
-        ("{s/foo/bar/;s/bar/baz/}", "baz\n", "baz\n"),
-        ("{s/foo/bar/;sXbarXbazX}", "baz\n", "baz\n"),
-        ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n", "baz\n"),
-        ("{s/foo/bar/;s;p;p;}", "bar\n", "bar\n"),
-        ("{s/foo/bar/;1s;p;p;}", "bar\n", "bar\n"),
-        ("{s/foo/bar/2; p; p; p}", "foo\n", "foo\n"),
-        // The in-memory writer terminates even empty output with a newline.
-        ("{s/foo/bar/;d}", "", "\n"),
-        ("{s/foo/bar/;/bar/d}", "", "\n"),
-        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n", "hello\nbar\n"),
+    for (script, output) in [
+        ("{s/foo/bar/;s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/;sXbarXbazX}", "baz\n"),
+        ("{s/foo/bar/;/bar/s/bar/baz/}", "baz\n"),
+        ("{s/foo/bar/;s;p;p;}", "bar\n"),
+        ("{s/foo/bar/;1s;p;p;}", "bar\n"),
+        ("{s/foo/bar/2; p; p; p}", "foo\n"),
+        ("{s/foo/bar/;d}", ""),
+        ("{s/foo/bar/;/bar/d}", ""),
+        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n"),
     ] {
-        for (mode, output) in [
-            ("--streaming", streaming_output),
-            ("--no-streaming", in_memory_output),
-        ] {
+        for mode in ["--streaming", "--no-streaming"] {
             let path = common::write_file(home.path(), "input.txt", "foo\n");
             common::sedx_isolated(home.path())
                 .args([mode, script])

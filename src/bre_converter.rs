@@ -87,27 +87,17 @@ pub fn convert_pcre_replacement(replacement: &str) -> String {
 
 fn convert_replacement(replacement: &str, dollar_refs: bool) -> String {
     let mut result = String::with_capacity(replacement.len());
-    let mut chars = replacement.chars();
+    let mut chars = replacement.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                Some(escaped @ ('0'..='9' | '&')) => {
-                    // Keep a trailing literal dollar separate from the
-                    // ampersand or capture token this escape produces.
-                    let trailing_dollars = result.bytes().rev().take_while(|&b| b == b'$').count();
-                    if !trailing_dollars.is_multiple_of(2) {
-                        result.push('$');
-                    }
-                    if escaped == '&' {
-                        result.push('&');
-                    } else {
-                        // Keep the following text outside the reference.
-                        result.push_str("${");
-                        result.push(escaped);
-                        result.push('}');
-                    }
-                }
+                Some('&') => result.push('&'),
                 Some('$') => result.push_str("$$"),
+                Some(digit @ '0'..='9') => {
+                    result.push_str("${");
+                    result.push(digit);
+                    result.push('}');
+                }
                 Some(other) => {
                     // The engine decodes newline and backslash escapes once.
                     result.push('\\');
@@ -115,8 +105,30 @@ fn convert_replacement(replacement: &str, dollar_refs: bool) -> String {
                 }
                 None => result.push('\\'),
             },
-            '$' if !dollar_refs => result.push_str("$$"),
-            '&' if !dollar_refs || !result.ends_with('$') => result.push_str("${0}"),
+            '$' if dollar_refs => {
+                result.push('$');
+                match chars.peek().copied() {
+                    Some('$') => {
+                        chars.next();
+                        result.push('$');
+                        if chars.next_if_eq(&'&').is_some() {
+                            result.push('&');
+                        }
+                    }
+                    Some('&') => {
+                        chars.next();
+                        result.push('&');
+                    }
+                    Some('\\') if matches!(chars.clone().nth(1), Some('0'..='9' | '&' | '$')) => {
+                        // This dollar is literal. Finish it before the next
+                        // escape emits a literal character or a capture.
+                        result.push('$');
+                    }
+                    _ => {}
+                }
+            }
+            '$' => result.push_str("$$"),
+            '&' => result.push_str("${0}"),
             _ => result.push(c),
         }
     }
