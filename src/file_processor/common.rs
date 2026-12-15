@@ -282,6 +282,16 @@ pub(super) struct PatternEdit {
 }
 
 impl PatternEdit {
+    pub fn insertion(input: usize, output: std::ops::Range<usize>) -> Self {
+        Self {
+            input: input..input,
+            output,
+            replacement: None,
+            report_replacement_source: false,
+            selection: None,
+        }
+    }
+
     pub fn selected_changes<T: PartialEq>(
         &self,
         old: &[T],

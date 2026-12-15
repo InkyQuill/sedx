@@ -484,6 +484,9 @@ fn compatibility_matrix() {
         "record-restart",
         "record-quit",
         "record-quit-discard",
+        "record-partial-insert",
+        "record-partial-append",
+        "record-quiet-partial-append",
     ];
     for id in audit_ids.chain(control_ids.map(str::to_owned)) {
         if !ids.contains(&id) {
@@ -521,11 +524,15 @@ fn changed_fixture_byte_fails_the_check() {
 }
 
 fn contract_command(dir: &Path, args: &[&str]) -> Output {
+    contract_command_with_input(dir, args, b"")
+}
+
+fn contract_command_with_input(dir: &Path, args: &[&str], input: &[u8]) -> Output {
     let output = run(
         common::sedx_isolated(&dir.join("state")).args(args),
         dir,
         "C",
-        b"",
+        input,
     )
     .unwrap_or_else(|e| panic!("{args:?}: {e}"));
     assert!(output.status.success(), "{args:?}: {output:?}");
@@ -575,18 +582,26 @@ fn check_file_contract(mode: &str) {
         result
     };
 
-    let print = r"1i\aa;1d;4=";
-    let preview = run_edit(print, true, "input");
-    check_untouched();
-    let applied = run_edit(print, false, "input");
-    check_untouched();
-    assert_eq!(preview, applied);
-    assert_eq!(applied["printed_lines"], json!(["4"]));
-    assert_eq!(applied["changes"], json!([]));
-    assert_eq!(
-        applied["summary"],
-        json!({"total": 0, "modified": 0, "added": 0, "deleted": 0})
-    );
+    for script in [r"1i\aa;1d;4=", r"1a\bb;2d;4="] {
+        let preview = run_edit(script, true, "input");
+        check_untouched();
+        let applied = run_edit(script, false, "input");
+        check_untouched();
+        assert_eq!(preview, applied);
+        assert_eq!(applied["printed_lines"], json!(["4"]));
+        assert_eq!(applied["changes"], json!([]));
+        assert_eq!(
+            applied["summary"],
+            json!({"total": 0, "modified": 0, "added": 0, "deleted": 0})
+        );
+        for flags in [&["--dry-run"][..], &[]] {
+            let args = [flags, &[mode, "--no-context", "-B", "-e", script, "input"]].concat();
+            let text = String::from_utf8(contract_command(dir, &args).stdout).unwrap();
+            assert!(!text.lines().any(|line| line.starts_with("L")), "{text:?}");
+            assert!(text.lines().any(|line| line == "4"), "{text:?}");
+            check_untouched();
+        }
+    }
 
     let change = "2s/bb/XX/";
     let mut preview = run_edit(change, true, "input");
@@ -698,6 +713,56 @@ fn record_provenance_matches_in_both_file_reports() {
             assert_eq!(fs::read(input_path).unwrap(), input.as_bytes());
         }
     }
+}
+
+#[test]
+fn partial_cancellation_keeps_added_and_deleted_records() {
+    let added = |line_number, content| {
+        json!({"line_number": line_number, "change_type": "added",
+               "content": content, "old_content": null})
+    };
+    let deleted = |line_number, content| {
+        json!({"line_number": line_number, "change_type": "deleted",
+               "content": content, "old_content": null})
+    };
+    let modified = |line_number, old_content, content| {
+        json!({"line_number": line_number, "change_type": "modified",
+               "content": content, "old_content": old_content})
+    };
+    check_record_reports(
+        r"1i\aa;1d;2s/bb/BB/",
+        false,
+        "aa\nbb\n",
+        "aa\nBB\n",
+        None,
+        &json!([added(1, "aa"), deleted(1, "aa"), modified(2, "bb", "BB")]),
+        "L1: + aa\nL1: - aa\nL2: ~ BB\n",
+    );
+    check_record_reports(
+        "1a\\dup\ndup;1i\\aa;1d;2d;4s/end/END/",
+        false,
+        "aa\ndup\ndup\nend",
+        "aa\ndup\ndup\ndup\nEND",
+        None,
+        &json!([
+            added(1, "aa"),
+            deleted(1, "aa"),
+            added(2, "dup"),
+            added(3, "dup"),
+            deleted(2, "dup"),
+            modified(5, "end", "END")
+        ]),
+        "L1: + aa\nL1: - aa\nL2: + dup\nL3: + dup\nL2: - dup\nL5: ~ END\n",
+    );
+    check_record_reports(
+        r"1a\aa;1n;2d;3p",
+        true,
+        "aa\naa\naa\n",
+        "aa\naa\n",
+        Some("aa"),
+        &json!([deleted(1, "aa"), added(1, "aa"), deleted(2, "aa")]),
+        "L1: - aa\nL1: + aa\nL2: - aa\n",
+    );
 }
 
 #[test]
@@ -985,7 +1050,7 @@ fn check_record_reports(
     let (modified, added, deleted) = (count("modified"), count("added"), count("deleted"));
     for mode in ["--streaming", "--no-streaming"] {
         let dir = tempdir().unwrap();
-        for name in ["preview", "apply"] {
+        for name in ["preview", "apply", "apply-text"] {
             fs::write(dir.path().join(name), input).unwrap();
         }
         let mut args = vec![mode, "--no-context", "-B"];
@@ -1019,20 +1084,34 @@ fn check_record_reports(
                 })
             );
         }
-        let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
-        assert!(
-            text.contains(expected_text),
-            "{mode} {script} {input:?}: {text:?}"
-        );
-        assert!(text.contains(&format!(
-            "Total: {total} changes ({modified} modified, {added} added, {deleted} deleted)"
-        )));
+        for (suffix, answer) in [
+            (&["--dry-run", "preview"][..], &b""[..]),
+            (&["--interactive", "apply-text"][..], &b"y\n"[..]),
+        ] {
+            let output = contract_command_with_input(
+                dir.path(),
+                &[args.as_slice(), suffix].concat(),
+                answer,
+            );
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                text.contains(expected_text),
+                "{mode} {script} {input:?}: {text:?}"
+            );
+            assert!(text.contains(&format!(
+                "Total: {total} changes ({modified} modified, {added} added, {deleted} deleted)"
+            )));
+        }
         assert_eq!(
             fs::read(dir.path().join("preview")).unwrap(),
             input.as_bytes()
         );
         assert_eq!(
             fs::read(dir.path().join("apply")).unwrap(),
+            rewritten.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.path().join("apply-text")).unwrap(),
             rewritten.as_bytes()
         );
     }

@@ -1689,7 +1689,7 @@ fn compare_rewrite_lines(
                     on_change(change)?;
                     changed = true;
                 }
-            } else if old != new {
+            } else if old != new || edit.replacement.is_none() {
                 for change in edit.changes(
                     old.iter().map(|line| original_line_text(line)),
                     new.iter().map(|line| output_line_text(line)),

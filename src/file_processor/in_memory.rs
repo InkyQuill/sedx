@@ -223,7 +223,7 @@ struct CommandRanges {
     output_start: usize,
     discards_pattern: bool,
     flush_on_quit: bool,
-    completed_patterns: Vec<(usize, usize)>,
+    completed_patterns: Vec<(usize, usize, usize)>,
 }
 
 // A successful n can finish more than one pattern within a single cycle.
@@ -243,9 +243,12 @@ fn record_selected_patterns(
         && kinds[ranges.output_start..]
             .iter()
             .any(|kind| matches!(kind, CycleOutput::Print(..)));
-    let last =
-        (!ranges.discards_pattern || discarded_with_selection).then_some((input.end, lines.len()));
-    for (input_end, event_end) in completed.chain(last) {
+    let last = (!ranges.discards_pattern || discarded_with_selection).then_some((
+        input.end,
+        lines.len(),
+        lines.len(),
+    ));
+    for (input_end, event_end, next_event) in completed.chain(last) {
         let output_start = output;
         let mut prefixes = Vec::new();
         let mut replacement = None;
@@ -280,7 +283,16 @@ fn record_selected_patterns(
             report_replacement_source,
             selection: Some(prefixes),
         });
-        event_start = event_end;
+        // A successful n finishes the pattern before releasing its queue.
+        let append_start = output;
+        output += lines[event_end..next_event]
+            .iter()
+            .map(|line| line.split('\n').count())
+            .sum::<usize>();
+        if output != append_start {
+            edits.push(PatternEdit::insertion(input_end, append_start..output));
+        }
+        event_start = next_event;
         input_start = input_end;
     }
     discarded_with_selection
@@ -290,6 +302,7 @@ fn diff_around_pattern_edits(
     content: &str,
     rewritten: &str,
     edits: &[PatternEdit],
+    quiet: bool,
 ) -> Vec<LineChange> {
     let original: Vec<_> = content.split_inclusive('\n').collect();
     let rewritten: Vec<_> = rewritten.split_inclusive('\n').collect();
@@ -326,7 +339,7 @@ fn diff_around_pattern_edits(
         );
         let old = &original[edit.input.clone()];
         let new = &rewritten[output_start..next_output];
-        if edit.selection.is_some() && old != new {
+        if edit.selection.is_some() && (quiet || old != new) {
             changes.extend(edit.selected_changes(
                 old,
                 new,
@@ -334,7 +347,7 @@ fn diff_around_pattern_edits(
                 |line| original_line_text(line.as_bytes()),
                 |line| output_line_text(line.as_bytes()),
             ));
-        } else if old == new {
+        } else if old == new && (edit.replacement.is_some() || edit.selection.is_some()) {
             changes.extend(new.iter().enumerate().map(|(index, line)| LineChange {
                 line_number: output_start + index + 1,
                 change_type: ChangeType::Unchanged,
@@ -454,7 +467,7 @@ impl FileProcessor {
             return Ok((report, None));
         }
         let diff = if content != new_text && !edits.is_empty() {
-            diff_around_pattern_edits(&content, &new_text, &edits)
+            diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
         } else {
             diff_line_changes(&content, &new_text, true)
         };
@@ -653,6 +666,7 @@ impl FileProcessor {
                 && let Some(edits) = &mut edits
             {
                 let mut output = output_count;
+                let mut input = cycle_input_start;
                 for (index, (line, kind)) in
                     state.output_lines.iter().zip(&output_kinds).enumerate()
                 {
@@ -668,6 +682,13 @@ impl FileProcessor {
                                 sources: state.output_sources.remove(&index).unwrap_or_default(),
                             }]),
                         });
+                        input = end;
+                    } else if matches!(kind, CycleOutput::Insert)
+                        && (!ranges.discards_pattern || index < ranges.output_start)
+                    {
+                        // The discard edit already includes insertions emitted
+                        // while processing the discarded pattern.
+                        edits.push(PatternEdit::insertion(input, output..output + count));
                     }
                     if self.writes_cycle_output(*kind, include_prints_in_output) {
                         output += count;
@@ -750,6 +771,12 @@ impl FileProcessor {
                         .iter()
                         .map(|line| line.split('\n').count())
                         .sum::<usize>();
+                if output_count != pattern_output_end {
+                    edits.push(PatternEdit::insertion(
+                        state.line_num,
+                        pattern_output_end..output_count,
+                    ));
+                }
                 if quit {
                     edits.push(PatternEdit {
                         input: state.line_num..state.line_num,
@@ -1246,12 +1273,15 @@ impl FileProcessor {
             state.emit_pattern(false);
         }
         output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
+        let pattern_end = state.output_lines.len();
         state.output_lines.append(&mut state.appended_after);
         if let Some(next) = state.line_iter.read_next() {
             if self.no_default_output {
-                ranges
-                    .completed_patterns
-                    .push((state.line_num, state.output_lines.len()));
+                ranges.completed_patterns.push((
+                    state.line_num,
+                    pattern_end,
+                    state.output_lines.len(),
+                ));
             }
             ranges.pattern_start = state.line_num;
             ranges.output_start = state.output_lines.len();

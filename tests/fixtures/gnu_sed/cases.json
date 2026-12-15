@@ -760,5 +760,52 @@
       "stderr": ""
     },
     "file": ""
+  },
+  {
+    "id": "record-partial-insert",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1i\\\naa\n1d;2s/bb/BB/",
+    "sedx_script": "1i\\aa;1d;2s/bb/BB/",
+    "gnu": {
+      "status": 0,
+      "stdout": "aa\nBB\n",
+      "stderr": ""
+    },
+    "file": "aa\nBB\n"
+  },
+  {
+    "id": "record-partial-append",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "aa\ndup\ndup\nend",
+    "gnu_script": "1a\\\ndup\\\ndup\n1i\\\naa\n1d;2d;4s/end/END/",
+    "sedx_script": "1a\\dup\ndup;1i\\aa;1d;2d;4s/end/END/",
+    "gnu": {
+      "status": 0,
+      "stdout": "aa\ndup\ndup\ndup\nEND",
+      "stderr": ""
+    },
+    "file": "aa\ndup\ndup\ndup\nEND"
+  },
+  {
+    "id": "record-quiet-partial-append",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\naa\naa\n",
+    "gnu_script": "1a\\\naa\n1n;2d;3p",
+    "sedx_script": "1a\\aa;1n;2d;3p",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "aa\naa\n",
+      "stderr": ""
+    },
+    "file": "aa\naa\n",
+    "printed": ["aa"]
   }
 ]
