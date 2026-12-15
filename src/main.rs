@@ -139,8 +139,8 @@ fn execute_stdin(
         .context("Failed to parse expression")?;
 
     path_policy::validate_script(&commands)?;
-    let mut input = String::new();
-    io::stdin().read_to_string(&mut input)?;
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input)?;
 
     let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
     processor.set_no_default_output(quiet);
@@ -148,7 +148,7 @@ fn execute_stdin(
 
     io::stdout()
         .lock()
-        .write_all(processor.apply_stdin(&input)?.as_bytes())?;
+        .write_all(&processor.apply_stdin_bytes(&input)?)?;
     Ok(())
 }
 
@@ -340,9 +340,7 @@ fn execute_command(
                     let changed = rewrite.is_some();
                     if !dry_run && let Some((before, after)) = rewrite {
                         let prepared = file_processor::streaming::PreparedRewrite::from_bytes(
-                            file_path,
-                            before.as_bytes(),
-                            after.as_bytes(),
+                            file_path, &before, &after,
                         )?;
                         prepared_rewrites.insert(file_path, prepared);
                     }

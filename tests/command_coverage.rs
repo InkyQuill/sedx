@@ -553,7 +553,7 @@ fn substitution_bytes_match_across_processors() {
         ("-B", r"s/\(a\)/\x24\1/", "a\n", "$a\n"),
         ("-E", r"s/(a)/\x24\1/", "a\n", "$a\n"),
         ("-E", r"s/(a)/\x241/", "a\n", "$1\n"),
-        ("-E", r"s/(a)/\u0024&/2g", "aaa\n", "a$a$a\n"),
+        ("-E", r"s/(a)/\u0024&/2g", "aaa\n", "a0024a0024a\n"),
         ("-E", r"s/(a)/\x26\1/", "a\n", "&a\n"),
         (
             "",
@@ -570,7 +570,7 @@ fn substitution_bytes_match_across_processors() {
         ("", r"s§a\§b§x\§y;z§;s/z/Z/", "a§b\n", "x§y;Z\n"),
         ("-E", r"s/(a)/\10_\1x/2i", "aAa\n", "aA0_Axa\n"),
         ("-E", r"s/foo/[&]\n\\n/", "foo\n", "[foo]\n\\n\n"),
-        ("-B", r"s/\(a\)/\&\1$1/0", "aa\n", "&a$1&a$1\n"),
+        ("-B", r"s/\(a\)/\&\1$1/g", "aa\n", "&a$1&a$1\n"),
         ("-B", r"s/\\/X/g", "a\\b\n", "aXb\n"),
         ("-B", r"s|a\|b|X|", "a|b\n", "X\n"),
         ("-E", r"s|a\|b|X|", "a|b\n", "X|b\n"),

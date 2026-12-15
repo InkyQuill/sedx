@@ -1,0 +1,153 @@
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::sync::Mutex;
+
+use anyhow::{Result, bail, ensure};
+
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[link(name = "sedx_locale_regex", kind = "static")]
+unsafe extern "C" {
+    fn sedx_compile(
+        regex: *mut libc::regex_t,
+        pattern: *const libc::c_char,
+        len: libc::size_t,
+        extended: i32,
+        insensitive: i32,
+        multiline: i32,
+        groups: *mut usize,
+    ) -> *const libc::c_char;
+}
+
+pub(super) struct LocaleRegex {
+    regex: libc::regex_t,
+    locale: Locale,
+    pub(super) groups: usize,
+}
+
+impl LocaleRegex {
+    pub(super) fn new(
+        pattern: &[u8],
+        extended: bool,
+        insensitive: bool,
+        multiline: bool,
+    ) -> Result<Self> {
+        let mut groups = 0;
+        let locale = Locale::from_environment()?;
+        let mut regex = MaybeUninit::uninit();
+        let error = locale.with_active(|| {
+            // The GNU compiler uses a process-wide syntax setting. Keep our
+            // calls serialized until the shim restores the previous value.
+            let _guard = COMPILE_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: the shim initializes regex storage and reads exactly
+            // pattern.len() bytes. The diagnostic, if any, is a static string.
+            unsafe {
+                sedx_compile(
+                    regex.as_mut_ptr(),
+                    pattern.as_ptr().cast(),
+                    pattern.len(),
+                    extended.into(),
+                    insensitive.into(),
+                    multiline.into(),
+                    &mut groups,
+                )
+            }
+        })?;
+        if !error.is_null() {
+            // SAFETY: glibc returns a NUL-terminated diagnostic.
+            let message = unsafe { CStr::from_ptr(error) };
+            bail!("{}", message.to_string_lossy());
+        }
+        // SAFETY: the compiler reported success.
+        let regex = unsafe { regex.assume_init() };
+        Ok(Self {
+            regex,
+            locale,
+            groups,
+        })
+    }
+
+    pub(super) fn search(
+        &self,
+        bytes: &[u8],
+        offset: usize,
+    ) -> Result<Option<super::sed_regex::Captures>> {
+        let mut bounds = [libc::regmatch_t {
+            rm_so: -1,
+            rm_eo: -1,
+        }; 10];
+        bounds[0].rm_so = offset.try_into()?;
+        bounds[0].rm_eo = bytes.len().try_into()?;
+        let code = self.locale.with_active(|| {
+            // SAFETY: REG_STARTEND bounds the read to the supplied slice, even
+            // across NUL. The ten entries hold the match and sed's groups 1..9.
+            unsafe {
+                libc::regexec(
+                    &self.regex,
+                    bytes.as_ptr().cast(),
+                    bounds.len(),
+                    bounds.as_mut_ptr(),
+                    libc::REG_STARTEND,
+                )
+            }
+        })?;
+        if code == libc::REG_NOMATCH {
+            return Ok(None);
+        }
+        ensure!(code == 0, "regex search failed (code {code})");
+        Ok(Some(bounds.map(|m| {
+            (m.rm_so >= 0).then_some(m.rm_so as usize..m.rm_eo as usize)
+        })))
+    }
+}
+
+impl Drop for LocaleRegex {
+    fn drop(&mut self) {
+        // SAFETY: the regex was initialized by the compiler and has a single owner.
+        unsafe { libc::regfree(&mut self.regex) };
+    }
+}
+
+struct Locale(libc::locale_t);
+
+impl Locale {
+    fn from_environment() -> Result<Self> {
+        // GNU sed starts in C and keeps it if setlocale(LC_ALL, "") fails.
+        Self::new(c"")
+            .or_else(|| Self::new(c"C"))
+            .ok_or_else(|| anyhow::anyhow!("unable to load the regex locale"))
+    }
+
+    fn new(name: &CStr) -> Option<Self> {
+        // SAFETY: name is NUL-terminated. A null base requests a new locale.
+        let locale = unsafe { libc::newlocale(libc::LC_ALL_MASK, name.as_ptr(), ptr::null_mut()) };
+        (!locale.is_null()).then(|| Self(locale))
+    }
+
+    fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
+        // SAFETY: self owns a live locale. uselocale only changes this thread.
+        let previous = unsafe { libc::uselocale(self.0) };
+        ensure!(!previous.is_null(), "unable to activate the regex locale");
+        let _restore = RestoreLocale(previous);
+        Ok(operation())
+    }
+}
+
+impl Drop for Locale {
+    fn drop(&mut self) {
+        // SAFETY: with_active restores the previous locale before this one is freed.
+        unsafe { libc::freelocale(self.0) };
+    }
+}
+
+struct RestoreLocale(libc::locale_t);
+
+impl Drop for RestoreLocale {
+    fn drop(&mut self) {
+        // SAFETY: the previous locale remains live for the duration of with_active.
+        unsafe { libc::uselocale(self.0) };
+    }
+}

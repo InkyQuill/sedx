@@ -1,14 +1,15 @@
+use super::common::{display_changes, display_text, sed_regex, store_literals};
 use crate::cli::RegexFlavor;
+use crate::command::AddressPattern;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, MixedRangeKey, MixedRangeState,
     Origins, PatternEdit, PatternRangeState, Record, SelectedPrefix, SubstitutionEngine,
-    contains_input_read, deleted_line, matches_address, negated_step_end, original_line_text,
-    output_line_text, source_line_content, write_record,
+    contains_input_read, deleted_line, negated_step_end, original_line_text, output_line_text,
+    source_line_content, write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
-use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -96,6 +97,7 @@ fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
 
 // Keep output positions independent of the input addresses used by commands.
 struct OutputWriter<W> {
+    byte_mode: bool,
     inner: W,
     pending_lf: bool,
     next_line: Option<usize>,
@@ -111,7 +113,15 @@ struct PatternPosition<'a> {
     output_start: Option<usize>,
 }
 
-fn read_source_line(reader: &mut impl BufRead) -> Option<io::Result<String>> {
+fn read_source_line(reader: &mut impl BufRead, byte_mode: bool) -> Option<io::Result<String>> {
+    if byte_mode {
+        let mut data = Vec::new();
+        return match reader.read_until(b'\n', &mut data) {
+            Ok(0) => None,
+            Ok(_) => Some(Ok(sed_regex::store(&data))),
+            Err(error) => Some(Err(error)),
+        };
+    }
     let mut line = String::new();
     match reader.read_line(&mut line) {
         Ok(0) => None,
@@ -128,10 +138,20 @@ impl<W> OutputWriter<W> {
 
 impl<W: Write> OutputWriter<W> {
     fn emit(&mut self, text: &str, terminated: bool) -> io::Result<()> {
+        let decoded;
+        let payload = if self.byte_mode {
+            decoded = sed_regex::bytes(text);
+            decoded.as_slice()
+        } else {
+            text.as_bytes()
+        };
         write_record(
             &mut self.inner,
             &mut self.pending_lf,
-            Record { text, terminated },
+            Record {
+                text: payload,
+                terminated,
+            },
         )?;
         if let Some(next_line) = &mut self.next_line {
             *next_line += text.split('\n').count();
@@ -308,7 +328,8 @@ impl StreamProcessor {
         }
     }
 
-    pub fn with_regex_flavor(commands: Vec<Command>, regex_flavor: RegexFlavor) -> Self {
+    pub fn with_regex_flavor(mut commands: Vec<Command>, regex_flavor: RegexFlavor) -> Self {
+        store_literals(&mut commands, regex_flavor);
         let mut processor = Self::new(commands);
         processor.sub_engine = SubstitutionEngine::new(regex_flavor);
         processor
@@ -633,6 +654,9 @@ impl StreamProcessor {
 
     fn spool_changes(&mut self, changes: &mut Vec<LineChange>) -> Result<()> {
         if let Some(records) = &mut self.change_records {
+            if self.sub_engine.byte_mode() {
+                display_changes(changes);
+            }
             for change in changes.drain(..) {
                 serde_json::to_writer(&mut *records, &change)?;
             }
@@ -656,7 +680,10 @@ impl StreamProcessor {
         self.mixed_range_states.clear();
         let mut negated_step_changes = HashMap::new();
         let track_edits = self.pattern_edits.is_some() && !stepped_changes.finding_endpoints;
+        self.sub_engine.reset_search();
+        let byte_mode = self.sub_engine.byte_mode();
         let mut writer = OutputWriter {
+            byte_mode,
             inner: writer,
             pending_lf: false,
             next_line: (collect_changes || track_edits).then_some(1),
@@ -670,7 +697,7 @@ impl StreamProcessor {
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries, None);
 
-        let mut lines = std::iter::from_fn(|| read_source_line(&mut reader)).peekable();
+        let mut lines = std::iter::from_fn(|| read_source_line(&mut reader, byte_mode)).peekable();
         let mut reported_filename = false;
         let mut unchanged_cycles = true;
 
@@ -1026,7 +1053,12 @@ impl StreamProcessor {
                         if should_apply {
                             self.effects.metadata = true;
                             reported_filename = true;
-                            self.record_print(&mut printed_lines, source_name);
+                            let name = if byte_mode {
+                                sed_regex::store(source_name.as_bytes())
+                            } else {
+                                source_name.to_owned()
+                            };
+                            self.record_print(&mut printed_lines, &name);
                         }
                     }
                     Command::Hold { range } => {
@@ -1272,6 +1304,10 @@ impl StreamProcessor {
             }
         }
 
+        self.sub_engine.check_search()?;
+        if byte_mode && self.change_records.is_none() {
+            display_changes(&mut changes);
+        }
         // Buffered lines are waiting for a later change to make them context.
         self.context_buffer.clear();
         if collect_changes {
@@ -1416,18 +1452,19 @@ impl StreamProcessor {
 
     fn record_print(&self, printed_lines: &mut Option<Vec<String>>, line: &str) {
         if let Some(printed_lines) = printed_lines {
+            let display = display_text(line, self.sub_engine.byte_mode());
             if self.print_line_to_stdout {
-                println!("{}", line);
+                println!("{}", display);
             }
-            printed_lines.push(line.to_owned());
+            printed_lines.push(display);
         }
     }
 
     fn check_pattern_range(
         &mut self,
         line: &str,
-        start_pat: &str,
-        end_pat: Option<&str>,
+        start_pat: AddressPattern<'_>,
+        end_pat: Option<AddressPattern<'_>>,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
         let state = self
@@ -1435,17 +1472,9 @@ impl StreamProcessor {
             .entry(range_key)
             .or_insert(PatternRangeState::LookingForStart);
 
-        let start_re = Regex::new(start_pat)
-            .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
-        let end_re = end_pat
-            .map(|pattern| {
-                Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))
-            })
-            .transpose()?;
-
         let in_range = match state {
             PatternRangeState::LookingForStart => {
-                if start_re.is_match(line) {
+                if self.sub_engine.matches_pattern(start_pat, line)? {
                     *state = PatternRangeState::InRange;
                     true
                 } else {
@@ -1453,10 +1482,11 @@ impl StreamProcessor {
                 }
             }
             PatternRangeState::InRange => {
-                if end_re
-                    .as_ref()
-                    .map_or(self.current_is_last_line, |regex| regex.is_match(line))
-                {
+                let ends_here = match end_pat {
+                    Some(pattern) => self.sub_engine.matches_pattern(pattern, line)?,
+                    None => self.current_is_last_line,
+                };
+                if ends_here {
                     *state = PatternRangeState::LookingForStart;
                 }
                 true
@@ -1469,7 +1499,7 @@ impl StreamProcessor {
     fn check_mixed_pattern_to_line(
         &mut self,
         line: &str,
-        start_pat: &str,
+        start_pat: AddressPattern<'_>,
         end_line: usize,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
@@ -1478,16 +1508,15 @@ impl StreamProcessor {
             .entry(range_key)
             .or_insert(MixedRangeState::LookingForPattern);
 
-        let start_re = Regex::new(start_pat)
-            .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
-
         // An enclosing group can skip the exact closing line.
         if matches!(state, MixedRangeState::InRangeUntilLine { target_line } if self.current_line > *target_line)
         {
             *state = MixedRangeState::LookingForPattern;
         }
         let in_range = match state {
-            MixedRangeState::LookingForPattern if start_re.is_match(line) => {
+            MixedRangeState::LookingForPattern
+                if self.sub_engine.matches_pattern(start_pat, line)? =>
+            {
                 if self.current_line < end_line {
                     *state = MixedRangeState::InRangeUntilLine {
                         target_line: end_line,
@@ -1512,15 +1541,13 @@ impl StreamProcessor {
         &mut self,
         line: &str,
         start_line: usize,
-        end_pat: &str,
+        end_pat: AddressPattern<'_>,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
         let state = self.mixed_range_states.entry(range_key).or_insert_with(|| {
             if start_line == 0 {
                 // A zero-start range is already open when the first line is read.
-                MixedRangeState::InRangeUntilPattern {
-                    end_pattern: end_pat.to_owned(),
-                }
+                MixedRangeState::InRangeUntilPattern
             } else {
                 MixedRangeState::LookingForPattern
             }
@@ -1528,16 +1555,12 @@ impl StreamProcessor {
 
         let in_range = match state {
             MixedRangeState::LookingForPattern if self.current_line >= start_line => {
-                *state = MixedRangeState::InRangeUntilPattern {
-                    end_pattern: end_pat.to_string(),
-                };
+                *state = MixedRangeState::InRangeUntilPattern;
                 true
             }
             MixedRangeState::LookingForPattern => false,
-            MixedRangeState::InRangeUntilPattern { end_pattern } => {
-                let end_re = Regex::new(end_pattern)
-                    .with_context(|| format!("Invalid regex pattern: {}", end_pattern))?;
-                if end_re.is_match(line) {
+            MixedRangeState::InRangeUntilPattern => {
+                if self.sub_engine.matches_pattern(end_pat, line)? {
                     *state = MixedRangeState::Finished;
                 }
                 true
@@ -1551,7 +1574,7 @@ impl StreamProcessor {
     fn check_relative_range(
         &mut self,
         line: &str,
-        pattern: &str,
+        pattern: AddressPattern<'_>,
         offset: isize,
         range_key: MixedRangeKey,
     ) -> Result<bool> {
@@ -1566,9 +1589,7 @@ impl StreamProcessor {
             }
         }
 
-        let pat_re =
-            Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))?;
-        if !pat_re.is_match(line) {
+        if !self.sub_engine.matches_pattern(pattern, line)? {
             return Ok(false);
         }
 
@@ -1618,7 +1639,7 @@ impl StreamProcessor {
     }
 
     fn address_matches_current(&self, address: &Address, line: &str) -> bool {
-        matches_address(
+        self.sub_engine.matches_address(
             address,
             &AddressContext {
                 line,
@@ -1652,7 +1673,7 @@ impl StreamProcessor {
             (LastLine, LineNumber(end)) => self.current_line >= *end,
             // A range that opens on the last line has no later input on
             // which to match a closing regex or a positive relative offset.
-            (LastLine, Pattern(_) | RangeEndPattern(_)) => false,
+            (LastLine, Pattern(_) | RangeEndPattern(_) | Regex { .. }) => false,
             (LastLine, Relative { offset, .. }) => *offset <= 0,
             (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
             _ => {
@@ -1663,7 +1684,7 @@ impl StreamProcessor {
                     self.mixed_range_states.get(&key),
                     Some(
                         MixedRangeState::InRangeUntilLine { .. }
-                            | MixedRangeState::InRangeUntilPattern { .. }
+                            | MixedRangeState::InRangeUntilPattern
                     )
                 )
             }
@@ -1689,52 +1710,55 @@ impl StreamProcessor {
             Negated(inner) => (inner.as_ref(), true),
             end => (end, false),
         };
-        match (start, end) {
-            (FirstLine, FirstLine) => Ok(self.address_matches_current(start, line)),
-            (Pattern(start_pat), Pattern(end_pat)) if start_pat == end_pat => {
-                let re = Regex::new(start_pat)
-                    .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
-                Ok(re.is_match(line))
+        let regex_selection = match (start.pattern(), end.pattern(), start, end) {
+            (Some(pattern), _, _, _) if start == end => {
+                self.sub_engine.matches_pattern(pattern, line)
             }
-            (Pattern(start_pat), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
-                self.check_pattern_range(line, start_pat, Some(end_pat), range_key)
+            (Some(first), Some(last), _, _) => {
+                self.check_pattern_range(line, first, Some(last), range_key)
             }
-            (Pattern(start_pat), LastLine) => {
-                self.check_pattern_range(line, start_pat, None, range_key)
+            (Some(first), _, _, LastLine) => self.check_pattern_range(line, first, None, range_key),
+            (Some(first), _, _, LineNumber(last)) => {
+                self.check_mixed_pattern_to_line(line, first, *last, range_key)
             }
-            (Pattern(start_pat), LineNumber(end_line)) => {
-                self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)
+            (Some(first), _, _, Relative { offset, .. }) => {
+                self.check_relative_range(line, first, *offset, range_key)
             }
-            (LineNumber(start_line), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
-                self.check_mixed_line_to_pattern(line, *start_line, end_pat, range_key)
+            (_, Some(last), LineNumber(first), _) => {
+                self.check_mixed_line_to_pattern(line, *first, last, range_key)
             }
-            (FirstLine, Pattern(end_pat) | RangeEndPattern(end_pat)) => {
-                self.check_mixed_line_to_pattern(line, 0, end_pat, range_key)
+            (_, Some(last), FirstLine, _) => {
+                self.check_mixed_line_to_pattern(line, 0, last, range_key)
             }
-            (Pattern(start_pat), Relative { base: _, offset }) => {
-                self.check_relative_range(line, start_pat, *offset, range_key)
-            }
-            (LineNumber(start), LineNumber(end)) => {
-                Ok(self.current_line >= *start && self.current_line <= *start.max(end))
-            }
-            (LineNumber(start), Relative { offset, .. }) => {
-                let end = start.saturating_add_signed(*offset);
-                Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
-            }
-            (
-                LastLine,
-                LastLine | LineNumber(_) | Pattern(_) | RangeEndPattern(_) | Relative { .. },
-            ) => Ok(self.current_is_last_line),
-            (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
-            (Step { start, step }, LineNumber(end)) => {
-                Ok(self.current_line <= *end && self.check_stepping(*start, *step))
-            }
-            (Step { start, step }, _) | (_, Step { start, step }) => {
-                Ok(self.check_stepping(*start, *step))
-            }
-            _ => Ok(false),
-        }
-        .map(|selected| selected ^ negated)
+            _ => match (start, end) {
+                (FirstLine, FirstLine) => Ok(self.address_matches_current(start, line)),
+                (LineNumber(start), LineNumber(end)) => {
+                    Ok(self.current_line >= *start && self.current_line <= *start.max(end))
+                }
+                (LineNumber(start), Relative { offset, .. }) => {
+                    let end = start.saturating_add_signed(*offset);
+                    Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
+                }
+                (
+                    LastLine,
+                    LastLine
+                    | LineNumber(_)
+                    | Pattern(_)
+                    | RangeEndPattern(_)
+                    | Regex { .. }
+                    | Relative { .. },
+                ) => Ok(self.current_is_last_line),
+                (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
+                (Step { start, step }, LineNumber(end)) => {
+                    Ok(self.current_line <= *end && self.check_stepping(*start, *step))
+                }
+                (Step { start, step }, _) | (_, Step { start, step }) => {
+                    Ok(self.check_stepping(*start, *step))
+                }
+                _ => Ok(false),
+            },
+        };
+        regex_selection.map(|selected| selected ^ negated)
     }
 }
 

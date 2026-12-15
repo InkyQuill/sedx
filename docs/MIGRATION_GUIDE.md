@@ -31,13 +31,15 @@ In BRE substitution patterns, bare `+`, `?`, `|`, `()`, and `{}` match literal c
 
 If one of these characters is also the substitution delimiter, a backslash quotes it as a literal. For example, `s/a+b/X/` and `s+a\+b+X+` both match `a+b` in BRE. Use a different delimiter to spell the operator, as in `s/a\+b/X/`. Delimiters can occur inside bracket expressions, as in `s/[a/]/X/`.
 
-When `-` is the delimiter, both `s-^[a-z]$-X-` and `s-^[a\-z]$-X-` match the same range. Put a literal hyphen first or last in the class, as in `[-az]` or `[az-]`.
+In GNU sed, a backslash inside a bracket expression can itself be
+a range endpoint. A hyphen inside the class needs no delimiter quoting.
+Put a literal hyphen first or last in the class, as in `[-az]` or `[az-]`.
 
 Older SedX releases could treat bare BRE punctuation as operators. Update affected substitutions to use escaped BRE operators or select `-E` for ERE syntax. ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
 
 ## Compatibility limits
 
-SedX does not implement `y` (transliterate), `l` (escaped listing), `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or GNU replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+SedX does not implement `y` (transliterate), `l` (escaped listing), `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
 Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
 

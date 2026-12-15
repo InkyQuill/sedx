@@ -22,13 +22,16 @@ pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
             continue;
         }
         match flag {
+            'm' | 'M' => out.multiline = true,
             'g' => out.global = true,
             'p' => out.print = true,
             'i' | 'I' => out.case_insensitive = true,
             // check_substitution_tail excludes joined commands before
             // accepting legacy suffixes such as sg and 2s.
             's' => (),
-            _ => bail!("unknown substitution flag '{flag}' (expected g, p, i, I or a number)"),
+            _ => {
+                bail!("unknown substitution flag '{flag}' (expected g, p, i, I, m, M or a number)")
+            }
         }
         flags = &flags[flag.len_utf8()..];
     }
@@ -41,21 +44,21 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
         .filter(|&(_, ch)| ch == 's')
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
     let (_, fields) = super::split_at_command(cmd, pos, 's')?;
-    check_substitution_tail(substitution_fields(fields, false)?.2, 0, true, false)?;
+    check_substitution_tail(substitution_fields(fields)?.2, 0, true)?;
     parse_substitution_at(cmd, pos, None)
 }
 
 fn is_substitution_flag(ch: char) -> bool {
-    matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9')
+    matches!(ch, 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9')
 }
 
 // A candidate substitution may itself end in a legacy suffix. Check only
 // that suffix here, without looking for more fields in the following commands.
-fn substitution_boundary(tail: &str, group_depth: usize, bre: bool) -> Option<&str> {
+fn substitution_boundary(tail: &str, group_depth: usize) -> Option<&str> {
     let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}')).unwrap_or(tail.len());
     let (suffix, rest) = tail.split_at(end);
     if suffix.trim_end().contains(char::is_whitespace)
-        || check_substitution_tail(suffix, group_depth, false, bre).is_err()
+        || check_substitution_tail(suffix, group_depth, false).is_err()
     {
         return None;
     }
@@ -68,7 +71,6 @@ pub(super) fn check_substitution_tail(
     tail: &str,
     group_depth: usize,
     check_brace_ambiguity: bool,
-    bre: bool,
 ) -> Result<()> {
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
@@ -91,8 +93,8 @@ pub(super) fn check_substitution_tail(
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
                 if group_depth != 0 && delimiter == '}' {
                     return check_brace_ambiguity
-                        && substitution_fields(fields, bre).is_ok_and(|(_, _, tail)| {
-                            substitution_boundary(tail, group_depth, bre).is_some_and(|rest| {
+                        && substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                            substitution_boundary(tail, group_depth).is_some_and(|rest| {
                                 !rest.is_empty()
                                     && super::closes_enclosing_groups(rest, group_depth)
                             })
@@ -100,7 +102,7 @@ pub(super) fn check_substitution_tail(
                 }
                 if matches!(delimiter, ';' | '}') {
                     // A boundary character can itself open a substitution.
-                    return substitution_fields(fields, bre).is_ok();
+                    return substitution_fields(fields).is_ok();
                 }
                 let end = super::find_unescaped(fields, |ch| matches!(ch, ';' | '}'))
                     .unwrap_or(fields.len());
@@ -119,8 +121,8 @@ pub(super) fn check_substitution_tail(
                 // The apparent suffix may open a field that spans the first
                 // semicolon or brace. Require a command boundary after both
                 // fields so "sg;s/g/g/" keeps its legacy interpretation.
-                substitution_fields(fields, bre).is_ok_and(|(_, _, tail)| {
-                    substitution_boundary(tail, group_depth, bre).is_some_and(|rest| {
+                substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                    substitution_boundary(tail, group_depth).is_some_and(|rest| {
                         rest.is_empty() || rest.starts_with(';') || group_depth != 0
                     })
                 })
@@ -149,13 +151,29 @@ pub(super) fn parse_substitution_at(
     parser: Option<&super::Parser>,
 ) -> Result<Command> {
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
-    let bre = super::uses_bre(parser);
-    let (pattern, replacement, flags) = substitution_fields(fields, bre)?;
+    let (pattern, replacement, flags) = substitution_fields(fields)?;
     let flags = flags.trim_end();
     if flags.contains(char::is_whitespace) {
         bail!("unexpected content after substitution command (expected ';')");
     }
-    let flags = fold_substitution_flags(flags)?;
+    let parsed_flags = fold_substitution_flags(flags)?;
+    if parser.is_some_and(|p| p.regex_flavor != crate::cli::RegexFlavor::PCRE) {
+        if flags.contains('s') {
+            bail!("unknown substitution flag 's'");
+        }
+        if flags.matches('g').count() > 1 || flags.matches('p').count() > 1 {
+            bail!("duplicate substitution flag");
+        }
+        if parsed_flags.nth == Some(0) {
+            bail!("substitution number cannot be zero");
+        }
+    }
+    if parser.is_some_and(|p| p.regex_flavor == crate::cli::RegexFlavor::PCRE)
+        && parsed_flags.multiline
+    {
+        bail!("multiline flags require BRE or ERE mode");
+    }
+    let flags = parsed_flags;
     // Convert while the delimiter is known. The unflavored public parser
     // returns the original fields for callers inspecting syntax.
     let (pattern, replacement) = if let Some(parser) = parser {
@@ -163,9 +181,18 @@ pub(super) fn parse_substitution_at(
             .chars()
             .next()
             .ok_or_else(|| anyhow!("missing delimiter"))?;
-        let pattern = if bre {
-            crate::bre_converter::convert_bre_pattern(pattern, Some(delimiter))
-        } else {
+        if parser.regex_flavor != crate::cli::RegexFlavor::PCRE {
+            if !delimiter.is_ascii() {
+                bail!("delimiter character is not a single-byte character");
+            }
+            return Ok(Command::Substitution {
+                pattern: super::unquote_field(pattern, delimiter, true),
+                replacement: super::unquote_field(replacement, delimiter, false),
+                flags,
+                range: parse_optional_range(address)?,
+            });
+        }
+        let pattern = {
             convert_field(
                 pattern,
                 delimiter,
@@ -203,18 +230,13 @@ pub(super) fn parse_substitution_at(
 }
 
 // Return borrowed fields so locating their boundaries leaves regex and replacement escapes intact.
-pub(super) fn substitution_fields(input: &str, bre: bool) -> Result<(&str, &str, &str)> {
+pub(super) fn substitution_fields(input: &str) -> Result<(&str, &str, &str)> {
     let delimiter = input
         .chars()
         .next()
         .ok_or_else(|| anyhow!("missing delimiter after 's'"))?;
     let pattern = &input[delimiter.len_utf8()..];
-    let pattern_end = if bre {
-        find_bre_pattern_end(pattern, delimiter)
-    } else {
-        super::find_unescaped(pattern, |ch| ch == delimiter)
-    };
-    let pattern_end = pattern_end.ok_or_else(|| {
+    let pattern_end = super::find_pattern_end(pattern, delimiter).ok_or_else(|| {
         anyhow!("missing closing delimiter: missing second '{delimiter}' delimiter after pattern")
     })?;
     let replacement = &pattern[pattern_end + delimiter.len_utf8()..];
@@ -229,29 +251,6 @@ pub(super) fn substitution_fields(input: &str, bre: bool) -> Result<(&str, &str,
         &replacement[..replacement_end],
         &replacement[replacement_end + delimiter.len_utf8()..],
     ))
-}
-
-fn find_bre_pattern_end(mut input: &str, delimiter: char) -> Option<usize> {
-    let len = input.len();
-    while let Some(ch) = input.chars().next() {
-        if ch == delimiter {
-            return Some(len - input.len());
-        }
-        let width = match ch {
-            '[' => match crate::bre_converter::bracket_len(input) {
-                Some(width) => width,
-                // Leave malformed classes for regex compilation to diagnose.
-                None => {
-                    return super::find_unescaped(input, |ch| ch == delimiter)
-                        .map(|pos| len - input.len() + pos);
-                }
-            },
-            '\\' => 1 + input[1..].chars().next()?.len_utf8(),
-            _ => ch.len_utf8(),
-        };
-        input = &input[width..];
-    }
-    None
 }
 
 // Only an unpaired backslash quotes the delimiter. Convert the intervening

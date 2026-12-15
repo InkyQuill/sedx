@@ -1,7 +1,7 @@
 //! BRE to PCRE Converter
 //!
 //! This module provides automatic conversion from Basic Regular Expressions (BRE)
-//! to Perl-Compatible Regular Expressions (PCRE), providing GNU sed compatibility.
+//! to the syntax accepted by the current Rust regex backend.
 
 /// Convert Basic Regular Expression (BRE) to Perl-Compatible Regular Expression (PCRE)
 ///
@@ -14,8 +14,8 @@
 /// - `\+` → `+` - Remove escape from plus quantifier
 /// - `\?` → `?` - Remove escape from question mark
 /// - `\|` → `|` - Remove escape from alternation
-/// - `\1`..\`\9` → `$1`..`$9` - Convert backreferences to Rust regex style
-/// - `\&` → `$&` - Convert match backreference
+/// - Search backreferences stay intact so the backend can report them as unsupported.
+/// - `\&` → `&` - Match a literal ampersand in a search pattern.
 /// - Unescaped group, interval, alternation and quantifier punctuation is literal.
 /// - Preserve the regex syntax within bracket expressions and doubled backslashes.
 pub fn convert_bre_to_pcre(pattern: &str) -> String {
@@ -43,10 +43,7 @@ pub(crate) fn convert_bre_pattern(pattern: &str, delimiter: Option<char>) -> Str
                     }
                 }
                 Some((_, escaped)) if !in_class && is_bre_operator(escaped) => result.push(escaped),
-                Some((_, escaped @ ('1'..='9' | '&'))) if !in_class => {
-                    result.push('$');
-                    result.push(escaped);
-                }
+                Some((_, '&')) if !in_class => result.push('&'),
                 Some((_, escaped)) => {
                     result.push('\\');
                     result.push(escaped);
@@ -82,10 +79,8 @@ pub(crate) fn bracket_len(input: &str) -> Option<usize> {
         body = &body[ch.len_utf8()..];
         match ch {
             ']' => return Some(input.len() - body.len()),
-            '\\' => {
-                let escaped = body.chars().next()?;
-                body = &body[escaped.len_utf8()..];
-            }
+            // GNU sed reads backslashes as ordinary bracket members here.
+            // Numeric and control escapes expand after field scanning.
             '[' => {
                 let terminator = match body.as_bytes().first() {
                     Some(b':') => ":]",
@@ -224,10 +219,10 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_backreferences() {
-        assert_eq!(convert_bre_to_pcre(r#"\1"#), "$1");
-        assert_eq!(convert_bre_to_pcre(r#"\2\1"#), "$2$1");
-        assert_eq!(convert_bre_to_pcre(r#"\&"#), "$&");
+    fn test_search_references_are_distinct_from_replacement_references() {
+        assert_eq!(convert_bre_to_pcre(r#"\1"#), r#"\1"#);
+        assert_eq!(convert_bre_to_pcre(r#"\2\1"#), r#"\2\1"#);
+        assert_eq!(convert_bre_to_pcre(r#"\&"#), "&");
     }
 
     #[test]
@@ -294,10 +289,10 @@ mod tests {
     #[test]
     fn test_complex_bre_pattern() {
         // BRE: \(foo\)\(bar\) \2\1
-        // PCRE: (foo)(bar) $2$1
+        // Search syntax: (foo)(bar) \2\1
         let bre_pattern = r#"\(foo\)\(bar\) \2\1"#;
         let pcre_pattern = convert_bre_to_pcre(bre_pattern);
-        assert_eq!(pcre_pattern, r#"(foo)(bar) $2$1"#);
+        assert_eq!(pcre_pattern, r#"(foo)(bar) \2\1"#);
     }
 
     #[test]
@@ -491,17 +486,15 @@ mod tests {
     fn test_grouped_commands() {
         // BRE patterns commonly used with grouped commands
         assert_eq!(convert_bre_to_pcre(r#"/foo\|bar/"#), r#"/foo|bar/"#);
-        // Backreferences in patterns are converted to $1 for SedX internal representation
-        assert_eq!(convert_bre_to_pcre(r#"\(test\).*\1"#), r#"(test).*$1"#);
+        assert_eq!(convert_bre_to_pcre(r#"\(test\).*\1"#), r#"(test).*\1"#);
     }
 
     #[test]
     fn test_digit_backreferences_in_pattern() {
-        // In patterns, \1-\9 convert to $1-$9
-        // Note: This is for SedX's internal representation
-        assert_eq!(convert_bre_to_pcre(r#"\1"#), "$1");
-        assert_eq!(convert_bre_to_pcre(r#"\2"#), "$2");
-        assert_eq!(convert_bre_to_pcre(r#"\9"#), "$9");
+        // Leave search references intact so the compiler can reject unsupported syntax.
+        assert_eq!(convert_bre_to_pcre(r#"\1"#), r#"\1"#);
+        assert_eq!(convert_bre_to_pcre(r#"\2"#), r#"\2"#);
+        assert_eq!(convert_bre_to_pcre(r#"\9"#), r#"\9"#);
 
         // Digits following backslash that aren't backreferences
         assert_eq!(convert_bre_to_pcre(r#"\0"#), r#"\0"#); // \0 is not a backreference

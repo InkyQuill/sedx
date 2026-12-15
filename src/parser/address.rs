@@ -46,7 +46,7 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
 
         // Normal range
         let start_addr = parse_address(start)?;
-        let end_addr = parse_address_with_pattern(end, Address::RangeEndPattern)?;
+        let end_addr = parse_address_with_pattern(end, true)?;
         return Ok(Some((start_addr, end_addr)));
     }
 
@@ -56,13 +56,10 @@ pub fn parse_optional_range(addr_part: &str) -> Result<Option<(Address, Address)
 }
 
 pub fn parse_address(addr: &str) -> Result<Address> {
-    parse_address_with_pattern(addr, Address::Pattern)
+    parse_address_with_pattern(addr, false)
 }
 
-fn parse_address_with_pattern(
-    addr: &str,
-    pattern_address: fn(String) -> Address,
-) -> Result<Address> {
+fn parse_address_with_pattern(addr: &str, range_end: bool) -> Result<Address> {
     // Trailing whitespace may be the closing delimiter of a pattern address.
     let addr = addr.trim_start();
 
@@ -74,10 +71,25 @@ fn parse_address_with_pattern(
     let (address, suffix) = if let Some((delimiter, field_start)) = pattern_opener(addr) {
         let field = &addr[field_start..];
         let close = pattern_close(field, delimiter)?;
-        (
-            pattern_address(field[..close].to_string()),
-            &field[close + delimiter.len_utf8()..],
-        )
+        let source = &field[..close];
+        let sed_source = super::unquote_field(source, delimiter, true);
+        let suffix = &field[close + delimiter.len_utf8()..];
+        let rest = suffix.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, 'I' | 'M'));
+        let modifiers = suffix[..suffix.len() - rest.len()].trim();
+        let address = if !modifiers.is_empty() || delimiter.is_ascii() && source != sed_source {
+            Address::Regex {
+                source: source.to_owned(),
+                sed_source,
+                case_insensitive: modifiers.contains('I'),
+                multiline: modifiers.contains('M'),
+                range_end,
+            }
+        } else if range_end {
+            Address::RangeEndPattern(source.to_owned())
+        } else {
+            Address::Pattern(source.to_owned())
+        };
+        (address, rest)
     } else {
         let inner = addr.trim_end_matches(|ch: char| ch == '!' || ch.is_whitespace());
         (parse_non_pattern_address(inner)?, &addr[inner.len()..])
@@ -186,15 +198,40 @@ fn parse_non_pattern_address(addr: &str) -> Result<Address> {
 
 // Scan the address prefix and record its first structural comma.
 pub(super) fn scan_address_prefix(input: &str) -> Result<(usize, Option<usize>)> {
+    scan_script_prefix(input, None)
+}
+
+pub(super) fn scan_script_prefix(
+    input: &str,
+    parser: Option<&super::Parser>,
+) -> Result<(usize, Option<usize>)> {
+    let sed = parser.is_some_and(|p| p.regex_flavor != crate::cli::RegexFlavor::PCRE);
     let mut pos = 0;
     let mut comma = None;
+    let mut negated = false;
     while let Some(ch) = input[pos..].chars().next() {
         if let Some((delimiter, field_start)) = pattern_opener(&input[pos..]) {
+            if sed && !delimiter.is_ascii() {
+                bail!("delimiter character is not a single-byte character");
+            }
             pos += field_start;
             pos += pattern_close(&input[pos..], delimiter)? + delimiter.len_utf8();
+            if !sed && parser.is_some() && input[pos..].trim_start().starts_with(['I', 'M']) {
+                bail!("address modifiers require BRE or ERE mode");
+            }
+            pos = input.len()
+                - input[pos..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, 'I' | 'M'))
+                    .len();
         } else if ch == '\\' {
             bail!("missing custom delimiter after backslash in pattern address");
         } else if ch.is_ascii_digit() || ch.is_whitespace() || "$~!,+-".contains(ch) {
+            if ch == '!' && sed {
+                if negated {
+                    bail!("multiple address negations");
+                }
+                negated = true;
+            }
             if ch == ',' {
                 comma.get_or_insert(pos);
             }
@@ -216,6 +253,6 @@ fn pattern_opener(input: &str) -> Option<(char, usize)> {
 }
 
 fn pattern_close(field: &str, delimiter: char) -> Result<usize> {
-    super::find_unescaped(field, |ch| ch == delimiter)
+    super::find_pattern_end(field, delimiter)
         .ok_or_else(|| anyhow!("pattern address is missing closing '{delimiter}'"))
 }

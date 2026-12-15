@@ -596,6 +596,7 @@ fn assert_bre_substitution(scripts: [&str; 2], input: &str, expected: &str) {
     let home = dir.path().join("sedx-home");
     for script in scripts {
         common::sedx_isolated(&home)
+            .env("LC_ALL", "C")
             .args(["-B", script])
             .write_stdin(input)
             .assert()
@@ -605,6 +606,7 @@ fn assert_bre_substitution(scripts: [&str; 2], input: &str, expected: &str) {
         for mode in ["--no-streaming", "--streaming"] {
             let file = common::write_file(dir.path(), "input.txt", input);
             let result = common::sedx_isolated(&home)
+                .env("LC_ALL", "C")
                 .args(["-B", mode, "--json", "--force", "--no-backup", script])
                 .arg(&file)
                 .assert()
@@ -670,7 +672,7 @@ fn bre_class_syntax_and_backslash_parity_survive_delimiter_changes() {
             "X\n1\n",
         ),
         ([r"s#^[]/]\+$#X#", r"s/^[]/]\+$/X/"], "]/]\n1\n", "X\n1\n"),
-        ([r"s/^[a\-z]$/X/", r"s#^[a\-z]$#X#"], "-\nm\n", "X\nm\n"),
+        ([r"s/^[a\-z]$/X/", r"s#^[a\-z]$#X#"], "-\nm\n", "-\nX\n"),
         (
             [r"s/^a\\+b$/X/", r"s+^a\\\+b$+X+"],
             "a\\+b\nab\n",
@@ -687,7 +689,7 @@ fn bre_hyphen_delimiter_preserves_class_ranges() {
     for (scripts, input, expected) in [
         ([r"s-^[a-z]$-X-", r"s-^[a\-z]$-X-"], "-\nm\n", "-\nX\n"),
         ([r"s/^[^a-z]$/X/", r"s-^[^a\-z]$-X-"], "-\nm\n", "X\nm\n"),
-        ([r"s/^[0-9]$/X/", r"s-^[0\-9]$-X-"], "-\n5\n", "-\nX\n"),
+        ([r"s/^[0-9]$/X/", r"s-^[0-9]$-X-"], "-\n5\n", "-\nX\n"),
         (
             [r"s/^[-az]$/X/", r"s-^[-az]$-X-"],
             "-\na\nm\nz\n",
@@ -726,5 +728,46 @@ fn invalid_bre_operator_does_not_modify_files() {
             serde_json::from_slice(&result.get_output().stdout).unwrap();
         assert_eq!(report["files"], serde_json::json!([]));
         assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+    }
+}
+
+#[test]
+fn sed_rejects_invalid_flags_addresses_and_delimiters_before_rewriting() {
+    let dir = TempDir::new().unwrap();
+    for flavor in ["-B", "-E"] {
+        for script in [
+            r"s/\(a\)/\&\1$1/0",
+            "s/a/X/gg",
+            "s/a/X/pp",
+            r"sc\ccXc",
+            r"\§a§d",
+            "/a/!!d",
+        ] {
+            for mode in ["--streaming", "--no-streaming"] {
+                let file = common::write_file(dir.path(), "input", "aa\n");
+                common::sedx_isolated(dir.path())
+                    .args([flavor, mode, script])
+                    .arg(&file)
+                    .assert()
+                    .code(1);
+                assert_eq!(std::fs::read(&file).unwrap(), b"aa\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn backslash_range_endpoint_depends_on_collation() {
+    let dir = TempDir::new().unwrap();
+    // In C the range from backslash to '9' is descending.
+    for mode in ["--streaming", "--no-streaming"] {
+        let file = common::write_file(dir.path(), "input", "-\n5\n");
+        common::sedx_isolated(dir.path())
+            .env("LC_ALL", "C")
+            .args(["-B", mode, r"s-^[0\-9]$-X-"])
+            .arg(&file)
+            .assert()
+            .code(1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"-\n5\n");
     }
 }

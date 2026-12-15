@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "text-processing", "development-tools"]
 include = [
     "src/**/*",
     "Cargo.toml",
+    "build.rs",
     "LICENSE",
     "README.md",
     "man/sedx.1",
@@ -46,6 +47,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 proptest = "1.6"

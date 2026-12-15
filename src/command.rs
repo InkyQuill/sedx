@@ -153,7 +153,10 @@ pub struct SubstitutionFlags {
     /// i - case-insensitive matching
     pub case_insensitive: bool,
 
-    /// N selects the Nth occurrence, Ng starts there, and 0 selects all.
+    #[serde(default)]
+    pub multiline: bool,
+
+    /// N selects the Nth occurrence and Ng starts there. Default mode also accepts 0.
     pub nth: Option<usize>,
 }
 
@@ -169,6 +172,15 @@ pub enum Address {
     /// Regex after the comma of an explicit address range (e.g., /end/ in /start/,/end/).
     RangeEndPattern(String),
 
+    /// Address with delimiter-dependent syntax or explicit GNU modifiers.
+    Regex {
+        source: String,
+        sed_source: String,
+        case_insensitive: bool,
+        multiline: bool,
+        range_end: bool,
+    },
+
     /// First line (special address "0")
     FirstLine,
 
@@ -183,6 +195,40 @@ pub enum Address {
 
     /// Step addressing (e.g., 1~2 for every 2nd line from line 1)
     Step { start: usize, step: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AddressPattern<'a> {
+    pub source: &'a str,
+    pub sed_source: &'a str,
+    pub case_insensitive: bool,
+    pub multiline: bool,
+}
+
+impl Address {
+    pub(crate) fn pattern(&self) -> Option<AddressPattern<'_>> {
+        match self {
+            Self::Pattern(source) | Self::RangeEndPattern(source) => Some(AddressPattern {
+                source,
+                sed_source: source,
+                case_insensitive: false,
+                multiline: false,
+            }),
+            Self::Regex {
+                source,
+                sed_source,
+                case_insensitive,
+                multiline,
+                ..
+            } => Some(AddressPattern {
+                source,
+                sed_source,
+                case_insensitive: *case_insensitive,
+                multiline: *multiline,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +284,7 @@ mod tests {
             global: true,
             print: false,
             case_insensitive: true,
+            multiline: false,
             nth: Some(3),
         };
         assert!(flags.global);

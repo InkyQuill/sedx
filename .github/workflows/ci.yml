@@ -54,6 +54,12 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Prepare regex test locales
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo localedef -i en_US -f UTF-8 en_US.UTF-8
+          sudo localedef -i ru_RU -f UTF-8 ru_RU.UTF-8
+
       - name: Run unit tests
         run: cargo test --locked --all-features
 
@@ -68,7 +74,6 @@ jobs:
           cd sed-4.10
           ./configure
           make -j2
-          sudo localedef -i en_US -f UTF-8 en_US.UTF-8
 
       - name: Compare with GNU sed 4.10
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'

@@ -1,13 +1,14 @@
+use super::common::{display_changes, display_text, sed_regex, store_literals};
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit, Record,
-    SelectedPrefix, SubstitutionEngine, contains_input_read, diff_line_changes, matches_address,
-    negated_step_end, original_line_text, output_line_text, source_line_content, write_record,
+    SelectedPrefix, SubstitutionEngine, contains_input_read, diff_line_changes, negated_step_end,
+    original_line_text, output_line_text, source_line_content, write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Iterator for input lines with lookahead support
@@ -409,7 +410,7 @@ fn render_records(records: &[Record<String>]) -> Result<String> {
             &mut bytes,
             &mut pending_lf,
             Record {
-                text: &record.text,
+                text: record.text.as_bytes(),
                 terminated: record.terminated,
             },
         )?;
@@ -417,11 +418,14 @@ fn render_records(records: &[Record<String>]) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
+type RewriteBytes = (Vec<u8>, Vec<u8>);
+
 impl FileProcessor {
     pub fn with_regex_flavor(
-        commands: Vec<Command>,
+        mut commands: Vec<Command>,
         regex_flavor: crate::cli::RegexFlavor,
     ) -> Self {
+        store_literals(&mut commands, regex_flavor);
         let mut label_registry = HashMap::new();
         for (i, cmd) in commands.iter().enumerate() {
             if let Command::Label { name, .. } = cmd {
@@ -440,6 +444,23 @@ impl FileProcessor {
             write_handles: HashMap::new(),
             read_positions: HashMap::new(),
             sub_engine: SubstitutionEngine::new(regex_flavor),
+        }
+    }
+
+    fn read_input(&self, mut reader: impl Read) -> Result<String> {
+        if !self.sub_engine.byte_mode() {
+            return Ok(std::io::read_to_string(reader)?);
+        }
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Ok(sed_regex::store(&data))
+    }
+
+    fn output_bytes(&self, text: String) -> Vec<u8> {
+        if self.sub_engine.byte_mode() {
+            sed_regex::bytes(&text)
+        } else {
+            text.into_bytes()
         }
     }
 
@@ -462,8 +483,9 @@ impl FileProcessor {
         file_path: &Path,
         read_only_output: Option<&mut dyn Write>,
         preview_selection: bool,
-    ) -> Result<(FileDiff, Option<(String, String)>)> {
-        let content = std::io::read_to_string(path_policy::open_input(file_path)?)
+    ) -> Result<(FileDiff, Option<RewriteBytes>)> {
+        let content = self
+            .read_input(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
         let filename = file_path.to_string_lossy();
@@ -482,7 +504,7 @@ impl FileProcessor {
         };
         let mut new_text = render_records(&output)?;
         if let Some(writer) = read_only_output {
-            writer.write_all(new_text.as_bytes())?;
+            writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
         }
         let preserve_input = effects.preserves_input(self.no_default_output);
@@ -494,11 +516,14 @@ impl FileProcessor {
             &mut new_text,
             effects.quit_added_lf && !self.no_default_output,
         );
-        let diff = if content != new_text && !edits.is_empty() {
+        let mut diff = if content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
         } else {
             diff_line_changes(&content, &new_text, true)
         };
+        if self.sub_engine.byte_mode() {
+            display_changes(&mut diff);
+        }
         report.changes = diff
             .iter()
             .filter(|line| line.change_type != ChangeType::Unchanged)
@@ -510,13 +535,14 @@ impl FileProcessor {
             .collect();
 
         let rewrite = (!preserve_input && !preview_selection && content != new_text)
-            .then_some((content, new_text));
+            .then(|| (self.output_bytes(content), self.output_bytes(new_text)));
         Ok((report, rewrite))
     }
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
-        let content = std::io::read_to_string(path_policy::open_input(file_path)?)
+        let content = self
+            .read_input(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
         let (result, effects) =
@@ -532,7 +558,7 @@ impl FileProcessor {
             && content != new_content
         {
             path_policy::open_output(file_path, false)?
-                .write_all(new_content.as_bytes())
+                .write_all(&self.output_bytes(new_content))
                 .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
         }
         Ok(result.len())
@@ -540,16 +566,32 @@ impl FileProcessor {
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_cycle_based(&mut self, lines: Vec<String>) -> Result<Vec<String>> {
-        Ok(self
-            .apply_cycles(LineIterator::new(lines), None, None)?
+        let lines = if self.sub_engine.byte_mode() {
+            lines
+                .iter()
+                .map(|line| sed_regex::store(line.as_bytes()))
+                .collect()
+        } else {
+            lines
+        };
+        self.apply_cycles(LineIterator::new(lines), None, None)?
             .0
             .into_iter()
-            .map(|record| record.text)
-            .collect())
+            .map(|record| Ok(String::from_utf8(self.output_bytes(record.text))?))
+            .collect()
     }
 
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_stdin(&mut self, content: &str) -> Result<String> {
-        render_records(&self.apply_source(content, None, None)?.0)
+        Ok(String::from_utf8(
+            self.apply_stdin_bytes(content.as_bytes())?,
+        )?)
+    }
+
+    pub fn apply_stdin_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let content = self.read_input(input)?;
+        let result = render_records(&self.apply_source(&content, None, None)?.0)?;
+        Ok(self.output_bytes(result))
     }
 
     fn apply_source(
@@ -581,12 +623,17 @@ impl FileProcessor {
         mut edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Record<String>>, FileEffects)> {
         path_policy::validate_script(&self.commands)?;
+        self.sub_engine.reset_search();
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
         let mut state = CycleState::new(
             self.hold_space.clone(),
             Vec::new(),
-            filename.unwrap_or("(stdin)").to_owned(),
+            if self.sub_engine.byte_mode() {
+                sed_regex::store(filename.unwrap_or("(stdin)").as_bytes())
+            } else {
+                filename.unwrap_or("(stdin)").to_owned()
+            },
         );
         state.line_iter = lines;
         state.hold_terminated = self.hold_terminated;
@@ -632,6 +679,7 @@ impl FileProcessor {
                 ranges.path.clear();
                 ranges.path.push(pc);
                 let selection = self.select_command(cmd, &state, &mut ranges);
+                self.sub_engine.check_search()?;
                 if selection == RangeMatch::Outside {
                     pc += 1;
                     continue;
@@ -907,7 +955,8 @@ impl FileProcessor {
                         });
                     }
                     reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
-                    self.printed_lines.push(text);
+                    self.printed_lines
+                        .push(display_text(&text, self.sub_engine.byte_mode()));
                 }
             }
         }
@@ -971,7 +1020,7 @@ impl FileProcessor {
 
     fn address_matches_cycle(&self, addr: &Address, state: &CycleState) -> bool {
         let total_lines = state.line_iter.total_lines();
-        matches_address(
+        self.sub_engine.matches_address(
             addr,
             &AddressContext {
                 line: &state.pattern_space,
@@ -1075,7 +1124,7 @@ impl FileProcessor {
         }
 
         let closes = match end {
-            Address::Pattern(_) | Address::RangeEndPattern(_) => {
+            Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
                 (opened_at.is_some_and(|start_line| line > start_line)
                     || matches!(start, Address::FirstLine))
                     && self.address_matches_cycle(end, state)
@@ -1246,6 +1295,7 @@ impl FileProcessor {
                 for (index, inner) in commands.iter().enumerate() {
                     ranges.path.push(index);
                     let selection = self.select_command(inner, state, ranges);
+                    self.sub_engine.check_search()?;
                     let result = if selection == RangeMatch::Outside {
                         CycleResult::Continue
                     } else {
@@ -1273,21 +1323,24 @@ impl FileProcessor {
                         BufWriter::new(path_policy::open_output(Path::new(filename), true)?),
                     ),
                 };
-                writeln!(writer, "{text}")?;
+                if self.sub_engine.byte_mode() {
+                    writer.write_all(&sed_regex::bytes(text))?;
+                    writer.write_all(b"\n")?;
+                } else {
+                    writeln!(writer, "{text}")?;
+                }
                 writer.flush()?;
                 Ok(CycleResult::Continue)
             }
             Command::ReadFile { filename, .. } => {
-                let content =
-                    std::io::read_to_string(path_policy::open_input(Path::new(filename))?)?;
+                let content = self.read_input(path_policy::open_input(Path::new(filename))?)?;
                 for line in content.lines() {
                     state.appended_after.push(line.to_string());
                 }
                 Ok(CycleResult::Continue)
             }
             Command::ReadLine { filename, .. } => {
-                let content =
-                    std::io::read_to_string(path_policy::open_input(Path::new(filename))?)?;
+                let content = self.read_input(path_policy::open_input(Path::new(filename))?)?;
                 let pos = self.read_positions.entry(filename.clone()).or_insert(0);
                 let lines: Vec<&str> = content.lines().collect();
                 if let Some(line) = lines.get(*pos) {

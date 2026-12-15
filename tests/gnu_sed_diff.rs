@@ -178,7 +178,7 @@ impl Case {
             expected.stdout = Bytes::default();
             expected.printed = (expected.status == 0).then(|| self.printed.clone());
         }
-        // Invalid ERE has a tool-specific diagnostic.
+        // Regex diagnostics are tool-specific.
         if let Some(error) = &self.sedx_error {
             let prefix = if mode.flag().is_some() {
                 "Error processing <input>: "
@@ -377,6 +377,145 @@ fn observe_sedx(case: &Case, mode: Mode, original: bool) -> Result<Observation, 
     Ok(actual)
 }
 
+// Exercise each audit script with the same bytes across dialects and
+// locales. GNU sed determines the expected output independently for each.
+#[test]
+fn live_regex_matrix() {
+    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_none() {
+        return;
+    }
+    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let program = Path::new(&program);
+    probe_gnu(program).unwrap();
+    let cases: Vec<Case> = serde_json::from_str(CORPUS).unwrap();
+    let mut report = Report::new();
+    let mut check = |case: &mut Case| {
+        let label = case.context();
+        let reference = observe_gnu(case, program, false).unwrap();
+        if reference.status != 0 || !reference.stderr.0.is_empty() {
+            report
+                .failures
+                .push(format!("{label}: GNU sed: {reference:?}"));
+            return;
+        }
+        case.file = reference.stdout.clone();
+        case.gnu = reference;
+        for mode in MODES {
+            report.compare(
+                &format!(
+                    "{label} {:?} {}",
+                    case.gnu_script,
+                    mode.flag().unwrap_or("stdin")
+                ),
+                &case.expected(mode),
+                observe_sedx(case, mode, false),
+                None,
+            );
+        }
+    };
+    let mut audit: Vec<_> = cases
+        .into_iter()
+        .filter(|case| {
+            case.id
+                .strip_prefix("bre-")
+                .is_some_and(|id| id.parse::<usize>().is_ok())
+        })
+        .collect();
+    assert_eq!(audit.len(), 12);
+    for locale in ["C", "C.utf8", "en_US.utf8", "ru_RU.utf8"] {
+        if locale != "C" && check_locale(program, locale).is_err() {
+            eprintln!("Unavailable locale {locale}");
+            continue;
+        }
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            for case in &mut audit {
+                case.locale = locale.to_owned();
+                case.dialect = dialect;
+                check(case);
+            }
+        }
+    }
+    let mut case = audit.pop().unwrap();
+    case.id = "regex-neighbors".into();
+    case.source = "0027913f-8984-4ed3-a6b5-efa912ac78b6".into();
+    let examples: &[(&str, &str, &[u8])] = &[
+        (r"s/\(a\|ab\)/[\1]/", r"s/(a|ab)/[\1]/", b"ab\n"),
+        (
+            r"s/\(\(a\|ab\)\(b\?\)\)/[\1][\2][\3]/g",
+            r"s/((a|ab)(b?))/[\1][\2][\3]/g",
+            b"ab ab\n",
+        ),
+        (r"s/\(a\)\?b/[\1]/g", r"s/(a)?b/[\1]/g", b"b ab\n"),
+        (r"s/\(a*\)/[\1]/2g", r"s/(a*)/[\1]/2g", b"baaaac\n"),
+        (
+            r"s/\([a-z]\+\)-\1/<\1>/g",
+            r"s/([a-z]+)-\1/<\1>/g",
+            b"abc-abc x-y\n",
+        ),
+        (r"/a/Is//X/g", r"/a/Is//X/g", b"Aaa\nb\n"),
+        (r"/x/I,/z/Is/./X/g", r"/x/I,/z/Is/./X/g", b"X\na\nZ\nt\n"),
+        (r"\]^[a\]$]d", r"\]^[a\]$]d", b"a\n]\n\\\nb\n"),
+        (r"\x^[a\x41]$xd", r"\x^[a\x41]$xd", b"a\nA\nx\n"),
+        (r"\x^[a\x4]$xd", r"\x^[a\x4]$xd", b"\x04\nx\n"),
+        (r"\x^[a\x]$xd", r"\x^[a\x]$xd", b"a\nx\n\\\nz\n"),
+        (r"/^[a\x2dc]$/d", r"/^[a\x2dc]$/d", b"a\nb\nc\nz\n"),
+        (r"/^[\d93]$/d", r"/^[\d93]$/d", b"]\na\n"),
+        (r"/^[\x61\c@]$/d", r"/^[\x61\c@]$/d", b"a\n\0\nz\n"),
+        (
+            r"s/[\o141\cA]/\x26\o101\d66/g",
+            r"s/[\o141\cA]/\x26\o101\d66/g",
+            b"a\n\x01\nz\n",
+        ),
+        (
+            r"/^[\x61-c]$/d; s/./X/g",
+            r"/^[\x61-c]$/d; s/./X/g",
+            b"b\n\xffa\xffb\r\n\0\xffZ",
+        ),
+        (
+            r"/^.$/d; s/a/Z/g",
+            r"/^.$/d; s/a/Z/g",
+            b"\xff\n\xf3\xb0\x83\xbf\na\xffb\n",
+        ),
+        (
+            r"/^[a-\xc3\xa9]$/d",
+            r"/^[a-\xc3\xa9]$/d",
+            "b\né\nz\nA\n".as_bytes(),
+        ),
+        (r"s/\x00/<&>/g", r"s/\x00/<&>/g", b"a\0\xffb\n"),
+        (r"sc\cccXc", r"sc\cccXc", b"c\ncc\n"),
+        (r"\c\cccd", r"\c\cccd", b"c\ncc\n"),
+        (r"s/\c//Y/", r"s/\c//Y/", b"o\nx\n"),
+        (r"N;s/^b/X/m", r"N;s/^b/X/m", b"a\nb\n"),
+        (r"N;/^b/Ms/b/X/", r"N;/^b/Ms/b/X/", b"a\nb\n"),
+        (r"s/a/X/; /X/d", r"s/a/X/; /X/d", b"a\nb\n"),
+        (r"s/[\xff]/X/g", r"s/[\xff]/X/g", b"a\xffb\n"),
+        (r"/^[\xc3\xa9]$/d", r"/^[\xc3\xa9]$/d", "é\nz\n".as_bytes()),
+        (r"/^[\c]\x61]$/d", r"/^[\c]\x61]$/d", b"a\n]\n\x1d\nz\n"),
+        (r"s/./X/g", r"s/./X/g", b""),
+    ];
+    for locale in ["C", "en_US.utf8", "sedx_missing_locale"] {
+        for &(bre, ere, input) in examples {
+            for (dialect, script) in [(Dialect::Bre, bre), (Dialect::Ere, ere)] {
+                case.locale = locale.to_owned();
+                case.input = Bytes(input.to_vec());
+                case.gnu_script = script.to_owned();
+                case.dialect = dialect;
+                check(&mut case);
+            }
+        }
+    }
+    case.locale = "en_US.utf8".into();
+    case.input = Bytes(b"a\n\xff\nzZ".to_vec());
+    case.gnu_script = r"/^.$/!{s/z/X/;p;}".into();
+    case.quiet = true;
+    case.printed = vec!["\u{fffd}".into(), "XZ".into()];
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        case.dialect = dialect;
+        check(&mut case);
+    }
+    report.finish();
+}
+
 #[test]
 fn compatibility_matrix() {
     let cases: Vec<Case> = serde_json::from_str(CORPUS).expect("well-formed corpus");
@@ -471,6 +610,12 @@ fn compatibility_matrix() {
         .flat_map(|(family, count)| (1..=count).map(move |number| format!("{family}-{number:02}")));
     let control_ids = [
         INSERT_PRINT_NUMBER,
+        "bre-address-alternatives",
+        "bre-address-class-delimiter",
+        "bre-address-range-alternatives",
+        "bre-nested-address-substitution",
+        "ere-nested-address-substitution",
+        "ere-substitution-class-delimiter",
         "bre-parentheses",
         "ere-parentheses",
         "ere-no-final-lf",
@@ -1369,30 +1514,33 @@ fn check_record_reports(
 }
 
 #[test]
-fn decoding_failure_leaves_source_bytes_untouched() {
+fn invalid_utf8_survives_preview_edit_and_rollback() {
     for mode in ["--streaming", "--no-streaming"] {
         let dir = tempdir().unwrap();
-        let file = dir.path().join("input");
+        let dir = dir.path();
+        let file = dir.join("input");
         let input = b"before\r\n\xffafter";
         fs::write(&file, input).unwrap();
         let modified = file.metadata().unwrap().modified().unwrap();
-        let output = run(
-            Command::new(env!("CARGO_BIN_EXE_sedx")).args([
-                mode,
-                "--json",
-                "-B",
-                "-e",
-                "s/before/X/",
-                "input",
-            ]),
-            dir.path(),
-            "C",
-            b"",
-        )
-        .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        let backups = dir.join("state/.sedx/backups");
+        let args = [mode, "--json", "-B", "-e", "s/before/X/", "input"];
+        let mut preview = args.to_vec();
+        preview.push("--dry-run");
+        contract_command(dir, &preview);
         assert_eq!(fs::read(&file).unwrap(), input);
         assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
-        assert!(!dir.path().join("state/.sedx/backups").exists());
+        assert!(!backups.exists());
+        contract_command(dir, &args);
+        assert_eq!(fs::read(&file).unwrap(), b"X\r\n\xffafter");
+        let operation = fs::read_dir(backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(operation.join("operation.json")).unwrap()).unwrap();
+        contract_command(dir, &["rollback", metadata["id"].as_str().unwrap()]);
+        assert_eq!(fs::read(&file).unwrap(), input);
     }
 }

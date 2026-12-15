@@ -1,9 +1,14 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod locale_regex;
+pub(crate) mod sed_regex;
 use crate::cli::RegexFlavor;
-use crate::command::{Address, Command, SubstitutionFlags};
+use crate::command::{Address, AddressPattern, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// Preserve mode bits across a caller-supplied rewrite. The processors use their
 /// own open handles directly, so this remains for library callers.
@@ -26,7 +31,16 @@ pub struct AddressContext<'a> {
     pub is_last_line: bool,
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool {
+    SubstitutionEngine::new(RegexFlavor::PCRE).matches_address(address, context)
+}
+
+fn matches_address_with(
+    address: &Address,
+    context: &AddressContext<'_>,
+    match_pattern: &impl Fn(AddressPattern<'_>, &str) -> bool,
+) -> bool {
     match address {
         Address::LineNumber(n) => {
             if *n == 0 {
@@ -35,14 +49,15 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
                 context.line_number == *n
             }
         }
-        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => Regex::new(pattern)
-            .map(|re| re.is_match(context.line))
-            .unwrap_or(false),
+        Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
+            let pattern = address.pattern().expect("regex address");
+            match_pattern(pattern, context.line)
+        }
         Address::FirstLine => context.line_number == 1,
         Address::LastLine => context
             .total_lines
             .map_or(context.is_last_line, |total| context.line_number == total),
-        Address::Negated(inner) => !matches_address(inner, context),
+        Address::Negated(inner) => !matches_address_with(inner, context, match_pattern),
         Address::Relative { base, offset } => {
             let base_line = match base.as_ref() {
                 Address::LineNumber(n) => *n as isize,
@@ -56,20 +71,34 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
     }
 }
 
-fn validate_address_pattern(address: &Address) -> Result<()> {
+fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> Result<()> {
     match address {
-        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => {
-            Regex::new(pattern).with_context(|| format!("Invalid regex address /{pattern}/"))?;
+        Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
+            let pattern = address.pattern().expect("regex address");
+            if engine.byte_mode() {
+                engine
+                    .sed
+                    .validate(
+                        pattern.sed_source,
+                        engine.extended(),
+                        pattern.case_insensitive,
+                        pattern.multiline,
+                        None,
+                    )
+                    .with_context(|| format!("Invalid regex address /{}/", pattern.source))?;
+            } else {
+                engine.address_regex(pattern.source)?;
+            }
         }
         Address::Negated(inner) | Address::Relative { base: inner, .. } => {
-            validate_address_pattern(inner)?;
+            validate_address_pattern(engine, inner)?;
         }
         Address::LineNumber(_) | Address::FirstLine | Address::LastLine | Address::Step { .. } => {}
     }
     Ok(())
 }
 
-fn validate_command_address_patterns(command: &Command) -> Result<()> {
+fn validate_command_address_patterns(engine: &SubstitutionEngine, command: &Command) -> Result<()> {
     let range = match command {
         Command::Substitution { range, .. }
         | Command::Group { range, .. }
@@ -89,7 +118,7 @@ fn validate_command_address_patterns(command: &Command) -> Result<()> {
             Some(range)
         }
         Command::Insert { address, .. } | Command::Append { address, .. } => {
-            return validate_address_pattern(address);
+            return validate_address_pattern(engine, address);
         }
         Command::Quit { address }
         | Command::QuitWithoutPrint { address }
@@ -100,15 +129,17 @@ fn validate_command_address_patterns(command: &Command) -> Result<()> {
         | Command::PrintLineNumber { range: address }
         | Command::PrintFilename { range: address }
         | Command::ClearPatternSpace { range: address } => {
-            return address.as_ref().map_or(Ok(()), validate_address_pattern);
+            return address
+                .as_ref()
+                .map_or(Ok(()), |address| validate_address_pattern(engine, address));
         }
         Command::Label { .. } => None,
     };
 
     if let Some((start, end)) = range {
-        validate_address_pattern(start)?;
+        validate_address_pattern(engine, start)?;
         if end != start {
-            validate_address_pattern(end)?;
+            validate_address_pattern(engine, end)?;
         }
     }
     Ok(())
@@ -187,6 +218,40 @@ pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
         change_type: ChangeType::Deleted,
         content,
         old_content: None,
+    }
+}
+
+pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
+    if flavor == RegexFlavor::PCRE {
+        return;
+    }
+    for command in commands {
+        match command {
+            Command::Group { commands, .. } => store_literals(commands, flavor),
+            Command::Append { text, .. }
+            | Command::Change { text, .. }
+            | Command::Insert { text, .. } => {
+                *text = sed_regex::store(text.as_bytes());
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn display_text(text: &str, byte_mode: bool) -> String {
+    if byte_mode {
+        String::from_utf8_lossy(&sed_regex::bytes(text)).into_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+pub(super) fn display_changes(changes: &mut [LineChange]) {
+    for change in changes {
+        change.content = display_text(&change.content, true);
+        if let Some(old) = &mut change.old_content {
+            *old = display_text(old, true);
+        }
     }
 }
 
@@ -461,12 +526,12 @@ impl<'a> Record<&'a str> {
 pub(super) fn write_record(
     writer: &mut impl std::io::Write,
     pending_lf: &mut bool,
-    record: Record<&str>,
+    record: Record<&[u8]>,
 ) -> std::io::Result<()> {
     if *pending_lf {
         writer.write_all(b"\n")?;
     }
-    writer.write_all(record.text.as_bytes())?;
+    writer.write_all(record.text)?;
     if record.terminated {
         writer.write_all(b"\n")?;
     }
@@ -561,7 +626,7 @@ pub struct MixedRangeKey {
 pub enum MixedRangeState {
     LookingForPattern,
     InRangeUntilLine { target_line: usize },
-    InRangeUntilPattern { end_pattern: String },
+    InRangeUntilPattern,
     Finished,
 }
 
@@ -571,23 +636,124 @@ pub enum PatternRangeState {
     InRange,
 }
 
-/// Shared substitution logic to ensure consistency between streaming and in-memory modes.
+#[derive(Default)]
+struct RegexCache(Mutex<HashMap<String, Regex>>);
+
+impl RegexCache {
+    fn get_or_compile(
+        &self,
+        pattern: &str,
+        compile: impl FnOnce() -> Result<Regex>,
+    ) -> Result<Regex> {
+        let mut compiled = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(regex) = compiled.get(pattern) {
+            return Ok(regex.clone());
+        }
+        let regex = compile()?;
+        compiled.insert(pattern.to_owned(), regex.clone());
+        Ok(regex)
+    }
+}
+
+/// Regex compilation and substitution shared by both processors.
 pub struct SubstitutionEngine {
     regex_flavor: RegexFlavor,
+    sed: sed_regex::Engine,
+    address_regexes: RegexCache,
+    substitution_regexes: [RegexCache; 2],
 }
 
 impl SubstitutionEngine {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
-        Self { regex_flavor }
+        Self {
+            regex_flavor,
+            sed: sed_regex::Engine::default(),
+            address_regexes: RegexCache::default(),
+            substitution_regexes: Default::default(),
+        }
+    }
+
+    pub(super) fn byte_mode(&self) -> bool {
+        self.regex_flavor != RegexFlavor::PCRE
+    }
+    fn extended(&self) -> bool {
+        self.regex_flavor == RegexFlavor::ERE
+    }
+    pub(super) fn reset_search(&self) {
+        self.sed.reset();
+    }
+    pub(super) fn check_search(&self) -> Result<()> {
+        self.sed.check()
+    }
+
+    fn address_regex(&self, pattern: &str) -> Result<Regex> {
+        self.address_regexes.get_or_compile(pattern, || {
+            compile_regex_with_context(pattern, self.regex_flavor, false)
+                .with_context(|| format!("Invalid regex address /{pattern}/"))
+        })
+    }
+
+    fn substitution_regex(&self, pattern: &str, case_insensitive: bool) -> Result<Regex> {
+        self.substitution_regexes[usize::from(case_insensitive)].get_or_compile(pattern, || {
+            compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)
+        })
+    }
+
+    /// Test a regex address against the current pattern space.
+    pub(super) fn matches_pattern(&self, pattern: AddressPattern<'_>, line: &str) -> Result<bool> {
+        if self.byte_mode() {
+            return self.sed.matches(pattern, line, self.extended());
+        }
+        Ok(self.address_regex(pattern.source)?.is_match(line))
+    }
+
+    pub(super) fn matches_address(&self, address: &Address, context: &AddressContext<'_>) -> bool {
+        matches_address_with(address, context, &|pattern, line| {
+            self.matches_pattern(pattern, line).unwrap_or_else(|error| {
+                self.sed.record_error(error);
+                false
+            })
+        })
     }
 
     /// Validate address and substitution patterns before processing any file lines.
     pub fn validate_patterns(&self, commands: &[Command]) -> Result<()> {
         for command in commands {
-            validate_command_address_patterns(command)?;
+            validate_command_address_patterns(self, command)?;
             match command {
+                Command::Substitution {
+                    pattern,
+                    flags,
+                    replacement,
+                    ..
+                } if self.byte_mode() => {
+                    if let Err(error) = self.sed.validate(
+                        pattern,
+                        self.extended(),
+                        flags.case_insensitive,
+                        flags.multiline,
+                        Some(replacement),
+                    ) {
+                        if !pattern.is_empty()
+                            && let Err(diagnostic) = compile_regex_with_context(
+                                pattern,
+                                self.regex_flavor,
+                                flags.case_insensitive,
+                            )
+                        {
+                            return Err(diagnostic);
+                        }
+                        anyhow::bail!(
+                            "Regex Error in {:?} pattern {pattern:?}: {error}",
+                            self.regex_flavor
+                        );
+                    }
+                }
                 Command::Substitution { pattern, flags, .. } => {
-                    compile_regex_with_context(pattern, self.regex_flavor, flags.case_insensitive)?;
+                    self.substitution_regex(pattern, flags.case_insensitive)?;
                 }
                 Command::Group { commands, .. } => self.validate_patterns(commands)?,
                 _ => {}
@@ -605,6 +771,16 @@ impl SubstitutionEngine {
         replacement: &str,
         flags: &SubstitutionFlags,
     ) -> Result<String> {
+        if self.byte_mode() {
+            let (result, _) = self.apply_with_origins(
+                &sed_regex::store(line.as_bytes()),
+                pattern,
+                replacement,
+                flags,
+                &mut Origins::default(),
+            )?;
+            return Ok(String::from_utf8(sed_regex::bytes(&result))?);
+        }
         self.apply_with_origins(line, pattern, replacement, flags, &mut Origins::default())
             .map(|(text, _)| text)
     }
@@ -617,13 +793,23 @@ impl SubstitutionEngine {
         flags: &SubstitutionFlags,
         origins: &mut Origins,
     ) -> Result<(String, bool)> {
+        if self.byte_mode() {
+            return self.sed.substitute(
+                line,
+                pattern,
+                replacement,
+                flags,
+                self.extended(),
+                origins,
+            );
+        }
         let global = flags.global;
         let case_insensitive = flags.case_insensitive;
         let nth_occurrence = flags.nth;
 
         let processed_replacement = prepare_replacement(replacement);
 
-        let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
+        let re = self.substitution_regex(pattern, case_insensitive)?;
 
         let replacement = processed_replacement.as_str();
         let some_or_all = global || nth_occurrence == Some(0);

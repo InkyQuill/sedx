@@ -46,10 +46,6 @@ impl Parser {
     }
 }
 
-fn uses_bre(parser: Option<&Parser>) -> bool {
-    parser.is_some_and(|parser| parser.regex_flavor == RegexFlavor::BRE)
-}
-
 // Parsing and processing both recurse through groups and nested addresses.
 const MAX_NESTING: usize = 128;
 
@@ -64,6 +60,67 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
         }
     }
     None
+}
+
+// The delimiter is structural only outside bracket expressions. Keep the
+// source escapes for the dialect-specific normalization that follows scanning.
+fn find_pattern_end(mut input: &str, delimiter: char) -> Option<usize> {
+    let len = input.len();
+    while let Some(ch) = input.chars().next() {
+        if ch == delimiter {
+            return Some(len - input.len());
+        }
+        let width = match ch {
+            '[' => match crate::bre_converter::bracket_len(input) {
+                Some(width) => width,
+                // Let the compiler diagnose an unterminated bracket expression.
+                None => {
+                    return find_unescaped(input, |ch| ch == delimiter)
+                        .map(|pos| len - input.len() + pos);
+                }
+            },
+            '\\' if input.starts_with(r"\c") => 2 + input[2..].chars().next()?.len_utf8(),
+            '\\' => 1 + input[1..].chars().next()?.len_utf8(),
+            _ => ch.len_utf8(),
+        };
+        input = &input[width..];
+    }
+    None
+}
+
+// GNU match_slash only removes delimiter quoting outside bracket expressions.
+fn unquote_field(mut field: &str, delimiter: char, pattern: bool) -> String {
+    let mut out = String::new();
+    while let Some(ch) = field.chars().next() {
+        if pattern
+            && ch == '['
+            && let Some(width) = crate::bre_converter::bracket_len(field)
+        {
+            out.push_str(&field[..width]);
+            field = &field[width..];
+            continue;
+        }
+        field = &field[ch.len_utf8()..];
+        if ch == '\\'
+            && let Some(next) = field.chars().next()
+        {
+            if next != delimiter || (!pattern && next == '&') {
+                out.push(ch);
+            }
+            out.push(next);
+            field = &field[next.len_utf8()..];
+            if pattern
+                && next == 'c'
+                && let Some(control) = field.chars().next()
+            {
+                out.push(control);
+                field = &field[control.len_utf8()..];
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn split_at_command(input: &str, pos: usize, expected: char) -> Result<(&str, &str)> {
@@ -101,7 +158,7 @@ fn parse_commands<'a>(
             return Ok((commands, rest));
         }
 
-        let (pos, _) = address::scan_address_prefix(input)?;
+        let (pos, _) = address::scan_script_prefix(input, parser)?;
         let ch = input[pos..]
             .chars()
             .next()
@@ -119,9 +176,8 @@ fn parse_commands<'a>(
             let args = &input[args_start..];
             let trailing = match ch {
                 's' => {
-                    let bre = uses_bre(parser);
-                    let tail = substitution::substitution_fields(args, bre)?.2;
-                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity, bre)?;
+                    let tail = substitution::substitution_fields(args)?.2;
+                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity)?;
                     tail
                 }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),

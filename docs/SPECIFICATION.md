@@ -75,7 +75,7 @@ Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the nex
 
 Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
 
-For compatibility, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
+In the default mode, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
 
 A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
 
@@ -93,19 +93,21 @@ In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels,
 
 For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
 
-The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
+The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE and ERE use [byte-oriented matching](ARCHITECTURE.md#regular-expressions-in-scripts) with traditional numbered replacement references. Regex address modifiers I and M select case-insensitive and multiline matching. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
 
 ### Substitution flags and replacement text
 
-Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. SedX treats zero as global. A missing occurrence leaves the line unchanged.
+Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. Default mode treats zero as global. BRE and ERE require a positive occurrence number. A missing occurrence leaves the line unchanged.
 
-Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
+Use `i` or `I` to ignore case, `m` or `M` for multiline matching in BRE and ERE, and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
 
 - In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Both `$$&` and `$\&` write literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference. For example, `s/(a)/$\1/` replaces `a` with `$a`. A standalone dollar next to an escaped dollar is literal. For example, `s/(a)b/$\$1/` replaces `ab` with `$$1`.
 - In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
 - In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
 
-Hex and Unicode escapes in replacement text insert literal characters. For example, `-E 's/(a)/\x24\1/'` replaces `a` with `$a`, and `\u0024` also inserts a literal dollar sign.
+Hexadecimal byte escapes in BRE and ERE replacement text insert literal bytes.
+In those modes `\u` changes the next ASCII letter to uppercase when it immediately
+follows the escape. The default mode supports four-digit Unicode escapes.
 
 The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
 

@@ -49,12 +49,19 @@ SEDX_REQUIRE_GNU_SED=1 cargo test --locked --all-features --test gnu_sed_diff --
 
 Set `SEDX_GNU_SED` to an absolute executable path if GNU sed 4.10 is
 installed under a different name. The required run fails if the binary or
-UTF-8 locale is unavailable. The regular Cargo suite runs the same SedX
-matrix against the recorded GNU results, so it needs no GNU sed installation.
+UTF-8 locale is unavailable. The regular Cargo suite checks recorded GNU results without invoking sed.
+On glibc Linux, generate en_US.UTF-8 before running the recorded cases.
+The live suite repeats all 12 byte-loss cases in both dialects under C and
+available C, English and Russian UTF-8 locales. It checks captures, class
+escapes, multiline flags, previous-pattern reuse and adjacent valid and
+invalid bytes against the installed GNU sed. File checks verify the processor
+reported in JSON as well as edited bytes. The invalid-input recovery test
+also checks preview, apply and rollback.
 
 The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
-cases, 12 BRE cases, six insertion combinations, an explicit line-number
-print, five neighboring controls and 11 record and output cases. The report logs each ID, input, locale,
+cases, 12 BRE audit cases, six BRE/ERE address and delimiter controls, six
+insertion combinations, an explicit line-number print, five neighboring
+controls and 11 record and output cases. The report logs each ID, input, locale,
 dialect and argument vector, with the first differing byte offset and final
 LF for byte differences. Each file run uses a fresh file. GNU sed writes its
 transformed data to stdout. SedX writes transformed bytes to disk and reports

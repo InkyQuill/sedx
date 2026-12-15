@@ -25,7 +25,7 @@ User Input (CLI)
        |
        v
 +------------------+
-| Regex Conversion |  BRE/ERE patterns converted to PCRE
+| Regex compilation|  Select the backend for the requested dialect
 +------------------+
        |
        v
@@ -50,6 +50,54 @@ User Input (CLI)
        v
    User Output
 ```
+
+## Regular expressions in scripts
+
+The parser uses one boundary scanner for address and substitution patterns.
+The scanner skips bracket expressions, including a leading literal closing
+bracket and nested POSIX bracket elements. Replacement text is scanned
+separately because brackets there are ordinary text.
+
+GNU sed 4.10 reads bracket expressions and delimited fields in
+`sed/compile.c` (`snarf_char_class` and `match_slash`), parses address modifiers
+in `compile_address`, and expands GNU byte and control escapes in
+`normalize_text`. `sed/regexp.c` selects regex syntax and matching flags in
+`compile_regex_1`, normalizes the source before compiling it in
+`compile_regex`, and searches with byte offsets in `match_regex`.
+
+The parser removes delimiter quoting outside bracket expressions. In BRE
+and ERE it leaves regex syntax and replacement references for
+`file_processor/common/sed_regex.rs`. Preflight normalizes numeric and
+control escapes and caches compiled patterns by source and modifiers.
+Replacement normalization quotes generated ampersands and backslashes
+before expanding references. The processor owns the cache and tracks
+the last regex actually searched for empty patterns.
+
+`SubstitutionEngine::matches_pattern` tests one regex address against
+the current pattern space. It returns a fallible boolean. Processors
+choose when to test the start and end and maintain their own range state.
+The cycle model stores a BRE/ERE byte as one scalar of the same value.
+This is reversible for every byte, including NUL, CR and invalid UTF-8.
+Both backends receive the decoded byte slice. Captures index that slice.
+Origin tracking converts edited byte spans back to storage offsets.
+Only textual reports use lossy UTF-8 conversion.
+
+On Linux with glibc the C shim selects GNU regex syntax, including
+embedded NUL in patterns, and restores the previous syntax under a
+compile lock. A thread-local locale follows the environment with C as
+fallback. Searches use REG_STARTEND and retain the whole match and nine
+capture spans. GNU regex supports search backreferences, locale collation
+and the longest match at the earliest start. The live differential suite
+checks competing captures, invalid bytes and locale changes against
+GNU sed 4.10. A C compiler is required for this target.
+
+Other targets use Rust regex over byte slices. This keeps macOS and
+Windows builds independent of GNU libc. The fallback uses Unicode rules
+for UTF locales and byte rules otherwise. It lacks GNU collation and
+search backreferences, requires valid UTF-8 in the normalized pattern
+and uses the first successful alternative. Replacement case changes
+currently cover ASCII. The default modern mode uses Rust regex on UTF-8
+text. Explain has no CLI entry point in this revision.
 
 ## Core Modules
 
@@ -106,28 +154,11 @@ pub enum Args {
 - `Relative { base, offset }` - Relative offset (e.g., `/pattern/,+5`)
 - `Step { start, step }` - Stepping (e.g., `1~2` for every 2nd line)
 
-### parser.rs - Expression Parsing
+### src/parser/ - Expression Parsing
 
-**Responsibilities:**
-- Parse sed expression strings into `Vec<Command>`
-- Convert patterns/replacements based on regex flavor
-- Integrate with legacy `sed_parser.rs` for actual parsing
-
-**Regex Conversion Pipeline:**
-```
-User Input -> Parser -> Flavor Detection -> Converter -> PCRE Pattern -> Regex Engine
-                   |           |                |
-                   |           +-- PCRE ---------> Pass through
-                   |           +-- ERE  --------> Backreference conversion (\1 -> $1)
-                   |           +-- BRE  --------> Full conversion (\( -> (, \1 -> $1)
-                   v
-           Compiled Regex (Rust regex crate)
-```
-
-**Converter Modules:**
-- `bre_converter.rs` - Converts BRE patterns to PCRE
-- `ere_converter.rs` - Converts ERE backreferences to PCRE format
-- PCRE patterns pass through unchanged
+The parser turns scripts into commands and addresses, retaining BRE and
+ERE search syntax until preflight. The default mode supports Rust capture
+references. See [Regular expressions in scripts](#regular-expressions-in-scripts).
 
 ### Streaming Capability Checks
 
@@ -373,7 +404,7 @@ streaming = true                 # Enable auto-detection
 | Grouping | `(foo\|bar)` | `(foo\|bar)` | `\(foo\|bar\)` |
 | Repetition | `+`, `?`, `{n,m}` | `+`, `?`, `{n,m}` | `\+`, `\?`, `\{n,m\}` |
 | Alternation | `a\|b\|c` | `a\|b\|c` | `a\|b\|c` (escaped) |
-| Backreferences (pattern) | Unsupported | Unsupported | Unsupported |
+| Backreferences (pattern) | Unsupported | Linux glibc | Linux glibc |
 | Capture references (replacement) | `$1`, `$2` | `\1`, `\2` | `\1`, `\2` |
 
 The internal name `PCRE` denotes the default PCRE-style syntax. Rust's regex engine does not provide full PCRE support. See [regex migration](MIGRATION_GUIDE.md#regex-syntax).
@@ -382,11 +413,9 @@ The internal name `PCRE` denotes the default PCRE-style syntax. Rust's regex eng
 ```bash
 # BRE mode
 sedx -B 's/\(foo\)\(bar\)/\2\1/' file.txt
-# Internally: s/(foo)(bar)/$2$1/ (PCRE)
 
 # ERE mode
 sedx -E 's/(foo)(bar)/\2\1/' file.txt
-# Internally: s/(foo)(bar)/$2$1/ (PCRE)
 
 # PCRE mode (default)
 sedx 's/(foo)(bar)/$2$1/' file.txt

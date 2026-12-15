@@ -215,3 +215,38 @@ fn invalid_addresses_fail_before_any_input_is_processed() {
         }
     }
 }
+
+#[test]
+fn invalid_late_bre_patterns_prevent_edits() {
+    let dir = TempDir::new().unwrap();
+    let input = "ab\ncd\nkeep\n";
+    // GNU sed rejects both the unclosed group and the reference without a group.
+    for (script, diagnostic) in [
+        (r"s/a/X/; /\(b/d", "Invalid regex address"),
+        (r"s/a/X/; s/b/\1/", "Regex Error"),
+        (r"s/a/X/; /[\x61\c\]$/d", "Invalid regex address"),
+        (r"s/a/X/; //Id", "Invalid regex address"),
+        (r"s/a/X/; s/\1/Z/", "Regex Error"),
+    ] {
+        sedx_isolated(dir.path())
+            .args(["-B", script])
+            .write_stdin(input)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains(diagnostic));
+        for mode in ["--streaming", "--no-streaming"] {
+            let file = write_file(dir.path(), "input.txt", input);
+            let result = sedx_isolated(dir.path())
+                .args(["-B", mode, "--json", script])
+                .arg(&file)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains(diagnostic));
+            let report: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(report["files"], serde_json::json!([]));
+            assert_eq!(std::fs::read(file).unwrap(), input.as_bytes());
+        }
+    }
+}

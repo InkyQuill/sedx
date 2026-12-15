@@ -287,12 +287,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\x61-c]$/d; /^.$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-02",
@@ -302,12 +297,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\x61-c]$/d; s/^.$/X/",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-03",
@@ -317,12 +307,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\x61-c]$/d; /^[^z]$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-04",
@@ -332,12 +317,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\x61-c]$/d; /z/d",
     "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
-    "file": [255, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10]
   },
   {
     "id": "bre-05",
@@ -347,12 +327,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\o141-c]$/d; /^.$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-06",
@@ -362,12 +337,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\o141-c]$/d; s/^.$/X/",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-07",
@@ -377,12 +347,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\o141-c]$/d; /^[^z]$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-08",
@@ -392,12 +357,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\o141-c]$/d; /z/d",
     "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
-    "file": [255, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error processing <input>: Invalid regex address /^[\\o141-c]$/\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10]
   },
   {
     "id": "bre-09",
@@ -407,12 +367,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\d97-c]$/d; /^.$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-10",
@@ -422,12 +377,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\d97-c]$/d; s/^.$/X/",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-11",
@@ -437,12 +387,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\d97-c]$/d; /^[^z]$/d",
     "gnu": {"status": 0, "stdout": [255, 10, 122, 90, 10], "stderr": ""},
-    "file": [255, 10, 122, 90, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10, 122, 90, 10]
   },
   {
     "id": "bre-12",
@@ -452,12 +397,7 @@
     "input": [98, 10, 255, 10, 122, 90, 10],
     "gnu_script": "/^[\\d97-c]$/d; /z/d",
     "gnu": {"status": 0, "stdout": [255, 10], "stderr": ""},
-    "file": [255, 10],
-    "known": {
-      "stdin": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error: stream did not contain valid UTF-8\n"},
-      "--streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]},
-      "--no-streaming": {"task": "0027913f-8984-4ed3-a6b5-efa912ac78b6", "status": 1, "stdout": "", "stderr": "Error when processing '<input>': stream did not contain valid UTF-8\n", "file": [98, 10, 255, 10, 122, 90, 10]}
-    }
+    "file": [255, 10]
   },
   {
     "id": "insert-01",
@@ -808,5 +748,89 @@
     },
     "file": "aa\naa\n",
     "printed": ["aa"]
+  },
+  {
+    "id": "bre-address-alternatives",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "ab\ncd\nkeep\n",
+    "gnu_script": "/^\\(ab\\|cd\\)$/d",
+    "gnu": {
+      "status": 0,
+      "stdout": "keep\n",
+      "stderr": ""
+    },
+    "file": "keep\n"
+  },
+  {
+    "id": "bre-address-class-delimiter",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a/b\nkeep\n",
+    "gnu_script": "/^a[/]b$/d",
+    "gnu": {
+      "status": 0,
+      "stdout": "keep\n",
+      "stderr": ""
+    },
+    "file": "keep\n"
+  },
+  {
+    "id": "bre-address-range-alternatives",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "ENDx\nBEGINb\nmid\nENDy\nkeep\n",
+    "gnu_script": "/^BEGIN\\(a\\|b\\)$/,/^END\\(x\\|y\\)$/d",
+    "gnu": {
+      "status": 0,
+      "stdout": "ENDx\nkeep\n",
+      "stderr": ""
+    },
+    "file": "ENDx\nkeep\n"
+  },
+  {
+    "id": "bre-nested-address-substitution",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "ab\ncd\nkeep\n",
+    "gnu_script": "/^keep$/!{/^\\(ab\\|cd\\)$/{s/\\(a\\|c\\)/X/;};}",
+    "gnu": {
+      "status": 0,
+      "stdout": "Xb\nXd\nkeep\n",
+      "stderr": ""
+    },
+    "file": "Xb\nXd\nkeep\n"
+  },
+  {
+    "id": "ere-nested-address-substitution",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "ab\ncd\nkeep\n",
+    "gnu_script": "/^keep$/!{/^(ab|cd)$/{s/(a|c)/X/;};}",
+    "gnu": {
+      "status": 0,
+      "stdout": "Xb\nXd\nkeep\n",
+      "stderr": ""
+    },
+    "file": "Xb\nXd\nkeep\n"
+  },
+  {
+    "id": "ere-substitution-class-delimiter",
+    "source": "0027913f-8984-4ed3-a6b5-efa912ac78b6",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a/b\n1\n",
+    "gnu_script": "s/^[[:alpha:]/]+$/X/",
+    "gnu": {
+      "status": 0,
+      "stdout": "X\n1\n",
+      "stderr": ""
+    },
+    "file": "X\n1\n"
   }
 ]
