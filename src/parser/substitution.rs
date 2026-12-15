@@ -27,7 +27,7 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
         .filter(|&(_, ch)| ch == 's')
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
     let (_, fields) = super::split_at_command(cmd, pos, 's')?;
-    check_substitution_tail(substitution_fields(fields)?.2, false)?;
+    check_substitution_tail(substitution_fields(fields)?.2, 0, true)?;
     parse_substitution_at(cmd, pos)
 }
 
@@ -37,7 +37,11 @@ fn is_substitution_flag(ch: char) -> bool {
 
 // Inspect the whole tail before splitting. An adjacent address or substitution
 // can use a semicolon or closing brace within its fields.
-pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> {
+pub(super) fn check_substitution_tail(
+    tail: &str,
+    group_depth: usize,
+    check_brace_ambiguity: bool,
+) -> Result<()> {
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
@@ -57,13 +61,13 @@ pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> 
             // A digit alone can be a match number.
             let has_explicit_address = address.trim().chars().any(|ch| !ch.is_ascii_digit());
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
-                if in_group && delimiter == '}' {
-                    let rest = fields[1..].trim_start();
-                    // A legacy suffix may end the group. In that case the
-                    // remainder must start with a command or group boundary.
-                    if rest.is_empty() || rest.starts_with([';', '}']) {
-                        return false;
-                    }
+                if group_depth != 0 && delimiter == '}' {
+                    return check_brace_ambiguity
+                        && substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                            let rest = tail.trim_start_matches(is_substitution_flag).trim_start();
+                            rest.starts_with([';', '}'])
+                                && super::closes_enclosing_groups(rest, group_depth)
+                        });
                 }
                 if matches!(delimiter, ';' | '}') {
                     // A boundary character can itself open a substitution.
@@ -88,7 +92,9 @@ pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> 
                 // fields so "sg;s/g/g/" keeps its legacy interpretation.
                 substitution_fields(fields).is_ok_and(|(_, _, tail)| {
                     let rest = tail.trim_start_matches(is_substitution_flag).trim_start();
-                    rest.is_empty() || rest.starts_with(';') || (in_group && rest.starts_with('}'))
+                    rest.is_empty()
+                        || rest.starts_with(';')
+                        || (group_depth != 0 && rest.starts_with('}'))
                 })
             });
             has_explicit_address || starts_substitution

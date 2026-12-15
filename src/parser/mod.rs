@@ -96,12 +96,16 @@ fn split_at_command(input: &str, pos: usize, expected: char) -> Result<(&str, &s
 }
 
 pub fn parse_sed_expression(expr: &str) -> Result<Vec<Command>> {
-    let (commands, _) = parse_commands(expr, 0)?;
+    let (commands, _) = parse_commands(expr, 0, true)?;
     Ok(commands)
 }
 
 // A group consumes its own closing brace and returns the remainder to its caller.
-fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)> {
+fn parse_commands(
+    mut input: &str,
+    depth: usize,
+    check_brace_ambiguity: bool,
+) -> Result<(Vec<Command>, &str)> {
     let mut commands = Vec::new();
     loop {
         input = input.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
@@ -124,7 +128,7 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
             .next()
             .ok_or_else(|| anyhow!("missing command after address"))?;
         if ch == '{' {
-            let (command, rest) = group::parse_group_at(input, pos, depth)?;
+            let (command, rest) = group::parse_group_at(input, pos, depth, check_brace_ambiguity)?;
             input = rest.trim_start();
             if !input.is_empty() && !input.starts_with([';', '}']) {
                 bail!("unexpected trailing content after group command: {input} (expected ';')");
@@ -136,7 +140,7 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
             let trailing = match ch {
                 's' => {
                     let tail = substitution::substitution_fields(args)?.2;
-                    substitution::check_substitution_tail(tail, depth != 0)?;
+                    substitution::check_substitution_tail(tail, depth, check_brace_ambiguity)?;
                     tail
                 }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
@@ -163,6 +167,24 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
             input = &input[end..];
         }
     }
+}
+
+// Check whether the candidate substitution leaves a script that can still close
+// the enclosing groups. Disable nested brace probes during this lookahead.
+fn closes_enclosing_groups(mut rest: &str, depth: usize) -> bool {
+    if rest.match_indices('}').nth(depth - 1).is_none() {
+        return false;
+    }
+    for level in (1..=depth).rev() {
+        let Ok((_, remaining)) = parse_commands(rest, level, false) else {
+            return false;
+        };
+        rest = remaining.trim_start();
+        if !rest.is_empty() && !rest.starts_with([';', '}']) {
+            return false;
+        }
+    }
+    parse_commands(rest, 0, false).is_ok()
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]

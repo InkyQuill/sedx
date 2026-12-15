@@ -693,6 +693,48 @@ fn joined_substitution_can_contain_command_boundaries_in_its_fields() {
 }
 
 #[test]
+fn closing_brace_can_delimit_a_joined_substitution() {
+    let home = TempDir::new().unwrap();
+    let script = "{{s/foo/bar/s};p};{{{p}}}";
+    let separated = "{{s/foo/bar/;s};p};{{{p}}}";
+    let input = "foo;p\n";
+    let error = parse_sed_expression(script).unwrap_err();
+    assert!(error.to_string().contains("expected ';'"), "{error}");
+
+    common::sedx_isolated(home.path())
+        .args(["-e", script])
+        .write_stdin(input)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("expected ';'"));
+    common::sedx_isolated(home.path())
+        .args(["-e", separated])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .stdout("bar;{{{p\n");
+
+    for mode in ["--streaming", "--no-streaming"] {
+        let path = common::write_file(home.path(), "input.txt", input);
+        common::sedx_isolated(home.path())
+            .args([mode, "-e", script])
+            .arg(&path)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("expected ';'"));
+        assert_eq!(common::read_file(&path), input, "{mode}");
+
+        common::sedx_isolated(home.path())
+            .args([mode, "-e", separated])
+            .arg(&path)
+            .assert()
+            .success();
+        assert_eq!(common::read_file(&path), "bar;{{{p\n", "{mode}");
+    }
+}
+
+#[test]
 fn malformed_address_after_substitution_is_rejected_before_writing() {
     let home = TempDir::new().unwrap();
     let input = "foo foo\n";
@@ -741,6 +783,12 @@ fn legacy_substitution_suffix_stops_at_the_command_boundary() {
         ("{{s/foo/bar/sg;s/bar/egg/}}", "foo\n", "egg\n"),
         ("{s/foo/bar/2s}", "foo foo\n", "foo bar\n"),
         ("{{{s/foo/bar/2s}}}", "foo foo\n", "foo bar\n"),
+        (
+            "{{{s/foo/bar/2s}}};{s/bar/baz/};{s/baz/qux/};{s/qux/end/}",
+            "foo foo\n",
+            "foo end\n",
+        ),
+        ("{{{{s/foo/bar/2s}}}};s/bar/baz/", "foo foo\n", "foo baz\n"),
         ("{{{s/foo/bar/2s;}}}", "foo foo\n", "foo bar\n"),
         ("{{{s/foo/bar/2s} ;s/bar/baz/} }", "foo foo\n", "foo baz\n"),
         (
