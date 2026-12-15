@@ -28,7 +28,7 @@ Use stdin for filters, extraction and pipelines. For example, `sedx -n '/ERROR/p
 
 Use `-B` for BRE, `-E` for ERE, or the default PCRE-style mode for new scripts. See the [migration guide](MIGRATION_GUIDE.md) for differences in grouping and replacements.
 
-Scripts using `w` or `W` have separate output files. The file-mode preview can write to those destinations, and input-file backups do not cover those outputs. Use scratch destinations when checking such a script. See the [command reference](SPECIFICATION.md#sed-commands).
+Scripts using `w` or `W` have separate output files. Use `--dry-run` to check paths without writing those outputs. An interactive preview can still write them before confirmation. Input-file backups do not cover them. Edits and script operands reject symbolic links, including linked directories. Use the actual path to a regular file. See the [file path rules](SPECIFICATION.md#file-paths).
 
 ## Backup System
 
@@ -52,7 +52,7 @@ Run `sedx config --show` to inspect settings, `sedx config` to edit the TOML fil
 
 ## Large files
 
-For compatible expressions, SedX selects streaming automatically at the configured size threshold (100 MiB by default). `--streaming` requests streaming for smaller files and `--no-streaming` forces in-memory processing. Expressions that need the in-memory processor, including branching and file I/O, can use more memory even with `--streaming`.
+For compatible expressions, the default `processing.streaming = true` requests streaming even for small files. With this setting disabled, SedX still streams files at or above the configured size threshold (100 MiB by default). `--streaming` requests streaming regardless of size and `--no-streaming` forces in-memory processing. Stdin always uses the in-memory processor. Expressions that need the in-memory processor, including branching and file I/O, can use more memory even with `--streaming`.
 
 ## Troubleshooting
 

@@ -3,20 +3,18 @@ use crate::command::{Address, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::fs;
 use std::path::Path;
 
-/// Preserve the destination file's mode across a write.
-/// Reads permissions BEFORE the write closure runs, then re-applies them after.
-/// Best-effort: silently ignores permission errors (e.g., when the file is new).
-/// Used for both in-memory `fs::write` and streaming `NamedTempFile::persist` — the
-/// rename-based atomic write loses the original mode on every filesystem, and
-/// `fs::write`'s in-place truncation only incidentally preserves it on local ext4.
+/// Preserve mode bits across a caller-supplied rewrite. The processors use their
+/// own open handles directly, so this remains for library callers.
+#[allow(dead_code)]
 pub fn preserve_perms_after<F: FnOnce() -> Result<()>>(path: &Path, write: F) -> Result<()> {
-    let perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let before = crate::path_policy::validate_operand(path)?;
     write()?;
-    if let Some(p) = perms {
-        let _ = fs::set_permissions(path, p);
+    if let Some(metadata) = before
+        && let Ok(file) = crate::path_policy::open_input(path)
+    {
+        let _ = file.set_permissions(metadata.permissions());
     }
     Ok(())
 }
@@ -37,7 +35,7 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
                 context.line_number == *n
             }
         }
-        Address::Pattern(pattern) => Regex::new(pattern)
+        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => Regex::new(pattern)
             .map(|re| re.is_match(context.line))
             .unwrap_or(false),
         Address::FirstLine => context.line_number == 1,
@@ -60,7 +58,7 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
 
 fn validate_address_pattern(address: &Address) -> Result<()> {
     match address {
-        Address::Pattern(pattern) => {
+        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => {
             Regex::new(pattern).with_context(|| format!("Invalid regex address /{pattern}/"))?;
         }
         Address::Negated(inner) | Address::Relative { base: inner, .. } => {
@@ -192,9 +190,10 @@ pub struct FileDiff {
     pub is_streaming: bool, // True if processed in streaming mode (all_lines may be empty)
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub struct MixedRangeKey {
     pub command_index: usize,
+    pub group_command_index: Option<usize>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -202,6 +201,7 @@ pub enum MixedRangeState {
     LookingForPattern,
     InRangeUntilLine { target_line: usize },
     InRangeUntilPattern { end_pattern: String },
+    Finished,
 }
 
 #[derive(Clone, PartialEq)]

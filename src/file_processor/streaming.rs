@@ -2,15 +2,106 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, matches_address, preserve_perms_after,
+    PatternRangeState, SubstitutionEngine, matches_address,
 };
+use crate::path_policy;
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+
+/// An interactive preview's source snapshot and the exact rewrite it displayed.
+pub struct PreparedRewrite {
+    original: File,
+    rewritten: NamedTempFile,
+}
+
+impl PreparedRewrite {
+    pub fn verify(&mut self, path: &Path) -> Result<()> {
+        self.original.rewind()?;
+        let mut original = BufReader::new(&self.original);
+        let mut current = BufReader::new(
+            path_policy::open_input(path)
+                .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
+        );
+        loop {
+            let before = original.fill_buf()?;
+            let now = current.fill_buf()?;
+            let count = before.len().min(now.len());
+            if before[..count] != now[..count] || count == 0 && before.len() != now.len() {
+                anyhow::bail!("{} changed after preview. Run sedx again.", path.display());
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            original.consume(count);
+            current.consume(count);
+        }
+    }
+
+    pub fn apply(mut self, path: &Path) -> Result<()> {
+        self.verify(path)?;
+        persist_rewrite(self.rewritten, path)
+    }
+}
+
+fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
+    let metadata =
+        path_policy::validate_operand(path)?.context("Rewrite destination disappeared")?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.persist(path)
+        .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+    Ok(())
+}
+
+fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
+    for command in commands {
+        let index = entries.len();
+        entries.push((command, 0));
+        if let Command::Group { commands, .. } = command {
+            flatten_group(commands, entries);
+        }
+        entries[index].1 = entries.len();
+    }
+}
+
+fn has_stepped_change(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Change { range, .. } => is_bounded_step(range),
+        Command::Group { commands, .. } => has_stepped_change(commands),
+        _ => false,
+    })
+}
+
+fn is_bounded_step(range: &(Address, Address)) -> bool {
+    matches!(
+        range,
+        (
+            Address::Step { .. },
+            Address::LineNumber(_) | Address::LastLine
+        )
+    )
+}
+
+#[derive(Default)]
+struct SteppedChanges {
+    last_selected: HashMap<MixedRangeKey, usize>,
+    finding_endpoints: bool,
+}
+
+impl SteppedChanges {
+    fn ends_here(&mut self, key: MixedRangeKey, line: usize) -> bool {
+        if self.finding_endpoints {
+            self.last_selected.insert(key, line);
+            false
+        } else {
+            self.last_selected.get(&key) == Some(&line)
+        }
+    }
+}
 
 /// Processor for streaming large files with constant memory usage
 pub struct StreamProcessor {
@@ -23,8 +114,8 @@ pub struct StreamProcessor {
     context_size: usize,
     // State for reading context after a change
     context_lines_to_read: usize,
-    // Pattern range states: (start_pattern, end_pattern) -> state
-    pattern_range_states: HashMap<(String, String), PatternRangeState>,
+    // Each command owns its range state, even when its addresses repeat.
+    pattern_range_states: HashMap<MixedRangeKey, PatternRangeState>,
     // Mixed range states for tracking complex ranges
     mixed_range_states: HashMap<MixedRangeKey, MixedRangeState>,
     // Dry run mode: if true, don't persist changes to disk
@@ -34,6 +125,7 @@ pub struct StreamProcessor {
     // Suppress automatic output (-n flag)
     no_default_output: bool,
     print_line_to_stdout: bool,
+    collect_changes: bool,
 }
 
 impl StreamProcessor {
@@ -52,6 +144,7 @@ impl StreamProcessor {
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
             print_line_to_stdout: true,
+            collect_changes: true,
         }
     }
 
@@ -92,47 +185,194 @@ impl StreamProcessor {
         }
     }
 
-    pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
-        self.process_streaming_internal(file_path)
+    pub fn without_changes(mut self) -> Self {
+        self.collect_changes = false;
+        self
     }
 
-    fn process_streaming_internal(&mut self, file_path: &Path) -> Result<FileDiff> {
+    pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
+        self.process_streaming_internal(file_path, None)
+            .map(|(diff, _)| diff)
+    }
+
+    /// Preview the script and report whether its output differs from the original file.
+    pub fn preview_file_rewrite(&mut self, file_path: &Path) -> Result<(FileDiff, bool)> {
+        let mut changes = Vec::new();
+        let (mut diff, changed) = self.visit_file_rewrite(file_path, |change| {
+            changes.push(change);
+            Ok(())
+        })?;
+        diff.changes = changes;
+        Ok((diff, changed))
+    }
+
+    /// Preview the script and pass each change to the caller as it is found.
+    pub fn visit_file_rewrite(
+        &mut self,
+        file_path: &Path,
+        mut on_change: impl FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, bool)> {
+        self.process_streaming_internal(file_path, Some(&mut on_change))
+    }
+
+    pub fn prepare_file_rewrite(
+        &mut self,
+        path: &Path,
+        mut on_change: impl FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
+        let mut input = path_policy::open_input(path)?;
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let mut original = tempfile::tempfile_in(parent)?;
+        io::copy(&mut input, &mut original)?;
+        original.rewind()?;
+        let rewritten = NamedTempFile::new_in(parent)?;
+        let (diff, changed) =
+            self.compare_file_rewrite(path, &original, &rewritten, &mut on_change)?;
+        Ok((
+            diff,
+            changed.then_some(PreparedRewrite {
+                original,
+                rewritten,
+            }),
+        ))
+    }
+
+    fn compare_file_rewrite(
+        &mut self,
+        path: &Path,
+        input: impl io::Read + Seek,
+        rewritten: &NamedTempFile,
+        on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+    ) -> Result<(FileDiff, bool)> {
+        let mut reader = BufReader::new(input);
+        let writer = BufWriter::new(rewritten.as_file());
+        let diff =
+            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        reader.rewind()?;
+        let changed =
+            compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
+        Ok((diff, changed))
+    }
+
+    fn process_streaming_internal(
+        &mut self,
+        file_path: &Path,
+        on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
+    ) -> Result<(FileDiff, bool)> {
+        let input_file = path_policy::open_input(file_path)?;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
 
-        let input_file = File::open(file_path)
-            .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
-        self.sub_engine.validate_patterns(&self.commands)?;
-
-        let reader = BufReader::new(input_file);
-        let diff = {
-            let writer = BufWriter::new(temp_file.as_file());
-            self.process_reader_to_writer(reader, writer, &file_path.to_string_lossy())?
-        };
-
-        if !self.dry_run {
-            preserve_perms_after(file_path, || {
-                temp_file.persist(file_path).with_context(|| {
-                    format!("Failed to persist temp file to {}", file_path.display())
-                })?;
-                Ok(())
-            })?;
+        if let Some(on_change) = on_change {
+            return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
         }
 
-        Ok(diff)
+        let reader = BufReader::new(input_file);
+        let writer = BufWriter::new(temp_file.as_file());
+        let source_name = file_path.to_string_lossy();
+        let diff = if has_stepped_change(&self.commands) {
+            self.process_seekable_stream(reader, writer, &source_name, self.collect_changes)
+        } else {
+            self.process_reader_to_writer(reader, writer, &source_name)
+        }?;
+
+        if !self.dry_run {
+            persist_rewrite(temp_file, file_path)?;
+        }
+
+        Ok((diff, false))
     }
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
         &mut self,
+        mut reader: R,
+        writer: W,
+        source_name: &str,
+    ) -> Result<FileDiff> {
+        self.sub_engine.validate_patterns(&self.commands)?;
+        if has_stepped_change(&self.commands) {
+            // A non-seekable reader needs a disk copy for the lookahead pass.
+            let mut input = tempfile::tempfile()?;
+            io::copy(&mut reader, &mut input)?;
+            input.rewind()?;
+            return self.process_seekable_stream(
+                BufReader::new(input),
+                writer,
+                source_name,
+                self.collect_changes,
+            );
+        }
+        self.process_stream(
+            reader,
+            writer,
+            source_name,
+            self.collect_changes,
+            &mut SteppedChanges::default(),
+        )
+    }
+
+    fn process_seekable_stream(
+        &mut self,
+        mut reader: impl BufRead + Seek,
+        writer: impl Write,
+        source_name: &str,
+        collect_changes: bool,
+    ) -> Result<FileDiff> {
+        self.sub_engine.validate_patterns(&self.commands)?;
+        let mut stepped_changes = SteppedChanges::default();
+        if has_stepped_change(&self.commands) {
+            // Group addresses can depend on the pattern space and prior cycles.
+            // Find the last visit to each stepped change using the same execution
+            // path, while discarding output and retaining only one line per command.
+            let initial_hold_space = self.hold_space.clone();
+            stepped_changes.finding_endpoints = true;
+            let scan = self.process_stream(
+                &mut reader,
+                io::sink(),
+                source_name,
+                false,
+                &mut stepped_changes,
+            );
+            self.hold_space = initial_hold_space;
+            scan?;
+            reader.rewind()?;
+            stepped_changes.finding_endpoints = false;
+        }
+        self.process_stream(
+            reader,
+            writer,
+            source_name,
+            collect_changes,
+            &mut stepped_changes,
+        )
+    }
+
+    fn process_stream<R: BufRead, W: Write>(
+        &mut self,
         reader: R,
         mut writer: W,
         source_name: &str,
+        collect_changes: bool,
+        stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
+        path_policy::validate_script(&self.commands)?;
+        self.pattern_range_states.clear();
+        self.mixed_range_states.clear();
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
-        let mut printed_lines: Vec<String> = Vec::new();
+        let mut printed_lines = (!stepped_changes.finding_endpoints).then(Vec::new);
         let commands = self.commands.clone(); // Clone once per stream
+        let groups: Vec<_> = commands
+            .iter()
+            .map(|command| {
+                let mut entries = Vec::new();
+                if let Command::Group { commands, .. } = command {
+                    flatten_group(commands, &mut entries);
+                }
+                entries
+            })
+            .collect();
 
         let mut lines = reader.lines().peekable();
 
@@ -155,7 +395,11 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement_emitted = false;
 
-            for (cmd_index, cmd) in commands.iter().enumerate() {
+            'commands: for (command_index, cmd) in commands.iter().enumerate() {
+                let range_key = MixedRangeKey {
+                    command_index,
+                    group_command_index: None,
+                };
                 match cmd {
                     Command::Substitution {
                         pattern,
@@ -167,7 +411,7 @@ impl StreamProcessor {
                             Some(range) => self.should_apply_command_with_range(
                                 &processed_line,
                                 range,
-                                cmd_index,
+                                range_key,
                             )?,
                             None => true,
                         };
@@ -195,11 +439,14 @@ impl StreamProcessor {
                         let should_delete = self.should_apply_command_with_range(
                             &processed_line,
                             &range,
-                            cmd_index,
+                            range_key,
                         )?;
 
                         if should_delete {
                             skip_line = true;
+                            if self.no_default_output {
+                                break 'commands;
+                            }
                         }
                     }
                     Command::Print {
@@ -209,11 +456,19 @@ impl StreamProcessor {
                         let should_print = self.should_apply_command_with_range(
                             &processed_line,
                             &range,
-                            cmd_index,
+                            range_key,
                         )?;
 
                         if should_print {
-                            print_line = true;
+                            if self.no_default_output {
+                                self.emit_selected_line(
+                                    &mut writer,
+                                    &mut printed_lines,
+                                    &processed_line,
+                                )?;
+                            } else {
+                                print_line = true;
+                            }
                         }
                     }
                     Command::Insert { text, address }
@@ -221,12 +476,14 @@ impl StreamProcessor {
                     {
                         writeln!(writer, "{}", text)
                             .with_context(|| "Failed to write inserted line")?;
-                        changes.push(LineChange {
-                            line_number: line_num,
-                            change_type: ChangeType::Added,
-                            content: text.clone(),
-                            old_content: None,
-                        });
+                        if collect_changes {
+                            changes.push(LineChange {
+                                line_number: line_num,
+                                change_type: ChangeType::Added,
+                                content: text.clone(),
+                                old_content: None,
+                            });
+                        }
                     }
                     Command::Append { text, address }
                         if self.address_matches_current(address, &processed_line) =>
@@ -236,24 +493,32 @@ impl StreamProcessor {
                     Command::Change { text, range } => {
                         let should_apply = self.should_apply_command_with_range(
                             &processed_line,
-                            &(range.0.clone(), range.1.clone()),
-                            cmd_index,
+                            range,
+                            range_key,
                         )?;
                         if should_apply {
-                            let reached_end =
-                                self.address_matches_current(&range.1, &processed_line);
-                            if reached_end {
+                            if self.range_ends_here(
+                                range,
+                                range_key,
+                                &processed_line,
+                                stepped_changes,
+                            ) {
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
-                                changes.push(LineChange {
-                                    line_number: line_num,
-                                    change_type: ChangeType::Modified,
-                                    content: text.clone(),
-                                    old_content: Some(current_original_line.clone()),
-                                });
+                                if collect_changes {
+                                    changes.push(LineChange {
+                                        line_number: line_num,
+                                        change_type: ChangeType::Modified,
+                                        content: text.clone(),
+                                        old_content: Some(current_original_line.clone()),
+                                    });
+                                }
                             }
                             skip_line = true;
+                            if self.no_default_output {
+                                break 'commands;
+                            }
                         }
                     }
                     Command::Quit { address }
@@ -262,6 +527,9 @@ impl StreamProcessor {
                         }) =>
                     {
                         should_quit_after_line = true;
+                        if self.no_default_output {
+                            break 'commands;
+                        }
                     }
                     Command::Next { range } => {
                         let should_apply = match &range {
@@ -269,7 +537,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -304,7 +572,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -334,16 +602,12 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
-                            let first_line =
-                                processed_line.lines().next().unwrap_or("").to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", first_line);
-                            }
-                            printed_lines.push(first_line);
+                            let first_line = processed_line.lines().next().unwrap_or("");
+                            self.record_print(&mut printed_lines, first_line);
                         }
                     }
                     Command::PrintLineNumber { range } => {
@@ -352,10 +616,7 @@ impl StreamProcessor {
                         });
                         if should_apply {
                             let line_number = self.current_line.to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", line_number);
-                            }
-                            printed_lines.push(line_number);
+                            self.record_print(&mut printed_lines, &line_number);
                         }
                     }
                     Command::PrintFilename { range } => {
@@ -363,11 +624,7 @@ impl StreamProcessor {
                             self.address_matches_current(address, &processed_line)
                         });
                         if should_apply {
-                            let filename = source_name.to_string();
-                            if self.print_line_to_stdout {
-                                println!("{}", filename);
-                            }
-                            printed_lines.push(filename);
+                            self.record_print(&mut printed_lines, source_name);
                         }
                     }
                     Command::Hold { range } => {
@@ -376,7 +633,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -389,7 +646,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -405,7 +662,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply && !self.hold_space.is_empty() {
@@ -419,7 +676,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply && !self.hold_space.is_empty() {
@@ -434,7 +691,7 @@ impl StreamProcessor {
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
                         if should_apply {
@@ -443,30 +700,42 @@ impl StreamProcessor {
                         }
                     }
                     Command::ClearPatternSpace { range } => {
-                        let should_apply = range.as_ref().is_none_or(|address| {
-                            self.address_matches_current(address, &processed_line)
-                        });
-                        if should_apply {
-                            line_changed = line_changed || !processed_line.is_empty();
-                            processed_line.clear();
-                        }
+                        line_changed |=
+                            self.clear_pattern_space(range.as_ref(), &mut processed_line);
                     }
-                    Command::Group {
-                        range,
-                        commands: group_commands,
-                    } => {
+                    Command::Group { range, .. } => {
                         let should_apply = match &range {
                             None => true,
                             Some((start, end)) => self.should_apply_command_with_range(
                                 &processed_line,
                                 &(start.clone(), end.clone()),
-                                cmd_index,
+                                range_key,
                             )?,
                         };
 
                         if should_apply {
-                            for group_cmd in group_commands {
+                            let group_commands = &groups[command_index];
+                            let mut next_index = 0;
+                            while let Some(&(group_cmd, end_index)) = group_commands.get(next_index)
+                            {
+                                let range_key = MixedRangeKey {
+                                    command_index,
+                                    group_command_index: Some(next_index),
+                                };
+                                next_index += 1;
                                 match group_cmd {
+                                    Command::Group { range, .. } => {
+                                        if let Some(range) = range
+                                            && !self.should_apply_command_with_range(
+                                                &processed_line,
+                                                range,
+                                                range_key,
+                                            )?
+                                        {
+                                            // Descendants occupy consecutive slots.
+                                            next_index = end_index;
+                                        }
+                                    }
                                     Command::Substitution {
                                         pattern,
                                         replacement,
@@ -478,7 +747,7 @@ impl StreamProcessor {
                                             Some(r) => self.should_apply_command_with_range(
                                                 &processed_line,
                                                 r,
-                                                cmd_index,
+                                                range_key,
                                             )?,
                                         };
                                         if should_apply_sub {
@@ -504,12 +773,27 @@ impl StreamProcessor {
                                         let should_delete = self.should_apply_command_with_range(
                                             &processed_line,
                                             &range,
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_delete {
                                             skip_line = true;
+                                            if self.no_default_output {
+                                                break 'commands;
+                                            }
                                             break;
                                         }
+                                    }
+                                    Command::Quit { address }
+                                        if self.no_default_output
+                                            && address.as_ref().is_none_or(|address| {
+                                                self.address_matches_current(
+                                                    address,
+                                                    &processed_line,
+                                                )
+                                            }) =>
+                                    {
+                                        should_quit_after_line = true;
+                                        break 'commands;
                                     }
                                     Command::Print {
                                         range: (start, end),
@@ -518,10 +802,18 @@ impl StreamProcessor {
                                         let should_print = self.should_apply_command_with_range(
                                             &processed_line,
                                             &range,
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_print {
-                                            print_line = true;
+                                            if self.no_default_output {
+                                                self.emit_selected_line(
+                                                    &mut writer,
+                                                    &mut printed_lines,
+                                                    &processed_line,
+                                                )?;
+                                            } else {
+                                                print_line = true;
+                                            }
                                         }
                                     }
                                     Command::Next { range } => {
@@ -531,7 +823,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -562,6 +854,9 @@ impl StreamProcessor {
                                                 None => {
                                                     suppress_default_output = true;
                                                     terminate_after_line = true;
+                                                    if self.no_default_output {
+                                                        break 'commands;
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -574,7 +869,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -596,6 +891,9 @@ impl StreamProcessor {
                                                 }
                                                 None => {
                                                     terminate_after_line = true;
+                                                    if self.no_default_output {
+                                                        break 'commands;
+                                                    }
                                                     break;
                                                 }
                                             }
@@ -608,19 +906,13 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
-                                            let first_line = processed_line
-                                                .lines()
-                                                .next()
-                                                .unwrap_or("")
-                                                .to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", first_line);
-                                            }
-                                            printed_lines.push(first_line);
+                                            let first_line =
+                                                processed_line.lines().next().unwrap_or("");
+                                            self.record_print(&mut printed_lines, first_line);
                                         }
                                     }
                                     Command::PrintLineNumber { range } => {
@@ -629,10 +921,7 @@ impl StreamProcessor {
                                         });
                                         if should_apply {
                                             let line_number = self.current_line.to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", line_number);
-                                            }
-                                            printed_lines.push(line_number);
+                                            self.record_print(&mut printed_lines, &line_number);
                                         }
                                     }
                                     Command::PrintFilename { range } => {
@@ -640,11 +929,7 @@ impl StreamProcessor {
                                             self.address_matches_current(address, &processed_line)
                                         });
                                         if should_apply {
-                                            let filename = source_name.to_string();
-                                            if self.print_line_to_stdout {
-                                                println!("{}", filename);
-                                            }
-                                            printed_lines.push(filename);
+                                            self.record_print(&mut printed_lines, source_name);
                                         }
                                     }
                                     Command::Insert { text, address }
@@ -653,12 +938,14 @@ impl StreamProcessor {
                                     {
                                         writeln!(writer, "{}", text)
                                             .with_context(|| "Failed to write inserted line")?;
-                                        changes.push(LineChange {
-                                            line_number: line_num,
-                                            change_type: ChangeType::Added,
-                                            content: text.clone(),
-                                            old_content: None,
-                                        });
+                                        if collect_changes {
+                                            changes.push(LineChange {
+                                                line_number: line_num,
+                                                change_type: ChangeType::Added,
+                                                content: text.clone(),
+                                                old_content: None,
+                                            });
+                                        }
                                     }
                                     Command::Append { text, address }
                                         if self
@@ -670,26 +957,34 @@ impl StreamProcessor {
                                         let should_apply = self.should_apply_command_with_range(
                                             &processed_line,
                                             &(range.0.clone(), range.1.clone()),
-                                            cmd_index,
+                                            range_key,
                                         )?;
                                         if should_apply {
-                                            let reached_end = self
-                                                .address_matches_current(&range.1, &processed_line);
-                                            if reached_end {
+                                            if self.range_ends_here(
+                                                range,
+                                                range_key,
+                                                &processed_line,
+                                                stepped_changes,
+                                            ) {
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
                                                 )?;
                                                 change_replacement_emitted = true;
-                                                changes.push(LineChange {
-                                                    line_number: line_num,
-                                                    change_type: ChangeType::Modified,
-                                                    content: text.clone(),
-                                                    old_content: Some(
-                                                        current_original_line.clone(),
-                                                    ),
-                                                });
+                                                if collect_changes {
+                                                    changes.push(LineChange {
+                                                        line_number: line_num,
+                                                        change_type: ChangeType::Modified,
+                                                        content: text.clone(),
+                                                        old_content: Some(
+                                                            current_original_line.clone(),
+                                                        ),
+                                                    });
+                                                }
                                             }
                                             skip_line = true;
+                                            if self.no_default_output {
+                                                break 'commands;
+                                            }
                                         }
                                     }
                                     Command::Hold { range } => {
@@ -699,7 +994,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -713,7 +1008,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -730,7 +1025,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply && !self.hold_space.is_empty() {
@@ -745,7 +1040,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply && !self.hold_space.is_empty() {
@@ -761,7 +1056,7 @@ impl StreamProcessor {
                                                 .should_apply_command_with_range(
                                                     &processed_line,
                                                     &(start.clone(), end.clone()),
-                                                    cmd_index,
+                                                    range_key,
                                                 )?,
                                         };
                                         if should_apply {
@@ -771,6 +1066,12 @@ impl StreamProcessor {
                                             );
                                             line_changed = true;
                                         }
+                                    }
+                                    Command::ClearPatternSpace { range } => {
+                                        line_changed |= self.clear_pattern_space(
+                                            range.as_ref(),
+                                            &mut processed_line,
+                                        );
                                     }
                                     _ => {
                                         // Ignore other commands in streaming group for now
@@ -787,14 +1088,11 @@ impl StreamProcessor {
             }
 
             if print_line {
-                if self.print_line_to_stdout {
-                    println!("{}", processed_line);
-                }
-                printed_lines.push(processed_line.clone());
+                self.record_print(&mut printed_lines, &processed_line);
             }
 
             if skip_line {
-                if !change_replacement_emitted {
+                if collect_changes && !change_replacement_emitted {
                     changes.push(LineChange {
                         line_number: line_num,
                         change_type: ChangeType::Deleted,
@@ -810,41 +1108,43 @@ impl StreamProcessor {
                     .with_context(|| "Failed to write to writer")?;
             }
 
-            let change_type = if line_changed {
-                ChangeType::Modified
-            } else {
-                ChangeType::Unchanged
-            };
+            if collect_changes {
+                let change_type = if line_changed {
+                    ChangeType::Modified
+                } else {
+                    ChangeType::Unchanged
+                };
 
-            let is_changed = line_changed || skip_line || append_text.is_some();
+                let is_changed = line_changed || skip_line || append_text.is_some();
 
-            if is_changed {
-                self.flush_buffer_to_changes(&mut changes);
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type,
-                    content: processed_line,
-                    old_content: if line_changed {
-                        Some(current_original_line)
-                    } else {
-                        None
-                    },
-                });
-                self.context_lines_to_read = self.context_size;
-            } else if self.context_lines_to_read > 0 {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type,
-                    content: processed_line,
-                    old_content: None,
-                });
-                self.context_lines_to_read -= 1;
-            } else {
-                self.context_buffer
-                    .push_back((line_num, processed_line, change_type));
+                if is_changed {
+                    self.flush_buffer_to_changes(&mut changes);
+                    changes.push(LineChange {
+                        line_number: line_num,
+                        change_type,
+                        content: processed_line,
+                        old_content: if line_changed {
+                            Some(current_original_line)
+                        } else {
+                            None
+                        },
+                    });
+                    self.context_lines_to_read = self.context_size;
+                } else if self.context_lines_to_read > 0 {
+                    changes.push(LineChange {
+                        line_number: line_num,
+                        change_type,
+                        content: processed_line,
+                        old_content: None,
+                    });
+                    self.context_lines_to_read -= 1;
+                } else {
+                    self.context_buffer
+                        .push_back((line_num, processed_line, change_type));
 
-                while self.context_buffer.len() > self.context_size {
-                    self.context_buffer.pop_front();
+                    while self.context_buffer.len() > self.context_size {
+                        self.context_buffer.pop_front();
+                    }
                 }
             }
 
@@ -853,12 +1153,14 @@ impl StreamProcessor {
                     writeln!(writer, "{}", text)
                         .with_context(|| "Failed to write appended line")?;
                 }
-                changes.push(LineChange {
-                    line_number: line_num + 1,
-                    change_type: ChangeType::Added,
-                    content: text.clone(),
-                    old_content: None,
-                });
+                if collect_changes {
+                    changes.push(LineChange {
+                        line_number: line_num + 1,
+                        change_type: ChangeType::Added,
+                        content: text.clone(),
+                        old_content: None,
+                    });
+                }
             }
 
             if should_quit_after_line {
@@ -879,22 +1181,50 @@ impl StreamProcessor {
             file_path: source_name.to_string(),
             changes,
             all_lines: Vec::new(),
-            printed_lines,
+            printed_lines: printed_lines.unwrap_or_default(),
             is_streaming: true,
         })
     }
 
-    fn check_pattern_range(&mut self, line: &str, start_pat: &str, end_pat: &str) -> Result<bool> {
-        let key = (start_pat.to_string(), end_pat.to_string());
+    fn emit_selected_line(
+        &self,
+        writer: &mut impl Write,
+        printed_lines: &mut Option<Vec<String>>,
+        line: &str,
+    ) -> Result<()> {
+        writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        self.record_print(printed_lines, line);
+        Ok(())
+    }
+
+    fn record_print(&self, printed_lines: &mut Option<Vec<String>>, line: &str) {
+        if let Some(printed_lines) = printed_lines {
+            if self.print_line_to_stdout {
+                println!("{}", line);
+            }
+            printed_lines.push(line.to_owned());
+        }
+    }
+
+    fn check_pattern_range(
+        &mut self,
+        line: &str,
+        start_pat: &str,
+        end_pat: Option<&str>,
+        range_key: MixedRangeKey,
+    ) -> Result<bool> {
         let state = self
             .pattern_range_states
-            .entry(key.clone())
+            .entry(range_key)
             .or_insert(PatternRangeState::LookingForStart);
 
         let start_re = Regex::new(start_pat)
             .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
-        let end_re =
-            Regex::new(end_pat).with_context(|| format!("Invalid regex pattern: {}", end_pat))?;
+        let end_re = end_pat
+            .map(|pattern| {
+                Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))
+            })
+            .transpose()?;
 
         let in_range = match state {
             PatternRangeState::LookingForStart => {
@@ -906,12 +1236,13 @@ impl StreamProcessor {
                 }
             }
             PatternRangeState::InRange => {
-                if end_re.is_match(line) {
+                if end_re
+                    .as_ref()
+                    .map_or(self.current_is_last_line, |regex| regex.is_match(line))
+                {
                     *state = PatternRangeState::LookingForStart;
-                    true
-                } else {
-                    true
                 }
+                true
             }
         };
 
@@ -923,22 +1254,28 @@ impl StreamProcessor {
         line: &str,
         start_pat: &str,
         end_line: usize,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
         let state = self
             .mixed_range_states
-            .entry(key)
+            .entry(range_key)
             .or_insert(MixedRangeState::LookingForPattern);
 
         let start_re = Regex::new(start_pat)
             .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
 
+        // An enclosing group can skip the exact closing line.
+        if matches!(state, MixedRangeState::InRangeUntilLine { target_line } if self.current_line > *target_line)
+        {
+            *state = MixedRangeState::LookingForPattern;
+        }
         let in_range = match state {
             MixedRangeState::LookingForPattern if start_re.is_match(line) => {
-                *state = MixedRangeState::InRangeUntilLine {
-                    target_line: end_line,
-                };
+                if self.current_line < end_line {
+                    *state = MixedRangeState::InRangeUntilLine {
+                        target_line: end_line,
+                    };
+                }
                 true
             }
             MixedRangeState::LookingForPattern => false,
@@ -959,13 +1296,18 @@ impl StreamProcessor {
         line: &str,
         start_line: usize,
         end_pat: &str,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
-        let state = self
-            .mixed_range_states
-            .entry(key)
-            .or_insert(MixedRangeState::LookingForPattern);
+        let state = self.mixed_range_states.entry(range_key).or_insert_with(|| {
+            if start_line == 0 {
+                // A zero-start range is already open when the first line is read.
+                MixedRangeState::InRangeUntilPattern {
+                    end_pattern: end_pat.to_owned(),
+                }
+            } else {
+                MixedRangeState::LookingForPattern
+            }
+        });
 
         let in_range = match state {
             MixedRangeState::LookingForPattern if self.current_line >= start_line => {
@@ -979,7 +1321,7 @@ impl StreamProcessor {
                 let end_re = Regex::new(end_pattern)
                     .with_context(|| format!("Invalid regex pattern: {}", end_pattern))?;
                 if end_re.is_match(line) {
-                    *state = MixedRangeState::LookingForPattern;
+                    *state = MixedRangeState::Finished;
                 }
                 true
             }
@@ -994,33 +1336,31 @@ impl StreamProcessor {
         line: &str,
         pattern: &str,
         offset: isize,
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
-        let key = MixedRangeKey { command_index };
+        if let Some(&MixedRangeState::InRangeUntilLine { target_line }) =
+            self.mixed_range_states.get(&range_key)
+        {
+            if self.current_line >= target_line {
+                self.mixed_range_states.remove(&range_key);
+            }
+            if self.current_line <= target_line {
+                return Ok(true);
+            }
+        }
 
         let pat_re =
             Regex::new(pattern).with_context(|| format!("Invalid regex pattern: {}", pattern))?;
-
-        if pat_re.is_match(line) {
-            self.mixed_range_states.insert(
-                key,
-                MixedRangeState::InRangeUntilLine {
-                    target_line: self.current_line + offset as usize,
-                },
-            );
-            Ok(true)
-        } else if let Some(MixedRangeState::InRangeUntilLine { target_line }) =
-            self.mixed_range_states.get(&key)
-        {
-            if self.current_line <= *target_line {
-                Ok(true)
-            } else {
-                self.mixed_range_states.remove(&key);
-                Ok(false)
-            }
-        } else {
-            Ok(false)
+        if !pat_re.is_match(line) {
+            return Ok(false);
         }
+
+        let target_line = self.current_line.saturating_add_signed(offset);
+        if target_line > self.current_line {
+            self.mixed_range_states
+                .insert(range_key, MixedRangeState::InRangeUntilLine { target_line });
+        }
+        Ok(true)
     }
 
     fn check_stepping(&self, start: usize, step: usize) -> bool {
@@ -1029,6 +1369,16 @@ impl StreamProcessor {
         } else {
             (self.current_line - start).is_multiple_of(step)
         }
+    }
+
+    fn clear_pattern_space(&self, address: Option<&Address>, line: &mut String) -> bool {
+        if line.is_empty()
+            || !address.is_none_or(|address| self.address_matches_current(address, line))
+        {
+            return false;
+        }
+        line.clear();
+        true
     }
 
     fn address_matches_current(&self, address: &Address, line: &str) -> bool {
@@ -1043,46 +1393,160 @@ impl StreamProcessor {
         )
     }
 
+    // Called after selection. A regex may match the opening line too, so
+    // testing the end address again would emit a change prematurely.
+    fn range_ends_here(
+        &self,
+        range: &(Address, Address),
+        key: MixedRangeKey,
+        line: &str,
+        stepped_changes: &mut SteppedChanges,
+    ) -> bool {
+        use Address::*;
+        match range {
+            (LineNumber(start), LineNumber(end)) => self.current_line == *start.max(end),
+            (LineNumber(start), Relative { offset, .. }) => {
+                self.current_line == (*start).max(start.saturating_add_signed(*offset))
+            }
+            (_, Negated(_)) => true,
+            (Step { .. }, LineNumber(_) | LastLine) => {
+                stepped_changes.ends_here(key, self.current_line)
+            }
+            (_, LastLine) => self.current_is_last_line,
+            (LastLine, LineNumber(end)) => self.current_line >= *end,
+            // A range that opens on the last line has no later input on
+            // which to match a closing regex or a positive relative offset.
+            (LastLine, Pattern(_) | RangeEndPattern(_)) => false,
+            (LastLine, Relative { offset, .. }) => *offset <= 0,
+            (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
+            _ => {
+                !matches!(
+                    self.pattern_range_states.get(&key),
+                    Some(PatternRangeState::InRange)
+                ) && !matches!(
+                    self.mixed_range_states.get(&key),
+                    Some(
+                        MixedRangeState::InRangeUntilLine { .. }
+                            | MixedRangeState::InRangeUntilPattern { .. }
+                    )
+                )
+            }
+        }
+    }
+
     fn should_apply_command_with_range(
         &mut self,
         line: &str,
         range: &(Address, Address),
-        command_index: usize,
+        range_key: MixedRangeKey,
     ) -> Result<bool> {
         use Address::*;
 
-        match (&range.0, &range.1) {
+        let (start, end) = (&range.0, &range.1);
+        if start == end && matches!(start, Negated(_)) {
+            return Ok(self.address_matches_current(start, line));
+        }
+
+        // The parser stores a range's trailing bang on its second address.
+        // Evaluate both boundaries before inverting the selection.
+        let (end, negated) = match end {
+            Negated(inner) => (inner.as_ref(), true),
+            end => (end, false),
+        };
+        match (start, end) {
+            (FirstLine, FirstLine) => Ok(self.address_matches_current(start, line)),
             (Pattern(start_pat), Pattern(end_pat)) if start_pat == end_pat => {
                 let re = Regex::new(start_pat)
                     .with_context(|| format!("Invalid regex pattern: {}", start_pat))?;
                 Ok(re.is_match(line))
             }
-            (Pattern(start_pat), Pattern(end_pat)) => {
-                self.check_pattern_range(line, start_pat, end_pat)
+            (Pattern(start_pat), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
+                self.check_pattern_range(line, start_pat, Some(end_pat), range_key)
+            }
+            (Pattern(start_pat), LastLine) => {
+                self.check_pattern_range(line, start_pat, None, range_key)
             }
             (Pattern(start_pat), LineNumber(end_line)) => {
-                self.check_mixed_pattern_to_line(line, start_pat, *end_line, command_index)
+                self.check_mixed_pattern_to_line(line, start_pat, *end_line, range_key)
             }
-            (LineNumber(start_line), Pattern(end_pat)) => {
-                self.check_mixed_line_to_pattern(line, *start_line, end_pat, command_index)
+            (LineNumber(start_line), Pattern(end_pat) | RangeEndPattern(end_pat)) => {
+                self.check_mixed_line_to_pattern(line, *start_line, end_pat, range_key)
+            }
+            (FirstLine, Pattern(end_pat) | RangeEndPattern(end_pat)) => {
+                self.check_mixed_line_to_pattern(line, 0, end_pat, range_key)
             }
             (Pattern(start_pat), Relative { base: _, offset }) => {
-                self.check_relative_range(line, start_pat, *offset, command_index)
+                self.check_relative_range(line, start_pat, *offset, range_key)
             }
             (LineNumber(start), LineNumber(end)) => {
-                Ok(self.current_line >= *start && self.current_line <= *end)
+                Ok(self.current_line >= *start && self.current_line <= *start.max(end))
             }
-            (LastLine, LastLine) => Ok(self.current_is_last_line),
+            (LineNumber(start), Relative { offset, .. }) => {
+                let end = start.saturating_add_signed(*offset);
+                Ok(((*start).min(end)..=(*start).max(end)).contains(&self.current_line))
+            }
+            (
+                LastLine,
+                LastLine | LineNumber(_) | Pattern(_) | RangeEndPattern(_) | Relative { .. },
+            ) => Ok(self.current_is_last_line),
             (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
-            (LastLine, LineNumber(end)) => {
-                Ok(self.current_is_last_line && self.current_line <= *end)
+            (Step { start, step }, LineNumber(end)) => {
+                Ok(self.current_line <= *end && self.check_stepping(*start, *step))
             }
             (Step { start, step }, _) | (_, Step { start, step }) => {
                 Ok(self.check_stepping(*start, *step))
             }
             _ => Ok(false),
         }
+        .map(|selected| selected ^ negated)
     }
+}
+
+fn compare_rewrite_lines(
+    mut input: impl BufRead,
+    mut output: impl BufRead,
+    on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+) -> Result<bool> {
+    let mut changed = false;
+    let mut original = Vec::new();
+    let mut rewritten = Vec::new();
+
+    // Compare by line position so the preview needs no whole-file alignment.
+    // Keep endings in the comparison to detect newline-only rewrites.
+    for line_number in 1.. {
+        original.clear();
+        rewritten.clear();
+        input.read_until(b'\n', &mut original)?;
+        output.read_until(b'\n', &mut rewritten)?;
+        let (change_type, content, old_content) = match (original.is_empty(), rewritten.is_empty())
+        {
+            (true, true) => break,
+            (true, false) => (ChangeType::Added, &rewritten, None),
+            (false, true) => (ChangeType::Deleted, &original, None),
+            (false, false) if original == rewritten => continue,
+            (false, false) => (
+                ChangeType::Modified,
+                &rewritten,
+                Some(rewrite_line_text(&original)),
+            ),
+        };
+        on_change(LineChange {
+            line_number,
+            change_type,
+            content: rewrite_line_text(content),
+            old_content,
+        })?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn rewrite_line_text(line: &[u8]) -> String {
+    let content = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    String::from_utf8_lossy(content).into_owned()
 }
 
 #[cfg(test)]
@@ -1093,10 +1557,10 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_passthrough() {
-        let test_file_path = "/tmp/test_streaming.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
 
         {
@@ -1109,7 +1573,7 @@ mod tests {
         let commands = parser.parse("").expect("Failed to parse empty expression");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1124,14 +1588,12 @@ mod tests {
             processed_content, original_content,
             "Content should be unchanged"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_substitution() {
-        let test_file_path = "/tmp/test_substitution.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo bar\nbaz foo\nfoo foo\n";
 
         {
@@ -1146,7 +1608,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1156,14 +1618,12 @@ mod tests {
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
         let expected = "QUX bar\nbaz QUX\nQUX foo\n";
         assert_eq!(processed_content, expected, "Content should be substituted");
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_global_substitution() {
-        let test_file_path = "/tmp/test_global.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo\nbar foo bar\n";
 
         {
@@ -1178,7 +1638,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1188,14 +1648,12 @@ mod tests {
             processed_content, expected,
             "All occurrences should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_numbered_substitution() {
-        let test_file_path = "/tmp/test_numbered.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo foo\n";
 
         {
@@ -1210,7 +1668,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1220,14 +1678,12 @@ mod tests {
             processed_content, expected,
             "Only 2nd occurrence should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_case_insensitive() {
-        let test_file_path = "/tmp/test_case_insensitive.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "FOO bar Foo baz\n";
 
         {
@@ -1242,7 +1698,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1252,14 +1708,12 @@ mod tests {
             processed_content, expected,
             "All case variants should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_delete() {
-        let test_file_path = "/tmp/test_delete.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
@@ -1272,7 +1726,7 @@ mod tests {
         let commands = parser.parse(r"1,$d").expect("Failed to parse delete");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1281,14 +1735,12 @@ mod tests {
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
         assert_eq!(processed_content, "", "All lines should be deleted");
-
-        fs::remove_file(test_file_path).ok();
     }
 
-    #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_print() {
-        let test_file_path = "/tmp/test_print.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
@@ -1301,7 +1753,7 @@ mod tests {
         let commands = parser.parse(r"1,$p").expect("Failed to parse print");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1310,7 +1762,5 @@ mod tests {
             processed_content, original_content,
             "File should be unchanged"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 }

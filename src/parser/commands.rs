@@ -1,46 +1,16 @@
 use crate::command::{Address, Command};
 use crate::parser::address::{parse_address, parse_optional_range};
 use crate::parser::errors::format_parse_error;
-use crate::parser::io::is_inside_pattern_address;
 use anyhow::{Result, anyhow};
 
 pub fn find_command_char(cmd: &str) -> Option<(usize, char)> {
-    // Valid sed command characters
-    const COMMAND_CHARS: &str = "sdpqQiac hHgGx nNP D:btT=FzrRwW{}";
+    let (pos, _) = super::address::scan_address_prefix(cmd).ok()?;
+    let ch = cmd[pos..].chars().next()?;
+    is_command_char(ch).then_some((pos, ch))
+}
 
-    for (pos, c) in cmd.char_indices() {
-        if COMMAND_CHARS.contains(c) {
-            // Check if it's a command character or part of an address
-            if !is_inside_pattern_address(cmd, pos) {
-                // Potential command char.
-                // But wait, it might be part of the address itself (like a digit or '$' or '~' or ',')!
-                if c.is_ascii_digit()
-                    || c == '$'
-                    || c == '~'
-                    || c == ','
-                    || c == '+'
-                    || c == '-'
-                    || c == ' '
-                {
-                    continue;
-                }
-
-                // Special case for 's' - it must be followed by a delimiter
-                if c == 's' {
-                    let rest = &cmd[pos + 1..];
-                    if let Some(delim) = rest.chars().next()
-                        && "/#:|".contains(delim)
-                    {
-                        return Some((pos, 's'));
-                    }
-                    continue; // False alarm 's' (maybe in a filename)
-                }
-
-                return Some((pos, c));
-            }
-        }
-    }
-    None
+pub(super) fn is_command_char(ch: char) -> bool {
+    "sdpqQiachHgGxnNPD:btT=FzrRwW{}".contains(ch)
 }
 
 pub fn parse_delete(cmd: &str) -> Result<Command> {
@@ -87,7 +57,7 @@ pub fn parse_quit(cmd: &str) -> Result<Command> {
     let address = if addr_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(addr_part.trim())?)
+        Some(parse_address(addr_part)?)
     };
     Ok(Command::Quit { address })
 }
@@ -99,14 +69,16 @@ pub fn parse_quit_without_print(cmd: &str) -> Result<Command> {
     let address = if addr_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(addr_part.trim())?)
+        Some(parse_address(addr_part)?)
     };
     Ok(Command::QuitWithoutPrint { address })
 }
 
 pub fn parse_insert(cmd: &str) -> Result<Command> {
-    let parts: Vec<&str> = cmd.splitn(2, "i\\").collect();
-    if parts.len() != 2 {
+    let Some((addr_part, text)) = find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'i')
+        .and_then(|(pos, _)| Some((&cmd[..pos], cmd[pos + 1..].strip_prefix('\\')?)))
+    else {
         let suggestion = if cmd.contains('i') && !cmd.contains("i\\") {
             Some(
                 "Insert command requires a backslash after 'i':\n  Format: [address]i\\text\n  Example: 5i\\INSERTED LINE\n  Example: /pattern/i\\New line before match",
@@ -118,12 +90,11 @@ pub fn parse_insert(cmd: &str) -> Result<Command> {
             "{}",
             format_parse_error(cmd, None, "invalid insert command format", suggestion)
         ));
-    }
+    };
 
-    let addr_part = parts[0].trim();
-    let text = parts[1].strip_prefix('\n').unwrap_or(parts[1]);
+    let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.is_empty() {
+    let address = if addr_part.trim_start().is_empty() {
         Address::LineNumber(1)
     } else {
         parse_address(addr_part)?
@@ -136,8 +107,10 @@ pub fn parse_insert(cmd: &str) -> Result<Command> {
 }
 
 pub fn parse_append(cmd: &str) -> Result<Command> {
-    let parts: Vec<&str> = cmd.splitn(2, "a\\").collect();
-    if parts.len() != 2 {
+    let Some((addr_part, text)) = find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'a')
+        .and_then(|(pos, _)| Some((&cmd[..pos], cmd[pos + 1..].strip_prefix('\\')?)))
+    else {
         let suggestion = if cmd.contains('a') && !cmd.contains("a\\") {
             Some(
                 "Append command requires a backslash after 'a':\n  Format: [address]a\\text\n  Example: 5a\\APPENDED LINE\n  Example: /pattern/a\\New line after match",
@@ -149,12 +122,11 @@ pub fn parse_append(cmd: &str) -> Result<Command> {
             "{}",
             format_parse_error(cmd, None, "invalid append command format", suggestion)
         ));
-    }
+    };
 
-    let addr_part = parts[0].trim();
-    let text = parts[1].strip_prefix('\n').unwrap_or(parts[1]);
+    let text = text.strip_prefix('\n').unwrap_or(text);
 
-    let address = if addr_part.is_empty() {
+    let address = if addr_part.trim_start().is_empty() {
         Address::LastLine
     } else {
         parse_address(addr_part)?
@@ -167,8 +139,10 @@ pub fn parse_append(cmd: &str) -> Result<Command> {
 }
 
 pub fn parse_change(cmd: &str) -> Result<Command> {
-    let parts: Vec<&str> = cmd.splitn(2, "c\\").collect();
-    if parts.len() != 2 {
+    let Some((addr_part, text)) = find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'c')
+        .and_then(|(pos, _)| Some((&cmd[..pos], cmd[pos + 1..].strip_prefix('\\')?)))
+    else {
         let suggestion = if cmd.contains('c') && !cmd.contains("c\\") {
             Some(
                 "Change command requires a backslash after 'c':\n  Format: [address]c\\text\n  Example: 5,10c\\REPLACED LINES\n  Example: /pattern/c\\Line replacement",
@@ -180,10 +154,9 @@ pub fn parse_change(cmd: &str) -> Result<Command> {
             "{}",
             format_parse_error(cmd, None, "invalid change command format", suggestion)
         ));
-    }
+    };
 
-    let addr_part = parts[0].trim();
-    let text = parts[1].strip_prefix('\n').unwrap_or(parts[1]);
+    let text = text.strip_prefix('\n').unwrap_or(text);
 
     let range = parse_optional_range(addr_part)?;
     let range = range.unwrap_or((Address::LineNumber(1), Address::LastLine));
@@ -269,7 +242,7 @@ pub fn parse_print_line_number(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::PrintLineNumber { range })
 }
@@ -281,7 +254,7 @@ pub fn parse_print_filename(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::PrintFilename { range })
 }
@@ -293,7 +266,7 @@ pub fn parse_clear_pattern_space(cmd: &str) -> Result<Command> {
     let range = if address_part.trim().is_empty() {
         None
     } else {
-        Some(parse_address(address_part.trim())?)
+        Some(parse_address(address_part)?)
     };
     Ok(Command::ClearPatternSpace { range })
 }

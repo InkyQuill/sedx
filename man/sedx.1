@@ -22,7 +22,7 @@ sedx shows you exactly what will change before applying modifications.
 .IP \(bu 2
 Automatic backups before every modification
 .IP \(bu 2
-Dry-run mode to preview changes (default behavior)
+Dry-run mode to preview changes
 .IP \(bu 2
 One-command rollback of any operation
 .IP \(bu 2
@@ -49,11 +49,16 @@ Extended Regular Expressions (like \fBsed -E\fR). Same syntax as PCRE for most o
 \fB-BR\E, \fB--bre\fR
 Basic Regular Expressions (like GNU sed). Requires escaping: \fB\\(\fP, \fB\\)\fP, \fB\\+\fP, \fB\\?\fP, \fB\\|\fP.
 .RE
+.SH FILE PATHS
+Input files and r, R, w and W operands accept absolute and relative paths,
+including .. components. SedX rejects symbolic links in any component,
+including parent directories. Use regular files in trusted directories.
+Concurrent directory replacement can race these checks.
 .SH OPTIONS
 .SS General Options
 .TP
 \fB-d\fR, \fB--dry-run\fR
-Preview changes without modifying files. This is the default behavior.
+Preview changes without modifying input files or writing w and W outputs.
 .TP
 \fB-i\fR, \fB--interactive\fR
 Ask for confirmation before applying each change.
@@ -612,7 +617,7 @@ Each backup is stored in a timestamped directory:
 .br
   operation.json  # Metadata (expression, timestamp, files)
 .br
-  files/          # Original file contents
+  payloads/       # One gzip copy per original file
 .RE
 .SS Backup Lifecycle
 .RS
@@ -623,7 +628,7 @@ Last 50 backups kept automatically
 .IP \(bu 2
 Old backups cleaned up on new operations
 .IP \(bu 2
-Backup removed after successful rollback
+Rollback validates the archive before replacing files and removes the backup after success
 .RE
 .SS Manual Backup Management
 .RS

@@ -1,8 +1,7 @@
 use crate::command::{Command, SubstitutionFlags};
-use crate::parser::address::parse_optional_range;
-use crate::parser::commands::find_command_char;
-use crate::parser::errors::format_parse_error;
-use anyhow::{Result, anyhow};
+use crate::parser::address::{parse_optional_range, scan_address_prefix};
+use crate::parser::commands::{find_command_char, is_command_char};
+use anyhow::{Result, anyhow, bail};
 
 /// Fold a raw sed-flag character sequence into a SubstitutionFlags value.
 pub fn fold_substitution_flags(flags: &[char]) -> SubstitutionFlags {
@@ -22,102 +21,143 @@ pub fn fold_substitution_flags(flags: &[char]) -> SubstitutionFlags {
     out
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_substitution(cmd: &str) -> Result<Command> {
-    let (s_pos, _) = find_command_char(cmd).filter(|&(_, ch)| ch == 's').ok_or_else(|| {
-        anyhow!(
-            "{}",
-            format_parse_error(
-                cmd,
-                None,
-                "'s' command not followed by a valid delimiter",
-                Some("Substitution format: s<delimiter>pattern<delimiter>replacement<delimiter>[flags]\nDelimiters: / (slash), # (hash), : (colon), | (pipe)\nExample: s/foo/bar/ or s#old#new#g"),
-            )
-        )
-    })?;
+    let (pos, _) = find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 's')
+        .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
+    let (_, fields) = super::split_at_command(cmd, pos, 's')?;
+    check_substitution_tail(substitution_fields(fields)?.2, 0, true)?;
+    parse_substitution_at(cmd, pos)
+}
 
-    // Everything before 's' is the address/range
-    let address_part = &cmd[..s_pos];
-    let rest = &cmd[s_pos + 1..]; // Skip the 's'
+fn is_substitution_flag(ch: char) -> bool {
+    matches!(ch, 'g' | 'p' | 'i' | 'I' | '0'..='9')
+}
 
-    // Detect delimiter
-    let delimiter = rest.chars().next().ok_or_else(|| {
-        anyhow!(
-            "{}",
-            format_parse_error(
-                cmd,
-                Some(s_pos + 1),
-                "missing delimiter after 's'",
-                Some("Expected format: s<delimiter>pattern<delimiter>replacement<delimiter>[flags]\nExample: s/foo/bar/ or s#old#new#g"),
-            )
-        )
-    })?;
+// A candidate substitution may itself end in a legacy suffix. Check only
+// that suffix here, without looking for more fields in the following commands.
+fn substitution_boundary(tail: &str, group_depth: usize) -> Option<&str> {
+    let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}')).unwrap_or(tail.len());
+    let (suffix, rest) = tail.split_at(end);
+    if suffix.trim_end().contains(char::is_whitespace)
+        || check_substitution_tail(suffix, group_depth, false).is_err()
+    {
+        return None;
+    }
+    Some(rest)
+}
 
-    // Find all delimiter positions
-    let mut delimiter_positions: Vec<usize> = Vec::new();
+// Inspect the whole tail before splitting. An adjacent address or substitution
+// can use a semicolon or closing brace within its fields.
+pub(super) fn check_substitution_tail(
+    tail: &str,
+    group_depth: usize,
+    check_brace_ambiguity: bool,
+) -> Result<()> {
+    let after_flags = tail.trim_start_matches(is_substitution_flag);
+    let flags = &tail[..tail.len() - after_flags.len()];
+    // The backslash makes a trailing lowercase 'i' the start of an insert command.
+    let separator_error =
+        || anyhow!("unexpected content after substitution command (expected ';')");
+    if flags.ends_with('i') && after_flags.starts_with('\\') {
+        return Err(separator_error());
+    }
+    // Trailing digits can begin either a match number or an address.
+    let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
+    let next = &tail[numeric_start..];
+    let (pos, _) = scan_address_prefix(next)?;
+    let address = &next[..pos];
+    let missing_separator = match next[pos..].chars().next() {
+        Some('s') => {
+            let fields = &next[pos + 1..];
+            // A digit alone can be a match number.
+            let has_explicit_address = address.trim().chars().any(|ch| !ch.is_ascii_digit());
+            let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
+                if group_depth != 0 && delimiter == '}' {
+                    return check_brace_ambiguity
+                        && substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                            substitution_boundary(tail, group_depth).is_some_and(|rest| {
+                                !rest.is_empty()
+                                    && super::closes_enclosing_groups(rest, group_depth)
+                            })
+                        });
+                }
+                if matches!(delimiter, ';' | '}') {
+                    // A boundary character can itself open a substitution.
+                    return substitution_fields(fields).is_ok();
+                }
+                let end = super::find_unescaped(fields, |ch| matches!(ch, ';' | '}'))
+                    .unwrap_or(fields.len());
+                let field_prefix = &fields[..end];
+                // A non-flag or a second delimiter before the boundary marks
+                // a joined substitution, even if incomplete.
+                if !field_prefix.trim_end().chars().all(is_substitution_flag)
+                    || super::find_unescaped(&field_prefix[delimiter.len_utf8()..], |ch| {
+                        ch == delimiter
+                    })
+                    .is_some()
+                {
+                    return true;
+                }
 
-    // Use char_indices() to get correct byte positions for UTF-8 strings
-    for (byte_pos, c) in rest.char_indices() {
-        if c == delimiter {
-            delimiter_positions.push(byte_pos);
+                // The apparent suffix may open a field that spans the first
+                // semicolon or brace. Require a command boundary after both
+                // fields so "sg;s/g/g/" keeps its legacy interpretation.
+                substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                    substitution_boundary(tail, group_depth).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(';') || group_depth != 0
+                    })
+                })
+            });
+            has_explicit_address || starts_substitution
         }
+        Some(ch) if ch != '}' && is_command_char(ch) => true,
+        // A pattern address belongs to a separate command even if the command
+        // is missing or its letter is invalid.
+        _ => address.contains(['/', '\\']),
+    };
+    if missing_separator {
+        return Err(separator_error());
     }
+    Ok(())
+}
 
-    if delimiter_positions.len() < 3 {
-        // Provide specific error based on how many delimiters were found
-        let (description, suggestion) = match delimiter_positions.len() {
-            0 => (
-                format!(
-                    "missing closing delimiter: no '{}' delimiter found after the opening delimiter",
-                    delimiter
-                ),
-                Some(
-                    "Make sure to close the pattern, replacement, and optionally add flags:\n  s/pattern/replacement/\n  s/pattern/replacement/g",
-                ),
-            ),
-            1 => (
-                format!(
-                    "missing closing delimiter: missing second '{}' delimiter after pattern",
-                    delimiter
-                ),
-                Some(
-                    "Each substitution needs three delimiters: s/pattern/replacement/\n                ^       ^           ^",
-                ),
-            ),
-            2 => (
-                format!(
-                    "missing closing delimiter: missing third '{}' delimiter after replacement",
-                    delimiter
-                ),
-                Some(
-                    "The replacement string must be followed by the delimiter:\n  s/pattern/replacement/",
-                ),
-            ),
-            _ => unreachable!(),
-        };
-
-        return Err(anyhow!(
-            "{}",
-            format_parse_error(cmd, Some(s_pos + 1), &description, suggestion)
-        ));
+pub(super) fn parse_substitution_at(cmd: &str, pos: usize) -> Result<Command> {
+    let (address, fields) = super::split_at_command(cmd, pos, 's')?;
+    let (pattern, replacement, flags) = substitution_fields(fields)?;
+    let flags = flags.trim_end();
+    if flags.contains(char::is_whitespace) {
+        bail!("unexpected content after substitution command (expected ';')");
     }
-
-    // Extract pattern and replacement
-    // delimiter_positions[0] is always 0 (the opening delimiter)
-    let pattern = &rest[delimiter_positions[0] + 1..delimiter_positions[1]];
-    let replacement = &rest[delimiter_positions[1] + 1..delimiter_positions[2]];
-    let flags_part = &rest[delimiter_positions[2] + 1..];
-
-    // Parse flags
-    let flags_vec: Vec<char> = flags_part.chars().collect();
-    let flags = fold_substitution_flags(&flags_vec);
-
-    // Parse address range
-    let range = parse_optional_range(address_part)?;
-
     Ok(Command::Substitution {
         pattern: pattern.to_string(),
         replacement: replacement.to_string(),
-        flags,
-        range,
+        flags: fold_substitution_flags(&flags.chars().collect::<Vec<_>>()),
+        range: parse_optional_range(address)?,
     })
+}
+
+// Return borrowed fields so locating their boundaries leaves regex and replacement escapes intact.
+pub(super) fn substitution_fields(input: &str) -> Result<(&str, &str, &str)> {
+    let delimiter = input
+        .chars()
+        .next()
+        .ok_or_else(|| anyhow!("missing delimiter after 's'"))?;
+    let pattern = &input[delimiter.len_utf8()..];
+    let pattern_end = super::find_unescaped(pattern, |ch| ch == delimiter).ok_or_else(|| {
+        anyhow!("missing closing delimiter: missing second '{delimiter}' delimiter after pattern")
+    })?;
+    let replacement = &pattern[pattern_end + delimiter.len_utf8()..];
+    let replacement_end =
+        super::find_unescaped(replacement, |ch| ch == delimiter).ok_or_else(|| {
+            anyhow!(
+                "missing closing delimiter: missing third '{delimiter}' delimiter after replacement"
+            )
+        })?;
+    Ok((
+        &pattern[..pattern_end],
+        &replacement[..replacement_end],
+        &replacement[replacement_end + delimiter.len_utf8()..],
+    ))
 }

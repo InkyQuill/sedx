@@ -213,26 +213,14 @@ proptest! {
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("1,5s/a/z/g").unwrap();
 
-        // In-memory processing (on copy)
         fs::write(&copy_path, lines.join("\n")).unwrap();
         let mut memory_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let memory_result = memory_processor.process_file_with_context(&copy_path).unwrap();
-        let memory_output: Vec<String> = memory_result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect();
+        memory_processor.apply_to_file(&copy_path).unwrap();
 
-        // Streaming processing (writes to file_path directly)
-        let mut stream_processor = StreamProcessor::new(commands.clone());
-        let _streaming_result = stream_processor.process_streaming_forced(&file_path).unwrap();
-        let streaming_output: Vec<String> = fs::read_to_string(&file_path)
-            .unwrap()
-            .lines()
-            .map(|s| s.to_string())
-            .collect();
+        let mut stream_processor = StreamProcessor::new(commands);
+        stream_processor.process_streaming_forced(&file_path).unwrap();
 
-        // Outputs should match
-        prop_assert_eq!(memory_output, streaming_output);
+        prop_assert_eq!(fs::read(&copy_path).unwrap(), fs::read(&file_path).unwrap());
     }
 }
 

@@ -29,13 +29,15 @@ sedx backup restore "$backup_id"
 cat sample.txt
 ```
 
-The last command prints `foo`. Restore consumes the backup on success.
+The last command prints `foo`. Restore checks the archive before replacing any files and consumes it on success. A rejected restore keeps the archive available for recovery.
 
 For transformed text on stdout, pass the input through stdin. This leaves `sample.txt` as it was.
 
 ```bash
 sedx 's/foo/bar/' < sample.txt
 ```
+
+Use regular files for edits and for `r`, `R`, `w`, and `W`. SedX rejects symbolic links anywhere in these paths, including parent directories. Pass the real path explicitly if you intend to edit the target. See [file path rules](docs/SPECIFICATION.md#file-paths).
 
 ## Documentation
 

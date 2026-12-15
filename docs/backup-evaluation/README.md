@@ -1,30 +1,35 @@
 # Backup performance and retention evaluation
 
-## Recommendation for acceptance
+## Accepted direction
 
 Prototype synchronous zstd level 1 with separately restorable snapshots and a user-level retention job. Keep gzip and legacy raw files readable. Add a filesystem clone fast path only if end-to-end trials on each supported filesystem justify its storage and portability costs. Revisit exact-content reuse if production-like traces show a high hit rate. Defer chained deltas and background compression until there is evidence that the extra state and failure recovery are worth maintaining.
 
-The author approved configurable defaults of **7 days and 2 GB** and expiration of the last backup. The proposed byte interpretation is decimal (2,000,000,000 bytes). Retain the current 50-operation cap as a third, independent configurable limit. At acceptance, confirm the codec and the policy for an operation that alone exceeds the budget.
+The author approved independent zstd level 1 snapshots, configurable defaults of **7 days, 2 GB (2,000,000,000 bytes), and 50 operations**, and expiration of the last backup. If a snapshot alone exceeds the budget, abort before editing and preserve existing backups.
 
 ## Reproduce the experiments
 
-Run in a Linux checkout with Python 3, Rust/Cargo, GNU cp, zstd, Btrfs tools and an accessible systemd user manager. Use a Btrfs directory with several GiB free and choose a fresh trial directory for each run. The temporary example calls the production BackupManager directly.
+Run from the root of this repository on Linux with Python 3, Rust/Cargo, GNU cp, zstd, Btrfs tools and an accessible systemd user manager. Use a Btrfs directory with several GiB free. The commands export the measured revision into a fresh trial directory and build both binaries there. The integrity fixture expects that revision's archive layout and rollback behavior. For the newer format and restore flow, see [Backup System](../ARCHITECTURE.md#backup_managerrs---backup-system).
 
 ```sh
-cargo build --release --locked
 (
   set -eu
-  mkdir examples
-  trap 'rm -f examples/backup_probe.rs; rmdir examples' EXIT
-  cp docs/backup-evaluation/create-backup.rs examples/backup_probe.rs
-  cargo build --release --locked --example backup_probe
+  evaluation="$PWD/docs/backup-evaluation"
+  mkdir -p target
+  trial="$(mktemp -d "$PWD/target/backup-trial.XXXXXX")"
+  mkdir "$trial/source"
+  git archive --output="$trial/source.tar" e14a37bf48cd035a2e04a88218a19589eb568688
+  tar -xf "$trial/source.tar" -C "$trial/source"
+  cd "$trial/source"
+  mkdir -p examples
+  cp "$evaluation/create-backup.rs" examples/backup_probe.rs
+  cargo build --release --locked --bin sedx --example backup_probe --target-dir "$trial/build"
+  python3 "$evaluation/benchmark.py" "$trial/benchmark" \
+    "$trial/build/release/sedx" "$trial/build/release/examples/backup_probe" \
+    --mib 100 1024 1536 > "$trial/results.csv"
+  python3 "$evaluation/integrity.py" "$trial/build/release/sedx" \
+    "$trial/build/release/examples/backup_probe" "$trial"
+  cargo test --locked --test backup_rollback --target-dir "$trial/build"
 )
-python docs/backup-evaluation/benchmark.py target/backup-trial \
-  "$PWD/target/release/sedx" "$PWD/target/release/examples/backup_probe" \
-  --mib 100 1024 1536 > target/backup-results.csv
-python docs/backup-evaluation/integrity.py target/release/sedx \
-  target/release/examples/backup_probe target
-cargo test --locked --test backup_rollback
 ```
 
 The seeded synthetic input has 1 KiB newline-terminated ASCII records with a structured prefix, 224 pseudo-random hex digits and repetitive padding. The three versions repeat the base, modify ten bytes halfway through it, and replace the pseudorandom field in every record. These sizes are 100 MiB, 1 GiB and 1.5 GiB. One observation per combination, with warm cache and no explicit cache eviction. Linux 7.3.8, Btrfs with transparent zstd:1, Ryzen 9 9950X3D, Python 3.14.10, Rust 1.100.1, zstd 1.6.0. The regular backup code was measured from `e14a37bf48cd035a2e04a88218a19589eb568688`.
@@ -44,6 +49,8 @@ For the unchanged 1 GiB version, stream comparison and linking took 0.713 s and 
 On the same small change, reflink took 0.049 s to prepare, but held about 1 GiB of exclusive extents after sedx replaced the file. The delta added about 1 MiB to its retained raw base for this change and about one full file when all records changed. Cloning can reduce waiting at the cost of retained bytes, and the block patch only saves space while depending on a base.
 
 ## Restore and pruning evidence
+
+The observations below describe the measured revision.
 
 The integrity fixture builds three genuine sedx point-in-time backups. Each has a stable file and a file with distinct bytes for that operation. It substitutes hard links for the stable gzip payload in the second and third operations and retains each operation's own metadata. Separate stores exercise removal by ID, manual count pruning, automatic count cleanup at 51 operations, and a real transient user timer executing age-based pruning. Every scenario removes the first name, restores the middle version and consumes it, edits the restored file, then restores the last version. Assertions check link counts and exact bytes. Aging the only remaining operation allows all backups to expire. The timer obtained exit status zero with only the temporary `SEDX_HOME` and was stopped after the trial. A real daily invocation, missed-run recovery after logout and non-Linux scheduling were not exercised.
 

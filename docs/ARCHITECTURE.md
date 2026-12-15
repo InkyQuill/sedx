@@ -230,31 +230,32 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ~/.sedx/backups/
 ├── 20250125-120000-abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
-│   ├── file1.txt.gz      # Gzip stream of original contents
-│   └── file2.txt.gz
+│   └── payloads/
+│       ├── file-0.gz     # Original bytes + destination binding in gzip header
+│       └── file-1.gz
 ├── 20250125-130000-def456/
 │   └── ...
 ```
 
 **Backup Lifecycle:**
 1. User runs `sedx 's/foo/bar/g' file.txt`
-2. Files are streamed into gzip payloads in `~/.sedx/backups/<timestamp-id>/`
-3. Metadata written to `operation.json`
-4. Old backups cleaned up (keeps last 50)
-5. Changes applied to original files
-6. Backup ID shown to user
+2. Original files are streamed into gzip payloads in a staging directory inside the backup store.
+3. Metadata is written to `operation.json` and the complete archive is published as `~/.sedx/backups/<timestamp-id>/`.
+4. Old backups are pruned to the latest 50 operations.
+5. Changes are applied to the original files and the backup ID is shown to the user.
 
 **Rollback Process:**
 1. User runs `sedx rollback <id>`
-2. `operation.json` read to get file list
-3. Gzip payloads are decoded to the original locations. Legacy raw files are copied.
-4. Backup directory removed
-5. Success confirmation displayed
+2. Validate `operation.json`, archive membership, and destination paths
+3. Check each gzip binding and stage every decoded payload in its destination directory
+4. Replace destinations individually after staging succeeds
+5. Remove the archive after all replacements succeed
 
 **Backup Metadata:**
 ```rust
 pub struct BackupMetadata {
     pub id: String,
+    pub format_version: u32,
     pub timestamp: jiff::Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
@@ -352,17 +353,17 @@ streaming = true                 # Enable auto-detection
    Usage: 0.03% < 60% threshold
    -> OK to proceed
 
-3. Create Backup Directory
-   ~/.sedx/backups/20250125-143022-a1b2c3d4/
+3. Create Staging Directory
+   ~/.sedx/backups/.backup-<random>/
 
 4. Compress Files
-   Stream file.txt into backups/.../file.txt.gz
+   Stream the original content to the staging directory's payloads/file-0.gz
 
 5. Write Metadata
-   operation.json: { id: "...", timestamp: "...", expression: "...", files: [...] }
+   operation.json: { id: "...", format_version: 1, timestamp: "...", expression: "...", files: [...] }
 
-6. Prune Old Backups and Apply Changes
-   Keep the most recent 50 backups before executing commands on original files
+6. Publish Backup, Prune Old Backups, and Apply Changes
+   Rename the completed archive, keep the latest 50 backups, then execute commands on original files
 
 7. Display Result
    "Backup created: 20250125-143022-a1b2c3d4"

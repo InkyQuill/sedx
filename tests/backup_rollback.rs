@@ -68,6 +68,111 @@ fn rollback_restores_exact_original_bytes() {
 }
 
 #[test]
+fn rollback_ignores_abandoned_staging_directory() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "a", "foo\r\n");
+    sedx_isolated(home.path())
+        .arg("s/foo/bar/")
+        .arg(&file)
+        .assert()
+        .success();
+
+    let staging = backups_dir(home.path()).join(".backup-abandoned");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("operation.json"), b"{").unwrap();
+
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), b"foo\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_or_interrupted_backup_leaves_previous_operation_available() {
+    use std::fs;
+    use std::io;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    for interrupt in [false, true] {
+        // Keep the absolute paths short enough for the gzip binding to fit
+        // below the limit, so the failure occurs during the metadata write.
+        let home = tempfile::Builder::new()
+            .prefix("sx-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let first = write_file(home.path(), "a", "foo\r\n");
+        let second = write_file(home.path(), "b", "foo\n");
+        sedx_isolated(home.path())
+            .arg("s/foo/bar/")
+            .arg(&first)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+
+        let mut edit = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        edit.env("SEDX_HOME", home.path())
+            .arg("s/foo/bar/")
+            .arg(&second);
+        // SAFETY: The child hook only invokes async-signal-safe operations.
+        unsafe {
+            edit.pre_exec(move || {
+                let disposition = if interrupt {
+                    libc::SIG_DFL
+                } else {
+                    libc::SIG_IGN
+                };
+                let limit = libc::rlimit {
+                    rlim_cur: 200,
+                    rlim_max: 200,
+                };
+                if libc::signal(libc::SIGXFSZ, disposition) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = edit.output().unwrap();
+        if interrupt {
+            assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Failed to serialize metadata"),
+                "{output:?}"
+            );
+        }
+        let entries: Vec<_> = fs::read_dir(backups_dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        if interrupt {
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|name| name.starts_with(".backup-")));
+            assert!(entries.contains(&id));
+        } else {
+            assert_eq!(entries.as_slice(), std::slice::from_ref(&id));
+        }
+        sedx_isolated(home.path())
+            .args(["backup", "list"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&id));
+        assert_eq!(fs::read(&first).unwrap(), b"bar\n");
+        sedx_isolated(home.path())
+            .arg("rollback")
+            .assert()
+            .success();
+        assert_eq!(fs::read(first).unwrap(), b"foo\r\n");
+        assert_eq!(fs::read(second).unwrap(), b"foo\n");
+    }
+}
+
+#[test]
 fn history_lists_recent_backups() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "in.txt", "aaa\n");
@@ -278,7 +383,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
         let mut metadata: Value = serde_json::from_str(fixture).unwrap();
         metadata["id"] = Value::from(id);
         metadata["timestamp"] = Value::from(timestamp);
-        metadata["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+        metadata["files"][0]["original_path"] =
+            serde_json::to_value(file.canonicalize().unwrap()).unwrap();
         metadata["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
         std::fs::write(dir.join("operation.json"), metadata.to_string()).unwrap();
     }
@@ -323,7 +429,8 @@ fn legacy_backup_works_alongside_new_backup() {
         include_bytes!("fixtures/backup-v1.2.0/input.txt.gz"),
     )
     .unwrap();
-    legacy["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+    legacy["files"][0]["original_path"] =
+        serde_json::to_value(file.canonicalize().unwrap()).unwrap();
     legacy["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
     std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
 
@@ -387,4 +494,113 @@ fn legacy_backup_works_alongside_new_backup() {
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
+}
+
+#[test]
+fn same_basename_backups_restore_exact_bytes_from_a_different_directory() {
+    for relative in [false, true] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let originals = [b"one foo\r\n\r\n".as_slice(), b"two foo".as_slice()];
+        let paths = [root.join("a/t"), root.join("b/t")];
+        for (path, original) in paths.iter().zip(originals) {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, original).unwrap();
+        }
+        let mut edit = sedx_isolated(&root);
+        edit.current_dir(&root).arg("s/foo/bar/");
+        if relative {
+            edit.args(["a/t", "b/t"]);
+        } else {
+            edit.args(&paths);
+        }
+        edit.assert().success();
+
+        let id = newest_backup_id(&root);
+        let archive = backups_dir(&root).join(&id);
+        let metadata: Value =
+            serde_json::from_slice(&std::fs::read(archive.join("operation.json")).unwrap())
+                .unwrap();
+        let entries = metadata["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = entries[0]["backup_path"].as_str().unwrap();
+        let second = entries[1]["backup_path"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert!(archive.join(first).is_file() && archive.join(second).is_file());
+
+        // Recreate a removed destination from the same archive.
+        std::fs::remove_file(&paths[1]).unwrap();
+        sedx_isolated(&root)
+            .current_dir(root.join("a"))
+            .args(["rollback", &id])
+            .assert()
+            .success();
+        for (path, original) in paths.iter().zip(originals) {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        assert!(!archive.exists());
+    }
+}
+
+#[test]
+fn restores_a_real_pre_port_main_archive() {
+    restore_pre_port_main_archive(false);
+}
+
+#[test]
+fn restores_a_pre_port_main_archive_with_repeated_input() {
+    restore_pre_port_main_archive(true);
+}
+
+fn restore_pre_port_main_archive(repeated_input: bool) {
+    let home = TempDir::new().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let mut metadata: Value =
+        serde_json::from_str(include_str!("fixtures/backup-pre-port/operation.json")).unwrap();
+    let id = metadata["id"].as_str().unwrap().to_owned();
+    let archive = backups_dir(&root).join(&id);
+    std::fs::create_dir_all(&archive).unwrap();
+
+    let fixtures: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "alpha.txt",
+            include_bytes!("fixtures/backup-pre-port/alpha.txt.gz"),
+            b"one foo\r\n",
+        ),
+        (
+            "beta.txt",
+            include_bytes!("fixtures/backup-pre-port/beta.txt.gz"),
+            b"two foo",
+        ),
+    ];
+    for (entry, (name, gzip, _)) in metadata["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(fixtures)
+    {
+        let destination = write_file(&root, name, "changed");
+        let source = archive.join(format!("{name}.gz"));
+        std::fs::write(&source, gzip).unwrap();
+        entry["original_path"] = serde_json::to_value(destination).unwrap();
+        entry["backup_path"] = serde_json::to_value(source).unwrap();
+    }
+    if repeated_input {
+        // Pre-port main recorded identical entries for a file passed as t and ./t.
+        let files = metadata["files"].as_array_mut().unwrap();
+        files.insert(1, files[0].clone());
+    }
+    std::fs::write(
+        archive.join("operation.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    sedx_isolated(&root)
+        .args(["backup", "restore", &id])
+        .assert()
+        .success();
+    for (name, _, original) in fixtures {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), original);
+    }
+    assert!(!archive.exists());
 }

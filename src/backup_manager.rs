@@ -1,15 +1,19 @@
-use anyhow::{Context, Result};
-use flate2::Compression;
-use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
+use crate::path_policy::{
+    create_directory, open_regular_file, reject_parent_traversal, validate_directory, validate_file,
+};
+use anyhow::{Context, Result, ensure};
+use flate2::bufread::GzDecoder;
+use flate2::{Compression, GzBuilder};
 use jiff::{SignedDuration, Timestamp};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, de};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufReader, BufWriter, copy as io_copy};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write, copy as io_copy};
+use std::path::{Component, Path, PathBuf, absolute};
 use std::sync::LazyLock;
+use tempfile::{NamedTempFile, TempDir, TempPath};
 use uuid::Uuid;
 
 const MAX_BACKUPS: usize = 50;
@@ -25,58 +29,212 @@ fn append_gz_extension(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// True if `path`'s final extension is `.gz`.
-fn is_gzipped(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "gz")
+const BOUND_FORMAT: u32 = 1;
+const PAYLOADS_DIR: &str = "payloads";
+const BINDING_PREFIX: &[u8] = b"sedx-backup-v1:";
+
+fn entry_name(index: usize) -> PathBuf {
+    Path::new(PAYLOADS_DIR).join(format!("file-{index}.gz"))
 }
 
-/// Gzip-copy `src` to `dst` using streaming I/O so memory stays flat for
-/// large files. The destination gets the full gzip container (magic bytes +
-/// header + deflate stream + trailer), suitable for standard `gunzip`.
-fn gzip_copy(src: &Path, dst: &Path) -> Result<()> {
-    let source =
-        fs::File::open(src).with_context(|| format!("Failed to open source: {}", src.display()))?;
-    let mut reader = BufReader::new(source);
+fn binding(id: &str, name: &Path, original: &Path) -> Result<Vec<u8>> {
+    let mut comment = BINDING_PREFIX.to_vec();
+    // JSON gives the path an unambiguous representation and escapes NULs.
+    serde_json::to_writer(&mut comment, &(id, name, original))?;
+    Ok(comment)
+}
 
-    let dest = fs::File::create(dst)
+fn gzip_copy(src: &Path, dst: &Path, comment: Vec<u8>) -> Result<()> {
+    let mut reader = BufReader::new(open_regular_file(src)?);
+    let dest = fs::File::create_new(dst)
         .with_context(|| format!("Failed to create backup: {}", dst.display()))?;
-    let mut encoder = GzEncoder::new(BufWriter::new(dest), Compression::default());
+    let mut encoder = GzBuilder::new()
+        .comment(comment)
+        .write(BufWriter::new(dest), Compression::default());
 
-    io_copy(&mut reader, &mut encoder)
-        .with_context(|| format!("Failed to gzip-copy to: {}", dst.display()))?;
-    encoder
-        .finish()
-        .with_context(|| format!("Failed to finalize gzip stream: {}", dst.display()))?;
+    io_copy(&mut reader, &mut encoder)?;
+    encoder.finish()?.flush()?;
     Ok(())
 }
 
-/// Restore a backup file into place. If `src` is gzipped (`.gz` suffix), it
-/// is streamed through GzDecoder on the way out; otherwise it's a plain
-/// byte-for-byte copy so that legacy (pre-v1.1) uncompressed backups keep
-/// working.
-fn restore_file(src: &Path, dst: &Path) -> Result<()> {
-    if is_gzipped(src) {
-        let source = fs::File::open(src)
-            .with_context(|| format!("Failed to open backup: {}", src.display()))?;
-        let mut decoder = GzDecoder::new(BufReader::new(source));
-        let dest = fs::File::create(dst)
-            .with_context(|| format!("Failed to create restore target: {}", dst.display()))?;
-        let mut writer = BufWriter::new(dest);
-        io_copy(&mut decoder, &mut writer)
-            .with_context(|| format!("Failed to decompress into: {}", dst.display()))?;
+fn copy_payload(
+    source: fs::File,
+    out: &mut impl Write,
+    compressed: bool,
+    expected_binding: Option<&[u8]>,
+) -> Result<()> {
+    let mut reader = BufReader::new(source);
+    if compressed {
+        let mut decoder = GzDecoder::new(reader);
+        let comment = decoder.header().and_then(|header| header.comment());
+        match expected_binding {
+            Some(expected) => {
+                ensure!(
+                    comment == Some(expected),
+                    "Gzip backup does not match the recorded destination"
+                );
+            }
+            None => {
+                ensure!(
+                    !comment.is_some_and(|value| value.starts_with(BINDING_PREFIX)),
+                    "Backup format metadata is missing"
+                );
+            }
+        }
+        io_copy(&mut decoder, out)?;
+        ensure!(
+            decoder.into_inner().fill_buf()?.is_empty(),
+            "Unexpected data after gzip member"
+        );
     } else {
-        fs::copy(src, dst).with_context(|| format!("Failed to restore file: {}", dst.display()))?;
+        io_copy(&mut reader, out)?;
     }
     Ok(())
+}
+
+fn archive_members(dir: &Path) -> Result<HashSet<OsString>> {
+    fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()
+        .with_context(|| format!("Cannot list backup directory: {}", dir.display()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // Both paths are live, NUL-terminated strings. Use the syscall on Linux
+    // so the binary doesn't require a newer glibc for the renameat2 wrapper.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let source = wide(source);
+    let destination = wide(destination);
+    // Both paths are live, NUL-terminated strings. Zero flags disallow
+    // replacing the destination or falling back to a copy.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Protect existing empty directories. A competing publisher's completed
+    // archive is nonempty and cannot be replaced by a directory rename.
+    match fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_backup_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        "Invalid backup ID: {id}"
+    );
+    Ok(())
+}
+
+fn validate_destination(path: &Path, store: &Path) -> Result<Option<fs::Metadata>> {
+    reject_parent_traversal(path)?;
+    ensure!(
+        path.is_absolute() && matches!(path.components().next_back(), Some(Component::Normal(_))),
+        "Expected an absolute restore destination: {}",
+        path.display()
+    );
+    let parent = path
+        .parent()
+        .context("Restore destination must have a parent")?;
+    let metadata = validate_file(path)?;
+    let resolved = parent
+        .canonicalize()?
+        .join(path.file_name().context("Missing restore filename")?);
+    ensure!(
+        !resolved.starts_with(store),
+        "Restore destination is inside the backup store: {}",
+        path.display()
+    );
+    Ok(metadata)
+}
+
+struct RestoreEntry {
+    destination: PathBuf,
+    source: PathBuf,
+    compressed: bool,
+    binding: Option<Vec<u8>>,
+}
+
+impl RestoreEntry {
+    fn stage(&self, store: &Path) -> Result<(TempPath, bool)> {
+        let source = open_regular_file(&self.source)?;
+        let metadata = validate_destination(&self.destination, store)?;
+        let parent = self
+            .destination
+            .parent()
+            .context("Restore destination must have a parent")?;
+        let mut file = NamedTempFile::new_in(parent)?;
+        copy_payload(source, &mut file, self.compressed, self.binding.as_deref())?;
+        if let Some(metadata) = &metadata {
+            file.as_file().set_permissions(metadata.permissions())?;
+        }
+        file.as_file().sync_all()?;
+        Ok((file.into_temp_path(), metadata.is_some()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupMetadata {
     pub id: String,
+    #[serde(default, skip_serializing_if = "is_legacy_format")]
+    pub format_version: u32,
     #[serde(deserialize_with = "deserialize_backup_timestamp")]
     pub timestamp: Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
+}
+
+fn is_legacy_format(version: &u32) -> bool {
+    *version == 0
 }
 
 fn deserialize_backup_timestamp<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
@@ -123,6 +281,7 @@ pub struct FileBackup {
 
 pub struct BackupManager {
     backups_dir: PathBuf,
+    legacy_backups_dir: PathBuf,
 }
 
 /// Resolve sedx's state directory root.
@@ -143,33 +302,31 @@ pub fn sedx_home() -> Result<PathBuf> {
 
 impl BackupManager {
     pub fn new() -> Result<Self> {
-        let home_dir = sedx_home()?;
-        let backups_dir = home_dir.join(".sedx").join("backups");
-
-        // Create backups directory if it doesn't exist
-        fs::create_dir_all(&backups_dir).with_context(|| {
-            format!(
-                "Failed to create backups directory: {}",
-                backups_dir.display()
-            )
-        })?;
-
-        Ok(Self { backups_dir })
+        Self::from_configured_root(&absolute(sedx_home()?)?, Path::new(".sedx/backups"))
     }
 
     /// Create a BackupManager with a custom backup directory
     pub fn with_directory(dir: String) -> Result<Self> {
-        let backups_dir = PathBuf::from(dir);
+        let path = absolute(dir)?;
+        let parent = path
+            .parent()
+            .context("Backup directory must have a parent")?;
+        let name = path.file_name().context("Missing backup directory name")?;
+        Self::from_configured_root(parent, Path::new(name))
+    }
 
-        // Create backups directory if it doesn't exist
-        fs::create_dir_all(&backups_dir).with_context(|| {
-            format!(
-                "Failed to create backups directory: {}",
-                backups_dir.display()
-            )
-        })?;
-
-        Ok(Self { backups_dir })
+    fn from_configured_root(root: &Path, subdir: &Path) -> Result<Self> {
+        // The configured root can be an OS alias (for example macOS /var).
+        // Resolve it once, then disallow symlinks inside the backup store.
+        if !root.try_exists()? {
+            create_directory(root)?;
+        }
+        let backups_dir = root.canonicalize()?.join(subdir);
+        create_directory(&backups_dir)?;
+        Ok(Self {
+            backups_dir,
+            legacy_backups_dir: root.join(subdir),
+        })
     }
 
     /// Get the backup directory path
@@ -179,16 +336,22 @@ impl BackupManager {
     }
 
     pub fn create_backup(&mut self, expression: &str, files: &[PathBuf]) -> Result<String> {
-        // Calculate total backup size and check disk space
+        let store = absolute(&self.backups_dir)?;
+        validate_directory(&store)?;
+        let canonical_store = store.canonicalize()?;
+        let mut sources = HashSet::new();
+        let mut original_paths = Vec::new();
         let mut total_size = 0u64;
-        for file_path in files {
-            if file_path.exists() {
-                total_size += file_path
-                    .metadata()
-                    .with_context(|| {
-                        format!("Failed to get file metadata: {}", file_path.display())
-                    })?
-                    .len();
+        for path in files {
+            if crate::path_policy::validate_operand(path)?.is_none() {
+                continue;
+            }
+            let original = path.canonicalize()?;
+            if sources.insert(original.clone()) {
+                let metadata = validate_destination(&original, &canonical_store)?
+                    .with_context(|| format!("Source file disappeared: {}", original.display()))?;
+                total_size = total_size.saturating_add(metadata.len());
+                original_paths.push(original);
             }
         }
 
@@ -226,51 +389,15 @@ impl BackupManager {
             Timestamp::now().strftime("%Y%m%d-%H%M%S%3f"),
             Uuid::new_v4().to_string().split_at(8).0
         );
-        let backup_dir = self.backups_dir.join(&id);
-
-        fs::create_dir_all(&backup_dir).with_context(|| {
-            format!(
-                "Failed to create backup directory: {}",
-                backup_dir.display()
-            )
-        })?;
-
-        let mut file_backups = Vec::new();
-
-        for file_path in files {
-            if !file_path.exists() {
-                continue;
-            }
-
-            let file_name = file_path
-                .file_name()
-                .ok_or_else(|| anyhow::anyhow!("Invalid file name: {}", file_path.display()))?;
-
-            let backup_path = append_gz_extension(&backup_dir.join(file_name));
-
-            gzip_copy(file_path, &backup_path)
-                .with_context(|| format!("Failed to backup file: {}", file_path.display()))?;
-
-            file_backups.push(FileBackup {
-                original_path: file_path.clone(),
-                backup_path,
-            });
-        }
-
-        // Save metadata
-        let metadata = BackupMetadata {
-            id: id.clone(),
-            timestamp: Timestamp::now(),
-            expression: expression.to_string(),
-            files: file_backups,
-        };
-
-        let metadata_path = backup_dir.join("operation.json");
-        let metadata_json =
-            serde_json::to_string_pretty(&metadata).context("Failed to serialize metadata")?;
-
-        fs::write(&metadata_path, metadata_json)
-            .with_context(|| format!("Failed to write metadata: {}", metadata_path.display()))?;
+        let backup_dir = store.join(&id);
+        // The dot puts staging directories outside the backup ID namespace,
+        // including when a killed process leaves one behind.
+        let staging = TempDir::with_prefix_in(".backup-", &store)
+            .context("Failed to create backup staging directory")?;
+        Self::write_archive(&id, expression, staging.path(), original_paths)?;
+        publish_archive(staging.path(), &backup_dir)
+            .with_context(|| format!("Failed to publish backup: {}", backup_dir.display()))?;
+        let _ = staging.keep();
 
         // Cleanup old backups
         self.cleanup_old_backups()?;
@@ -278,61 +405,221 @@ impl BackupManager {
         Ok(id)
     }
 
+    fn write_archive(
+        id: &str,
+        expression: &str,
+        backup_dir: &Path,
+        original_paths: Vec<PathBuf>,
+    ) -> Result<()> {
+        fs::create_dir(backup_dir.join(PAYLOADS_DIR))?;
+        let mut files = Vec::with_capacity(original_paths.len());
+        for (index, original_path) in original_paths.into_iter().enumerate() {
+            let backup_path = entry_name(index);
+            gzip_copy(
+                &original_path,
+                &backup_dir.join(&backup_path),
+                binding(id, &backup_path, &original_path)?,
+            )
+            .with_context(|| format!("Failed to backup file: {}", original_path.display()))?;
+
+            files.push(FileBackup {
+                original_path,
+                backup_path,
+            });
+        }
+
+        let metadata = BackupMetadata {
+            id: id.into(),
+            format_version: BOUND_FORMAT,
+            timestamp: Timestamp::now(),
+            expression: expression.into(),
+            files,
+        };
+        let mut file = NamedTempFile::new_in(backup_dir)?;
+        serde_json::to_writer_pretty(&mut file, &metadata)
+            .context("Failed to serialize metadata")?;
+        file.persist_noclobber(backup_dir.join("operation.json"))
+            .context("Failed to publish backup metadata")?;
+        Ok(())
+    }
+
     pub fn restore_backup(&self, id: &str) -> Result<()> {
-        let backup_dir = self.backups_dir.join(id);
-        let metadata_path = backup_dir.join("operation.json");
+        validate_backup_id(id)?;
+        let store = absolute(&self.backups_dir)?;
+        reject_parent_traversal(&store)?;
+        let backup_dir = store.join(id);
+        validate_directory(&backup_dir)
+            .with_context(|| format!("Backup not found or unsafe: {id}"))?;
+        let canonical_store = store.canonicalize()?;
 
-        if !backup_dir.exists() {
-            anyhow::bail!("Backup not found: {}", id);
-        }
+        let metadata = Self::read_archive_metadata(&backup_dir, id)?;
+        ensure!(
+            metadata.format_version <= BOUND_FORMAT,
+            "Unsupported backup format: {}",
+            metadata.format_version
+        );
 
-        let metadata_json = fs::read_to_string(&metadata_path)
-            .with_context(|| format!("Failed to read metadata: {}", metadata_path.display()))?;
-
-        let metadata: BackupMetadata =
-            serde_json::from_str(&metadata_json).context("Failed to parse metadata")?;
-
-        for file_backup in &metadata.files {
-            if !file_backup.backup_path.exists() {
-                eprintln!(
-                    "Warning: Backup file missing: {}",
-                    file_backup.backup_path.display()
-                );
-                continue;
-            }
-
-            restore_file(&file_backup.backup_path, &file_backup.original_path).with_context(
-                || {
+        let entries = self.validate_restore_entries(&backup_dir, &canonical_store, metadata)?;
+        // Decode and validate every payload before replacing any destination.
+        let staged = entries
+            .iter()
+            .map(|entry| {
+                entry.stage(&canonical_store).with_context(|| {
                     format!(
-                        "Failed to restore file: {}",
-                        file_backup.original_path.display()
+                        "Failed to prepare restore of {}",
+                        entry.destination.display()
                     )
-                },
-            )?;
-
-            println!("Restored: {}", file_backup.original_path.display());
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (entry, (file, existed)) in entries.iter().zip(staged) {
+            let destination = &entry.destination;
+            let current = validate_destination(destination, &canonical_store)?;
+            ensure!(
+                current.is_some() == existed,
+                "Restore destination changed: {}",
+                destination.display()
+            );
+            if existed {
+                file.persist(destination)
+            } else {
+                file.persist_noclobber(destination)
+            }
+            .with_context(|| format!("Failed to restore file: {}", destination.display()))?;
+            println!("Restored: {}", destination.display());
         }
 
-        // Remove backup after successful restore
+        validate_directory(&backup_dir)?;
         fs::remove_dir_all(&backup_dir).with_context(|| {
             format!(
                 "Failed to remove backup directory: {}",
                 backup_dir.display()
             )
         })?;
-
-        println!("Backup {} removed after restore", id);
-
+        println!("Backup {id} removed after restore");
         Ok(())
     }
 
+    fn validate_restore_entries(
+        &self,
+        backup_dir: &Path,
+        store: &Path,
+        metadata: BackupMetadata,
+    ) -> Result<Vec<RestoreEntry>> {
+        let bound = metadata.format_version == BOUND_FORMAT;
+        let mut inventory = archive_members(backup_dir)?;
+        inventory.remove(std::ffi::OsStr::new("operation.json"));
+        let payload_dir = if bound {
+            ensure!(
+                inventory.remove(std::ffi::OsStr::new(PAYLOADS_DIR)) && inventory.is_empty(),
+                "Unexpected backup directory layout"
+            );
+            let payload_dir = backup_dir.join(PAYLOADS_DIR);
+            validate_directory(&payload_dir)?;
+            inventory = archive_members(&payload_dir)?;
+            payload_dir
+        } else {
+            backup_dir.to_path_buf()
+        };
+        let mut destinations: HashMap<&PathBuf, &PathBuf> = HashMap::new();
+        let mut entries = Vec::with_capacity(metadata.files.len());
+
+        for (index, entry) in metadata.files.iter().enumerate() {
+            let destination = &entry.original_path;
+            let source = &entry.backup_path;
+            if let Some((previous_destination, previous_source)) =
+                destinations.get_key_value(destination)
+            {
+                // Older releases recorded the same pair for inputs like t and ./t.
+                ensure!(
+                    !bound
+                        && destination.as_os_str() == (*previous_destination).as_os_str()
+                        && source.as_os_str() == (*previous_source).as_os_str(),
+                    "Duplicate restore destination: {}",
+                    destination.display()
+                );
+                continue;
+            }
+            destinations.insert(destination, source);
+            validate_destination(destination, store)?;
+            reject_parent_traversal(source)?;
+            let name = source
+                .file_name()
+                .with_context(|| format!("Invalid backup source: {}", source.display()))?;
+            let (compressed, expected_binding) = if bound {
+                ensure!(
+                    *source == entry_name(index),
+                    "Unexpected backup source: {}",
+                    source.display()
+                );
+                (true, Some(binding(&metadata.id, source, destination)?))
+            } else {
+                ensure!(
+                    source == Path::new(name)
+                        || absolute(source)? == backup_dir.join(name)
+                        || absolute(source)?
+                            == self.legacy_backups_dir.join(&metadata.id).join(name),
+                    "Backup source is outside the operation directory: {}",
+                    source.display()
+                );
+                let basename = Path::new(
+                    destination
+                        .file_name()
+                        .context("Missing restore filename")?,
+                );
+                let compressed = Path::new(name) == append_gz_extension(basename);
+                ensure!(
+                    compressed || Path::new(name) == basename,
+                    "Legacy backup source does not match the recorded destination: {}",
+                    destination.display()
+                );
+                (compressed, None)
+            };
+
+            ensure!(
+                inventory.remove(name),
+                "Backup file missing or referenced more than once: {}",
+                source.display()
+            );
+            let source = payload_dir.join(name);
+            ensure!(
+                validate_file(&source)?.is_some(),
+                "Backup file missing: {}",
+                source.display()
+            );
+            entries.push(RestoreEntry {
+                destination: destination.clone(),
+                source,
+                compressed,
+                binding: expected_binding,
+            });
+        }
+        ensure!(
+            inventory.is_empty(),
+            "Backup contains files missing from metadata"
+        );
+        Ok(entries)
+    }
+
+    fn read_archive_metadata(dir: &Path, id: &str) -> Result<BackupMetadata> {
+        let mut json = String::new();
+        open_regular_file(&dir.join("operation.json"))?.read_to_string(&mut json)?;
+        let metadata = Self::parse_backup_metadata(&json)?;
+        ensure!(metadata.id == id, "Backup metadata ID does not match {id}");
+        Ok(metadata)
+    }
+
     pub fn get_last_backup_id(&self) -> Result<Option<String>> {
-        let mut backups = self.list_backups()?;
-        backups.sort_by_key(|b| b.timestamp);
-        Ok(backups.last().map(|b| b.id.clone()))
+        let mut backups = self.read_backups(true)?;
+        Ok(backups.pop().map(|backup| backup.id))
     }
 
     pub fn list_backups(&self) -> Result<Vec<BackupMetadata>> {
+        self.read_backups(false)
+    }
+
+    fn read_backups(&self, for_rollback: bool) -> Result<Vec<BackupMetadata>> {
+        validate_directory(&self.backups_dir)?;
         let mut backups = Vec::new();
 
         for entry in fs::read_dir(&self.backups_dir).with_context(|| {
@@ -342,15 +629,30 @@ impl BackupManager {
             )
         })? {
             let entry = entry?;
-            let metadata_path = entry.path().join("operation.json");
-
-            if !metadata_path.exists() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if validate_backup_id(id).is_err() {
                 continue;
             }
 
-            let metadata_json = fs::read_to_string(&metadata_path)?;
-            if let Ok(metadata) = serde_json::from_str::<BackupMetadata>(&metadata_json) {
-                backups.push(metadata);
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() {
+                ensure!(
+                    !for_rollback || !file_type.is_symlink(),
+                    "Unsafe backup directory {id}. Use rollback with an explicit backup ID."
+                );
+                continue;
+            }
+            match Self::read_archive_metadata(&entry.path(), id) {
+                Ok(metadata) => backups.push(metadata),
+                Err(error) if for_rollback => {
+                    // Without trustworthy timestamps we cannot tell which
+                    // operation is newest. Never silently choose an older one.
+                    return Err(error).with_context(|| format!(
+                        "Cannot select the latest backup because {id} is unreadable. Use rollback with an explicit backup ID."
+                    ));
+                }
+                Err(_) => {}
             }
         }
 
@@ -379,6 +681,7 @@ impl BackupManager {
     /// Remove a backup by its ID (used for cleanup when no changes are made)
     #[allow(dead_code)] // Part of the public BackupManager API — lets library consumers remove backups programmatically.
     pub fn remove_backup_by_id(&self, backup_id: &str) -> Result<()> {
+        validate_backup_id(backup_id)?;
         let backup_dir = self.backups_dir.join(backup_id);
         fs::remove_dir_all(&backup_dir)
             .with_context(|| format!("Failed to remove backup: {}", backup_dir.display()))?;
@@ -449,6 +752,19 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
+    #[test]
+    fn archive_publication_rejects_an_existing_directory() {
+        let store = TempDir::new().unwrap();
+        let staging = TempDir::with_prefix_in(".backup-", store.path()).unwrap();
+        fs::write(staging.path().join("operation.json"), b"new archive").unwrap();
+        let published = store.path().join("existing");
+        fs::create_dir(&published).unwrap();
+
+        assert!(publish_archive(staging.path(), &published).is_err());
+        assert!(archive_members(&published).unwrap().is_empty());
+        assert!(staging.path().join("operation.json").is_file());
+    }
+
     /// Helper function to create a test file with content
     fn create_test_file(dir: &Path, name: &str, content: &str) -> PathBuf {
         let file_path = dir.join(name);
@@ -488,14 +804,28 @@ mod tests {
         assert!(metadata_path.exists(), "Metadata file should exist");
 
         // Verify gzipped backup file exists.
-        let backup_file = backup_dir.join("test.txt.gz");
+        let backup_file = backup_dir.join(entry_name(0));
         assert!(backup_file.exists(), "Gzipped backup file should exist");
 
         // Verify backup round-trips: decompress into a temp file and compare
         // the recovered content to the original.
         let recovered_dir = tempfile::tempdir().unwrap();
         let recovered = recovered_dir.path().join("recovered.txt");
-        restore_file(&backup_file, &recovered).unwrap();
+        let mut output = fs::File::create(&recovered).unwrap();
+        copy_payload(
+            fs::File::open(&backup_file).unwrap(),
+            &mut output,
+            true,
+            Some(
+                &binding(
+                    &backup_id,
+                    &entry_name(0),
+                    &test_file.canonicalize().unwrap(),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
         let recovered_content = fs::read_to_string(&recovered).unwrap();
         let original_content = fs::read_to_string(&test_file).unwrap();
         assert_eq!(
@@ -509,7 +839,10 @@ mod tests {
         assert_eq!(metadata.id, backup_id);
         assert_eq!(metadata.expression, "s/foo/bar/");
         assert_eq!(metadata.files.len(), 1);
-        assert_eq!(metadata.files[0].original_path, test_file);
+        assert_eq!(
+            metadata.files[0].original_path,
+            test_file.canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -530,9 +863,9 @@ mod tests {
         assert!(backup_dir.exists());
 
         // Verify all files were backed up (with .gz suffix).
-        assert!(backup_dir.join("file1.txt.gz").exists());
-        assert!(backup_dir.join("file2.txt.gz").exists());
-        assert!(backup_dir.join("file3.txt.gz").exists());
+        assert!(backup_dir.join(entry_name(0)).exists());
+        assert!(backup_dir.join(entry_name(1)).exists());
+        assert!(backup_dir.join(entry_name(2)).exists());
 
         // Verify metadata
         let metadata_path = backup_dir.join("operation.json");
@@ -552,7 +885,7 @@ mod tests {
             .unwrap();
 
         let backup_dir = manager.backups_dir().join(&backup_id);
-        let backup_file = backup_dir.join("large.txt.gz");
+        let backup_file = backup_dir.join(entry_name(0));
         assert!(backup_file.exists(), "Gzipped backup file should exist");
 
         // A compressible 1 MB blob of `x` gzips to well under 10 KB —
@@ -569,10 +902,9 @@ mod tests {
         );
 
         // Verify content round-trips through gzip.
-        let recovered_dir = tempfile::tempdir().unwrap();
-        let recovered = recovered_dir.path().join("recovered.txt");
-        restore_file(&backup_file, &recovered).unwrap();
-        assert_eq!(fs::metadata(&recovered).unwrap().len(), original_len);
+        fs::write(&large_file, "changed").unwrap();
+        manager.restore_backup(&backup_id).unwrap();
+        assert_eq!(fs::read_to_string(&large_file).unwrap(), large_content);
     }
 
     #[test]
@@ -595,17 +927,12 @@ mod tests {
 
         let backup_id = manager.create_backup("s/a/b/", &files).unwrap();
 
-        let backup_dir = manager.backups_dir().join(&backup_id);
-
-        // Verify all files with special characters were backed up (gzipped).
-        for (name, _) in &test_cases {
-            let gzipped = append_gz_extension(&backup_dir.join(name));
-            assert!(
-                gzipped.exists(),
-                "File '{}' should exist in backup as {}.gz",
-                name,
-                name,
-            );
+        for file in &files {
+            fs::write(file, "changed").unwrap();
+        }
+        manager.restore_backup(&backup_id).unwrap();
+        for (file, (_, expected)) in files.iter().zip(test_cases) {
+            assert_eq!(fs::read_to_string(file).unwrap(), expected);
         }
     }
 
@@ -1209,14 +1536,14 @@ mod tests {
             .create_backup("s/a/b/", std::slice::from_ref(&original))
             .unwrap();
         let backup_dir = manager.backups_dir().join(&backup_id);
-        let gzipped = backup_dir.join("legacy.txt.gz");
         let uncompressed = backup_dir.join("legacy.txt");
-        fs::remove_file(&gzipped).unwrap();
+        fs::remove_dir_all(backup_dir.join(PAYLOADS_DIR)).unwrap();
         fs::write(&uncompressed, "pre-upgrade").unwrap();
 
         let metadata_path = backup_dir.join("operation.json");
         let mut metadata: BackupMetadata =
             serde_json::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        metadata.format_version = 0;
         metadata.files[0].backup_path = uncompressed;
         fs::write(
             &metadata_path,
@@ -1297,15 +1624,12 @@ mod tests {
 
         // Manually remove the backup file (simulating corruption)
         let backup_dir = manager.backups_dir().join(&backup_id);
-        let backup_file = backup_dir.join("test.txt.gz");
+        let backup_file = backup_dir.join(entry_name(0));
         fs::remove_file(&backup_file).unwrap();
 
-        // Restore should still succeed but warn about missing file
-        let result = manager.restore_backup(&backup_id);
-        assert!(
-            result.is_ok(),
-            "Restore should succeed even with missing backup file"
-        );
+        let error = manager.restore_backup(&backup_id).unwrap_err();
+        assert!(error.to_string().contains("Backup file missing"));
+        assert!(backup_dir.join("operation.json").is_file());
 
         // Original file should remain unchanged
         let content = fs::read_to_string(&test_file).unwrap();

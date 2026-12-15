@@ -17,9 +17,9 @@ sedx config [--show|--log-path]
 
 | Option | Behavior |
 | --- | --- |
-| `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Auxiliary writes by `w` and `W` have their own destinations. |
+| `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Suppresses `w` and `W` writes, including on stdin. |
 | `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
-| `-n`, `--quiet` | Suppresses default pattern-space output. Combine with `p` to select lines on stdout. |
+| `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
 | `--context NUM`, `--no-context` | Controls the displayed diff context. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
 | `-e EXPR`, `-f SCRIPT_FILE` | Supplies expressions in order or reads a script from a file. |
@@ -31,6 +31,14 @@ sedx config [--show|--log-path]
 The default invocation with positional input files is apply. It computes a diff, creates a backup for a changing edit unless backups are disabled, and applies the changes. `--dry-run` exits before input-file apply and backup creation. Commands without a positional file read stdin and emit transformed text to stdout. File diff, confirmation, and backup flags apply to file mode. See the [working example](../README.md#quick-start).
 
 Streaming uses a separate processor for supported scripts. Scripts with branching, file I/O, or other unsupported streaming operations use the in-memory processor. The automatic size threshold is `processing.max_memory_mb` in MiB. Treat this value as a selection threshold when sizing a workload.
+
+## File paths
+
+SedX checks all input paths before resolving them and checks `r`, `R`, `w`, and `W` operands even inside unselected groups. A symbolic link in any component, including a dangling final link, causes an error before processing starts. Use regular files. Output commands can create a new file in an existing directory.
+
+Absolute paths and relative paths such as `./data` and `../data` are supported. SedX checks components in order, so `link/../data` still fails if `link` is a symbolic link. Relative script paths start at the working directory. Scripts can access other directories and should be trusted. Restore retains its separate archive path restrictions.
+
+Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLAG_OPEN_REPARSE_POINT` and reject reparse points. Other platforms rely on metadata checks. Directory checks and the final rename are separate operations. Another process can still change a path between checks and use. Avoid directories writable by untrusted users. Hard links are outside this protection.
 
 ## Sed commands
 
@@ -45,15 +53,49 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
 
-`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Supply a scratch destination for previews of scripts using auxiliary writes. Backups cover positional input files.
+`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Only explicit `--dry-run` suppresses auxiliary writes during preview. Backups cover positional input files.
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
+
+On stdin and in both file processing modes, a regex range includes its opening line and the next line that matches the closing regex, along with every selected line in between. For example, `/MARK/,/MARK/p` includes the lines between two occurrences of `MARK`. When the second line number precedes the first, as in `4,2p`, the range selects only the first addressed line. Each command, including a command inside a nested group, evaluates its own addresses. Range state starts fresh for each input file.
+
+SedX validates regex addresses before executing any command, even for empty input, nested groups, negated ranges and endpoints that would never be reached. An invalid regex address produces a diagnostic and a nonzero exit status. Input files remain unchanged.
+
+The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four. A range that opens at `$` and ends at a regex, a positive relative offset, or a line number beyond the input removes the final line without inserting replacement text, since its closing address requires a later line.
+
+In streaming mode, a stepping address followed by a line number selects only step matches up to that line or the end of the input, whichever comes first. An end address of `$` selects step matches through the end of the input. The final step match reached by the command is the closing line, taking into account the selection of any enclosing groups. For example, `1~2,4c\replacement` removes line one, replaces line three, and leaves all other lines intact.
+
+Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
+
+Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.
+
+Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
+
+For compatibility, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
+
+A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
+
+An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`. A flag letter can also serve as a delimiter. In `{s/foo/bar/;sp;:xpBAZp}`, the first semicolon separates the commands and the second belongs to the pattern `;:x`. Omitting the first semicolon makes the script ambiguous.
+
+Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
+
+A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
+
+In `i\`, `a\` and `c\` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
+
+For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
 
 The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
 
 ## Backup storage
 
-By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and gzip copies of the input files. Restore also recognizes legacy uncompressed copies. IDs identify operations, which may contain multiple files. Use the complete ID for restore.
+By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and a separate gzip payload for each input file, including files with the same basename. New archives record absolute destinations, so rollback can run from a different working directory. Use the complete operation ID. If an unreadable archive prevents SedX from identifying the newest backup, choose a backup by ID.
+
+Before replacing any files, restore checks the metadata, the archive layout, and each payload and destination. Symbolic links in archive entries and destination paths are rejected. Restore can recreate a missing file when its parent directory still exists. Invalid metadata, missing or corrupt payloads, and ambiguous archives leave the current files and the backup in place. Once validation succeeds, restore replaces each file individually. If a replacement fails, earlier replacements may already have completed and the backup stays available for retry.
+
+Each new gzip payload records the operation ID, entry name, and absolute destination. This detects a disagreement between the payload and metadata. Coordinated replacement of both can evade the check. Keep the backup store and destination directories under your control during restore.
+
+Older gzip and uncompressed archives remain usable when each payload maps to a single destination and the saved paths pass validation. Identical records for the same payload and destination are restored once. Older metadata is trusted for the recorded destination because its payloads lack an independent destination record.
 
 | Command | Behavior |
 | --- | --- |

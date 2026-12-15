@@ -98,7 +98,7 @@ struct Cli {
     /// Quiet mode (suppress automatic output in stdin mode)
     #[arg(short = 'n', long = "quiet", alias = "silent")]
     #[arg(
-        help = "Suppress automatic output (only lines printed with 'p' command are shown)\nUseful with -p flag in expressions like: sedx -n '1,10p'"
+        help = "Suppress automatic output\nIn streaming file mode, explicit 'p' commands select what is saved"
     )]
     quiet: bool,
 
@@ -107,10 +107,10 @@ struct Cli {
     #[arg(help = "Show only changed lines without context\nEquivalent to --context=0")]
     no_context: bool,
 
-    /// Enable streaming mode for large files (>=100MB)
+    /// Request streaming for compatible file operations
     #[arg(long, alias = "force-streaming")]
     #[arg(
-        help = "Enable streaming mode for large files (auto-detects at 100MB)\nUse --no-streaming to disable"
+        help = "Request streaming for compatible files regardless of size\nBranching and file I/O use in-memory processing"
     )]
     streaming: bool,
 
@@ -240,7 +240,7 @@ CONFIGURATION OPTIONS:
   [processing]
     context_lines = 2             # Context lines to show (max 10)
     max_memory_mb = 100           # Max memory for streaming (MB)
-    streaming = true              # Enable streaming for large files
+    streaming = true              # Request streaming even below the size threshold
     debug = false                 # Enable debug logging
 
 EXAMPLES:
