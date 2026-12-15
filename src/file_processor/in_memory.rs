@@ -1,7 +1,8 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, PatternEdit, SelectedPrefix,
-    SubstitutionEngine, contains_input_read, diff_line_changes, matches_address, rewrite_line_text,
+    SubstitutionEngine, contains_input_read, diff_line_changes, matches_address,
+    original_line_text, output_line_text, rewrite_diff_input, source_line_content,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -289,7 +290,8 @@ fn diff_around_pattern_edits(
                 &input[edit.input.clone()],
                 &output[edit.output.clone()],
                 true,
-                |line| rewrite_line_text(line.as_bytes()),
+                |line| original_line_text(line.as_bytes()),
+                |line| output_line_text(line.as_bytes()),
             ));
         } else if old.iter().map(String::as_str).ne(new.iter().copied()) {
             changes.extend(edit.changes(
@@ -335,13 +337,14 @@ fn preserves_substitution_cycles(commands: &[Command]) -> bool {
     })
 }
 
-fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<LineChange> {
+fn diff_substitution_cycles(input: &str, rewritten: &[String]) -> Vec<LineChange> {
     let mut changes = Vec::new();
     let mut output_line = 1;
-    for (old, new) in original.iter().zip(rewritten) {
+    for (input_line, new) in input.split_inclusive('\n').zip(rewritten) {
+        let old = source_line_content(input_line);
         if new.contains('\n') {
-            let old_text = lines_as_diff_text(std::slice::from_ref(old));
             let new_text = lines_as_diff_text(std::slice::from_ref(new));
+            let old_text = rewrite_diff_input(input_line, &new_text);
             changes.extend(
                 diff_line_changes(&old_text, &new_text, true)
                     .into_iter()
@@ -352,11 +355,12 @@ fn diff_substitution_cycles(original: &[String], rewritten: &[String]) -> Vec<Li
             );
             output_line += new.split('\n').count();
         } else {
-            let (change_type, old_content) = if old == new {
-                (ChangeType::Unchanged, None)
-            } else {
-                (ChangeType::Modified, Some(old.clone()))
-            };
+            let (change_type, old_content) =
+                if old == new || input_line.strip_suffix('\n') == Some(new) {
+                    (ChangeType::Unchanged, None)
+                } else {
+                    (ChangeType::Modified, Some(old.to_owned()))
+                };
             changes.push(LineChange {
                 line_number: output_line,
                 change_type,
@@ -416,10 +420,10 @@ impl FileProcessor {
             diff_around_pattern_edits(&content, &original_lines, &modified_lines, &edits)
         } else if !self.no_default_output && preserves_substitution_cycles(&self.commands) {
             // These scripts emit exactly one pattern space for each input line.
-            diff_substitution_cycles(&original_lines, &modified_lines)
+            diff_substitution_cycles(&content, &modified_lines)
         } else {
-            let old_text = lines_as_diff_text(&original_lines);
             let new_text = lines_as_diff_text(&modified_lines);
+            let old_text = rewrite_diff_input(&content, &new_text);
             diff_line_changes(&old_text, &new_text, true)
         };
         // A quiet rewrite can select every line while still changing its
@@ -961,9 +965,7 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::GetAppend { .. } => {
-                if !state.pattern_space.is_empty() {
-                    state.pattern_space.push('\n');
-                }
+                state.pattern_space.push('\n');
                 state.pattern_space.push_str(&state.hold_space);
                 Ok(CycleResult::Continue)
             }

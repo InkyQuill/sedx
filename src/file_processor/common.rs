@@ -219,7 +219,8 @@ impl PatternEdit {
         old: &[T],
         new: &[T],
         include_unchanged: bool,
-        text: impl Fn(&T) -> String,
+        old_text: impl Fn(&T) -> String,
+        new_text: impl Fn(&T) -> String,
     ) -> Vec<LineChange> {
         let prefixes = self.selection.as_deref().expect("selected pattern");
         // Each print starts at the beginning of the pattern. A later print
@@ -246,16 +247,16 @@ impl PatternEdit {
                 line_number: self.output.start + index + 1,
                 old_content: previous
                     .filter(|_| change_type == ChangeType::Modified)
-                    .map(&text),
+                    .map(&old_text),
                 change_type,
-                content: text(line),
+                content: new_text(line),
             });
         }
         changes.extend(
             old.iter()
                 .enumerate()
                 .skip(retained)
-                .map(|(index, line)| deleted_line(self.input.start + index + 1, text(line))),
+                .map(|(index, line)| deleted_line(self.input.start + index + 1, old_text(line))),
         );
         changes
     }
@@ -293,12 +294,38 @@ impl PatternEdit {
     }
 }
 
-pub(super) fn rewrite_line_text(line: &[u8]) -> String {
+pub(super) fn original_line_text(line: &[u8]) -> String {
     let content = line
         .strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))
         .unwrap_or(line);
     String::from_utf8_lossy(content).into_owned()
+}
+
+pub(super) fn output_line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(line)).into_owned()
+}
+
+pub(super) fn source_line_content(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+// Keep an input CRLF in the comparison when the script emits those exact
+// bytes. Otherwise compare against the line content the script received.
+pub(super) fn rewrite_diff_input(original: &str, rewritten: &str) -> String {
+    let mut rewritten = rewritten.split_inclusive('\n');
+    let mut baseline = String::with_capacity(original.len());
+    for line in original.split_inclusive('\n') {
+        if rewritten.next() == Some(line) {
+            baseline.push_str(line);
+        } else {
+            baseline.push_str(source_line_content(line));
+            baseline.push('\n');
+        }
+    }
+    baseline
 }
 
 pub(super) fn diff_line_changes(

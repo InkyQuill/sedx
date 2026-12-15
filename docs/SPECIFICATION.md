@@ -20,7 +20,7 @@ sedx config [--show|--log-path]
 | `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Suppresses `w` and `W` writes, including on stdin. |
 | `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
 | `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
-| `--context NUM`, `--no-context` | Controls the displayed diff context. `--no-context` sets it to zero. |
+| `--context NUM`, `--no-context` | Controls the displayed diff context independently of which files are rewritten. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
 | `-e EXPR`, `-f SCRIPT_FILE` | Supplies expressions in order or reads a script from a file. |
 | `-B`, `-E` | Selects BRE or ERE syntax. They are mutually exclusive. |
@@ -36,7 +36,7 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 
 SedX checks all input paths before resolving them and checks `r`, `R`, `w`, and `W` operands even inside unselected groups. A symbolic link in any component, including a dangling final link, causes an error before processing starts. Use regular files. Output commands can create a new file in an existing directory.
 
-Absolute paths and relative paths such as `./data` and `../data` are supported. SedX checks components in order, so `link/../data` still fails if `link` is a symbolic link. Relative script paths start at the working directory. Scripts can access other directories and should be trusted. Restore retains its separate archive path restrictions.
+Absolute paths and relative paths such as `./data` and `../data` are supported. SedX checks components in order, so `link/../data` still fails if `link` is a symbolic link. Input operands that resolve to the same canonical path are processed once, in order of first appearance. Only inputs changed by the script are backed up and rewritten. Relative script paths start at the working directory. Scripts can access other directories and should be trusted. Restore retains its separate archive path restrictions.
 
 Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLAG_OPEN_REPARSE_POINT` and reject reparse points. Other platforms rely on metadata checks. Directory checks and the final rename are separate operations. Another process can still change a path between checks and use. Avoid directories writable by untrusted users. Hard links are outside this protection.
 

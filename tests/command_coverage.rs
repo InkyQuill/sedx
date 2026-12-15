@@ -715,7 +715,10 @@ fn quiet_substitution_preview_reports_each_print_once() {
     let home = TempDir::new().unwrap();
     let script = r"s/(a)/[\1]/2gp;s/\[/</g";
     let file = write_file(home.path(), "input", "aaa\n");
-    let expected = format!("Dry run: {script}\n\n\n{}\na[a][a]\n", file.display());
+    let expected = format!(
+        "Dry run: {script}\n\n\na[a][a]\n{}\nL1: ~ a[a][a]\n\nTotal: 1 changes (1 modified, 0 added, 0 deleted)\n",
+        file.display()
+    );
 
     for mode in ["--streaming", "--no-streaming"] {
         sedx_isolated(home.path())

@@ -3,7 +3,8 @@ use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, PatternEdit,
     PatternRangeState, SelectedPrefix, SubstitutionEngine, contains_input_read, deleted_line,
-    diff_line_changes, matches_address, rewrite_line_text,
+    diff_line_changes, matches_address, original_line_text, output_line_text, rewrite_diff_input,
+    source_line_content,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -66,9 +67,19 @@ struct OutputWriter<W> {
     selected_prefixes: Option<Vec<SelectedPrefix>>,
 }
 
-struct PatternPosition {
+struct PatternPosition<'a> {
+    original_bytes: &'a str,
     input_end: usize,
     output_start: Option<usize>,
+}
+
+fn read_source_line(reader: &mut impl BufRead) -> Option<io::Result<String>> {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) => None,
+        Ok(_) => Some(Ok(line)),
+        Err(error) => Some(Err(error)),
+    }
 }
 
 impl<W> OutputWriter<W> {
@@ -303,7 +314,7 @@ impl StreamProcessor {
             changes.push(change);
             Ok(())
         })?;
-        diff.changes = changes;
+        diff.changes.extend(changes);
         Ok((diff, changed))
     }
 
@@ -350,10 +361,14 @@ impl StreamProcessor {
         self.pattern_edits = Some(BufWriter::new(tempfile::tempfile_in(
             path.parent().unwrap_or(Path::new(".")),
         )?));
-        let result =
-            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false);
+        let result = self.process_seekable_stream(
+            &mut reader,
+            writer,
+            &path.to_string_lossy(),
+            !self.no_default_output,
+        );
         let edits = self.pattern_edits.take();
-        let diff = result?;
+        let mut diff = result?;
         if self.preserve_filename_only_input
             && !contains_input_read(&self.commands)
             && rewritten.as_file().metadata()?.len() == 0
@@ -367,12 +382,19 @@ impl StreamProcessor {
         edits.rewind()?;
         let edit_records =
             serde_json::Deserializer::from_reader(BufReader::new(edits)).into_iter::<PatternEdit>();
+        let has_cycle_changes = diff
+            .changes
+            .iter()
+            .any(|change| change.change_type != ChangeType::Unchanged);
         let changed = compare_rewrite_lines(
             reader,
             BufReader::new(rewritten.reopen()?),
             edit_records,
-            on_change,
+            (!has_cycle_changes).then_some(on_change),
         )?;
+        if !changed || !has_cycle_changes {
+            diff.changes.clear();
+        }
         Ok((diff, changed))
     }
 
@@ -399,8 +421,8 @@ impl StreamProcessor {
             self.process_reader_to_writer(reader, writer, &source_name)
         }?;
 
-        if !self.dry_run
-            && !(self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
+        if !(self.dry_run
+            || self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
         {
             persist_rewrite(temp_file, file_path)?;
         }
@@ -474,7 +496,7 @@ impl StreamProcessor {
 
     fn process_stream<R: BufRead, W: Write>(
         &mut self,
-        reader: R,
+        mut reader: R,
         writer: W,
         source_name: &str,
         collect_changes: bool,
@@ -500,20 +522,20 @@ impl StreamProcessor {
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries, None);
 
-        let mut lines = reader.lines().peekable();
+        let mut lines = std::iter::from_fn(|| read_source_line(&mut reader)).peekable();
         let mut reported_filename = false;
         let mut unchanged_cycles = true;
 
         'outer: while let Some(line_result) = lines.next() {
-            let line =
+            let mut original_bytes =
                 line_result.with_context(|| format!("Failed to read line from {}", source_name))?;
 
             line_num += 1;
             self.current_line = line_num;
             self.current_is_last_line = lines.peek().is_none();
 
-            let mut processed_line = line.clone();
-            let mut current_original_line = line.clone();
+            let mut processed_line = source_line_content(&original_bytes).to_owned();
+            let mut current_original_line = processed_line.clone();
             let mut output_start = writer.next_line;
             let mut input_start = line_num - 1;
             if let Some(prefixes) = &mut writer.selected_prefixes {
@@ -677,6 +699,7 @@ impl StreamProcessor {
                                         self.record_line_change(
                                             &mut changes,
                                             PatternPosition {
+                                                original_bytes: &original_bytes,
                                                 input_end: line_num,
                                                 output_start: pattern_output_line,
                                             },
@@ -695,8 +718,10 @@ impl StreamProcessor {
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
-                                    current_original_line = next_line.clone();
-                                    processed_line = next_line;
+                                    original_bytes = next_line;
+                                    processed_line =
+                                        source_line_content(&original_bytes).to_owned();
+                                    current_original_line = processed_line.clone();
                                     unchanged_cycles = false;
                                     write_appended_lines(
                                         &mut writer,
@@ -733,9 +758,11 @@ impl StreamProcessor {
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
                                     current_original_line.push('\n');
-                                    current_original_line.push_str(&next_line);
+                                    let next_content = source_line_content(&next_line);
+                                    current_original_line.push_str(next_content);
                                     processed_line.push('\n');
-                                    processed_line.push_str(&next_line);
+                                    processed_line.push_str(next_content);
+                                    original_bytes.push_str(&next_line);
                                 }
                                 None => {
                                     terminate_after_line = true;
@@ -819,8 +846,8 @@ impl StreamProcessor {
                                 range_key,
                             )?,
                         };
-                        if should_apply && !self.hold_space.is_empty() {
-                            processed_line = self.hold_space.clone();
+                        if should_apply {
+                            processed_line.clone_from(&self.hold_space);
                         }
                     }
                     Command::GetAppend { range } => {
@@ -832,7 +859,7 @@ impl StreamProcessor {
                                 range_key,
                             )?,
                         };
-                        if should_apply && !self.hold_space.is_empty() {
+                        if should_apply {
                             processed_line.push('\n');
                             processed_line.push_str(&self.hold_space);
                         }
@@ -951,6 +978,7 @@ impl StreamProcessor {
                     self.record_line_change(
                         &mut changes,
                         PatternPosition {
+                            original_bytes: &original_bytes,
                             input_end: line_num,
                             output_start: pattern_output_line,
                         },
@@ -991,7 +1019,10 @@ impl StreamProcessor {
                         let original = remaining
                             .with_context(|| format!("Failed to read line from {}", source_name))?;
                         line_num += 1;
-                        changes.push(deleted_line(line_num, original));
+                        changes.push(deleted_line(
+                            line_num,
+                            source_line_content(&original).to_owned(),
+                        ));
                     }
                 }
                 break 'outer;
@@ -1021,12 +1052,14 @@ impl StreamProcessor {
     fn record_line_change(
         &mut self,
         changes: &mut Vec<LineChange>,
-        position: PatternPosition,
+        position: PatternPosition<'_>,
         current_original_line: String,
         processed_line: String,
         has_append: bool,
     ) {
         let line_changed = processed_line != current_original_line;
+        let restored_crlf = position.original_bytes.ends_with("\r\n")
+            && position.original_bytes.strip_suffix('\n') == Some(&processed_line);
         if line_changed && (processed_line.contains('\n') || current_original_line.contains('\n')) {
             // N advances the input address to the last line of the pattern space.
             let input_start = position.input_end + 1 - current_original_line.split('\n').count();
@@ -1034,8 +1067,8 @@ impl StreamProcessor {
             self.flush_buffer_to_changes(changes);
             // Compare the same physical lines that the writer emits, including
             // an empty last line when the pattern space ends in a newline.
-            let old_text = current_original_line + "\n";
             let new_text = processed_line + "\n";
+            let old_text = rewrite_diff_input(position.original_bytes, &new_text);
             changes.extend(
                 diff_line_changes(&old_text, &new_text, false)
                     .into_iter()
@@ -1054,6 +1087,7 @@ impl StreamProcessor {
         }
 
         let line_num = position.output_start.unwrap_or(position.input_end);
+        let line_changed = line_changed && !restored_crlf;
         let change_type = if line_changed {
             ChangeType::Modified
         } else {
@@ -1418,7 +1452,7 @@ fn compare_rewrite_lines(
     mut input: impl BufRead,
     mut output: impl BufRead,
     mut edits: impl Iterator<Item = serde_json::Result<PatternEdit>>,
-    on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+    mut on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
 ) -> Result<bool> {
     let mut changed = false;
     let mut original = Vec::new();
@@ -1440,17 +1474,27 @@ fn compare_rewrite_lines(
             input_index = edit.input.end;
             output_index = edit.output.end;
             if edit.selection.is_some() {
-                for change in
-                    edit.selected_changes(&old, &new, false, |line| rewrite_line_text(line))
-                {
+                for change in edit.selected_changes(
+                    &old,
+                    &new,
+                    false,
+                    |line| original_line_text(line),
+                    |line| output_line_text(line),
+                ) {
+                    let Some(on_change) = on_change.as_mut() else {
+                        return Ok(true);
+                    };
                     on_change(change)?;
                     changed = true;
                 }
             } else if old != new {
                 for change in edit.changes(
-                    old.iter().map(|line| rewrite_line_text(line)),
-                    new.iter().map(|line| rewrite_line_text(line)),
+                    old.iter().map(|line| original_line_text(line)),
+                    new.iter().map(|line| output_line_text(line)),
                 ) {
+                    let Some(on_change) = on_change.as_mut() else {
+                        return Ok(true);
+                    };
                     on_change(change)?;
                     changed = true;
                 }
@@ -1475,17 +1519,27 @@ fn compare_rewrite_lines(
         }
         input_index += usize::from(!original.is_empty());
         output_index += usize::from(!rewritten.is_empty());
+        let original_content = original
+            .strip_suffix(b"\r\n")
+            .or_else(|| original.strip_suffix(b"\n"))
+            .unwrap_or(&original);
+        let rewritten_content = rewritten.strip_suffix(b"\n").unwrap_or(&rewritten);
         let (change_type, content, old_content) = match (original.is_empty(), rewritten.is_empty())
         {
             (true, true) => break,
-            (true, false) => (ChangeType::Added, &rewritten, None),
-            (false, true) => (ChangeType::Deleted, &original, None),
-            (false, false) if original == rewritten => continue,
+            (true, false) => (ChangeType::Added, rewritten_content, None),
+            (false, true) => (ChangeType::Deleted, original_content, None),
+            (false, false) if original == rewritten || original_content == rewritten_content => {
+                continue;
+            }
             (false, false) => (
                 ChangeType::Modified,
-                &rewritten,
-                Some(rewrite_line_text(&original)),
+                rewritten_content,
+                Some(String::from_utf8_lossy(original_content).into_owned()),
             ),
+        };
+        let Some(on_change) = on_change.as_mut() else {
+            return Ok(true);
         };
         on_change(LineChange {
             line_number: if change_type == ChangeType::Deleted {
@@ -1494,7 +1548,7 @@ fn compare_rewrite_lines(
                 output_index
             },
             change_type,
-            content: rewrite_line_text(content),
+            content: String::from_utf8_lossy(content).into_owned(),
             old_content,
         })?;
         changed = true;

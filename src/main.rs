@@ -18,7 +18,6 @@ use cli::{Args, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
-use file_processor::ChangeType;
 use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
@@ -179,33 +178,28 @@ fn execute_command(
         .context("Failed to parse expression")?;
 
     path_policy::validate_script(&commands)?;
-    let can_modify_files = commands_can_modify_files(&commands);
-    let quiet_print = quiet && contains_explicit_print(&commands, false);
-    let quiet_cycle = quiet && contains_cycle_exit(&commands);
-    let quiet_rewrite = quiet_print || quiet_cycle && can_modify_files;
-    let quiet_read_preview = json
-        && quiet
-        && !quiet_rewrite
-        && (contains_streaming_quit(&commands)
-            || file_processor::common::contains_input_read(&commands));
-    let show_selection_diff =
-        quiet_print && (dry_run || interactive) && !contains_explicit_print(&commands, true);
+    let can_rewrite =
+        commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
+    let quiet_read_preview = quiet
+        && json
+        && !can_rewrite
+        && (contains_quit(&commands) || file_processor::common::contains_input_read(&commands));
     let supports_streaming = can_use_streaming(&commands);
 
+    let mut seen = HashSet::new();
     let mut file_paths = Vec::new();
     for f in files {
         let path = PathBuf::from(f);
         path_policy::validate_operand(&path)?;
-        if let Ok(p) = fs::canonicalize(&path) {
-            file_paths.push(p);
-        } else {
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        if seen.insert(path.clone()) {
             file_paths.push(path);
         }
     }
 
     let mut diffs = Vec::new();
+    let mut files_to_apply = Vec::new();
     let mut streaming_files = HashSet::new();
-    let mut streaming_rewrites = HashSet::new();
     let mut prepared_rewrites = HashMap::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
@@ -226,73 +220,77 @@ fn execute_command(
             && !no_streaming
             && (streaming || config_streaming || metadata.len() >= max_mem_bytes);
 
-        let diff = if use_streaming {
-            if !streaming_files.insert(file_path) && quiet_rewrite {
-                continue;
-            }
+        let preview = if use_streaming {
             let mut sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
+                    .with_print_line_to_stdout(false)
                     .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(!json && (!can_modify_files || show_selection_diff))
                     .with_dry_run(true);
-            if quiet_rewrite || quiet_read_preview {
-                let preview = if quiet_rewrite && interactive && !dry_run {
-                    (|| {
-                        let mut json_changes = json.then(JsonChanges::new).transpose()?;
-                        let mut text_changes = Vec::new();
-                        let (mut diff, prepared) =
-                            sp.prepare_file_rewrite(file_path, |change| {
-                                if let Some(changes) = &mut json_changes {
-                                    changes.push(&change)?;
-                                } else {
-                                    text_changes.push(change);
-                                }
-                                Ok(())
-                            })?;
+            if can_rewrite {
+                streaming_files.insert(file_path);
+                (|| {
+                    let prepare = interactive && !dry_run;
+                    if !(prepare || quiet && json) {
+                        let (diff, changed) = sp.preview_file_rewrite(file_path)?;
+                        return Ok((diff, changed, None));
+                    }
+                    let mut json_changes = (quiet && json).then(JsonChanges::new).transpose()?;
+                    let mut text_changes = Vec::new();
+                    let record = |change| {
                         if let Some(changes) = &mut json_changes {
-                            changes.finish()?;
+                            changes.push(&change)?;
+                        } else {
+                            text_changes.push(change);
                         }
-                        diff.changes = text_changes;
+                        Ok(())
+                    };
+                    let (mut diff, changed) = if prepare {
+                        let (diff, prepared) = sp.prepare_file_rewrite(file_path, record)?;
                         let changed = prepared.is_some();
                         if let Some(prepared) = prepared {
                             prepared_rewrites.insert(file_path, prepared);
                         }
-                        Ok((diff, changed, json_changes))
-                    })()
-                } else if json {
-                    let mut changes =
-                        JsonChanges::new().context("Failed to buffer JSON changes")?;
-                    sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))
-                        .and_then(|(diff, changed)| {
-                            changes.finish()?;
-                            Ok((diff, changed, Some(changes)))
-                        })
-                } else {
-                    sp.preview_file_rewrite(file_path)
-                        .map(|(diff, changed)| (diff, changed, None))
-                };
-                preview.map(|(diff, changed, changes)| {
-                    if changed && quiet_rewrite {
-                        streaming_rewrites.insert(file_path);
+                        (diff, changed)
+                    } else {
+                        sp.visit_file_rewrite(file_path, record)?
+                    };
+                    if let Some(changes) = &mut json_changes {
+                        changes.finish()?;
                     }
-                    (diff, changes)
-                })
+                    diff.changes.extend(text_changes);
+                    Ok((diff, changed, json_changes))
+                })()
+            } else if quiet_read_preview {
+                (|| {
+                    let mut changes = JsonChanges::new()?;
+                    let (diff, _) =
+                        sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))?;
+                    changes.finish()?;
+                    Ok((diff, false, Some(changes)))
+                })()
             } else {
                 sp.process_streaming_forced(file_path)
-                    .map(|diff| (diff, None))
+                    .map(|diff| (diff, false, None))
             }
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
-            fp.process_file_with_context(file_path)
-                .map(|diff| (diff, None))
+            fp.process_file_with_context(file_path).map(|diff| {
+                let changed = can_rewrite && !diff.changes.is_empty();
+                (diff, changed, None)
+            })
         };
 
-        match diff {
-            Ok(diff) => diffs.push(diff),
+        match preview {
+            Ok((diff, changed, json_changes)) => {
+                if changed {
+                    files_to_apply.push(file_path.clone());
+                }
+                diffs.push((diff, json_changes));
+            }
             Err(error) => {
                 eprintln!("{}", format_processing_error(file_path, &error));
                 if json {
@@ -303,15 +301,7 @@ fn execute_command(
         }
     }
 
-    let has_changes = !quiet_read_preview
-        && (!streaming_rewrites.is_empty()
-            || diffs.iter().any(|(diff, _)| {
-                !(quiet_rewrite && diff.is_streaming)
-                    && diff
-                        .changes
-                        .iter()
-                        .any(|line| line.change_type != ChangeType::Unchanged)
-            }));
+    let has_changes = !files_to_apply.is_empty();
 
     if dry_run || !has_changes || interactive {
         if json {
@@ -324,14 +314,17 @@ fn execute_command(
                 );
             }
             for (diff, _) in &diffs {
-                let formatted = if show_selection_diff && diff.is_streaming {
-                    diff_formatter::DiffFormatter::format_file_changes(diff, context)
+                if (dry_run || interactive) && can_rewrite && !diff.changes.is_empty() {
+                    for line in &diff.printed_lines {
+                        println!("{line}");
+                    }
+                    print!("{}", DiffFormatter::format_file_changes(diff, context));
                 } else {
-                    diff_formatter::DiffFormatter::format_diff_with_context(
-                        diff, context, expression,
-                    )
-                };
-                print!("{formatted}");
+                    print!(
+                        "{}",
+                        DiffFormatter::format_diff_with_context(diff, context, expression)
+                    );
+                }
             }
         }
     }
@@ -342,18 +335,6 @@ fn execute_command(
         }
         return Ok(ExitCode::SUCCESS);
     }
-
-    let files_to_apply: Vec<_> = file_paths
-        .iter()
-        .filter(|path| {
-            if quiet_rewrite && streaming_files.contains(path) {
-                streaming_rewrites.remove(path)
-            } else {
-                can_modify_files || quiet_cycle && quiet_print
-            }
-        })
-        .cloned()
-        .collect();
 
     if interactive {
         let mut stdout = io::stdout();
@@ -367,11 +348,7 @@ fn execute_command(
         write!(
             prompt_output,
             "\nApply changes to {} file(s)? [y/N] ",
-            if quiet_rewrite {
-                files_to_apply.len()
-            } else {
-                file_paths.len()
-            }
+            files_to_apply.len()
         )?;
         prompt_output.flush()?;
         let mut input = String::new();
@@ -528,31 +505,19 @@ fn can_use_streaming(commands: &[Command]) -> bool {
     true
 }
 
-fn contains_explicit_print(commands: &[Command], substitutions_only: bool) -> bool {
+fn contains_explicit_print(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
-        Command::Print { .. } | Command::PrintFirstLine { .. } => !substitutions_only,
+        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
         Command::Substitution { flags, .. } => flags.print,
-        Command::Group { commands, .. } => contains_explicit_print(commands, substitutions_only),
+        Command::Group { commands, .. } => contains_explicit_print(commands),
         _ => false,
     })
 }
 
-fn contains_cycle_exit(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Delete { .. }
-        | Command::Change { .. }
-        | Command::Quit { .. }
-        | Command::Next { .. }
-        | Command::NextAppend { .. } => true,
-        Command::Group { commands, .. } => contains_cycle_exit(commands),
-        _ => false,
-    })
-}
-
-fn contains_streaming_quit(commands: &[Command]) -> bool {
+fn contains_quit(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
         Command::Quit { .. } => true,
-        Command::Group { commands, .. } => contains_streaming_quit(commands),
+        Command::Group { commands, .. } => contains_quit(commands),
         _ => false,
     })
 }

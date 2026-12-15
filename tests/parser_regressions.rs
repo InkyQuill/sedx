@@ -192,7 +192,10 @@ fn group_parser_ignores_literal_closing_brace_in_custom_delimiter_address() {
         .assert()
         .success()
         .stderr(predicate::str::is_empty())
-        .stdout(predicate::str::starts_with("x\na}b\na}b\n"));
+        .stdout(predicate::str::starts_with(format!(
+            "{}\nx\na}}b\na}}b\n",
+            path.display()
+        )));
     assert_eq!(common::read_file(&path), "x\na}b\na}b\n");
 }
 

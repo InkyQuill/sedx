@@ -816,3 +816,370 @@ fn interactive_file_edit_preserves_json_stdout_and_respects_confirmation() {
         }
     }
 }
+
+#[test]
+fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
+    struct Case {
+        script: &'static str,
+        quiet: bool,
+        original: &'static str,
+        neighbor: Option<&'static str>,
+        expected: &'static str,
+        text_change: Option<&'static str>,
+        prints: &'static [&'static str],
+    }
+
+    let cases = [
+        Case {
+            script: "s/z/X/",
+            quiet: true,
+            original: "aa\n",
+            neighbor: None,
+            expected: "",
+            text_change: Some("L1: - aa"),
+            prints: &[],
+        },
+        Case {
+            script: "s/z/X/p",
+            quiet: false,
+            original: "aa",
+            neighbor: None,
+            expected: "aa",
+            text_change: None,
+            prints: &[],
+        },
+        Case {
+            script: "s/a/X/",
+            quiet: false,
+            original: "a\n",
+            neighbor: Some("bb\r\n"),
+            expected: "X\n",
+            text_change: Some("L1: ~ X"),
+            prints: &[],
+        },
+        Case {
+            script: "s/a/X/",
+            quiet: false,
+            original: "a\n",
+            neighbor: Some(""),
+            expected: "X\n",
+            text_change: Some("L1: ~ X"),
+            prints: &[],
+        },
+        Case {
+            script: "s/a/X/p",
+            quiet: true,
+            original: "a\n",
+            neighbor: None,
+            expected: "X\n",
+            text_change: Some("L1: ~ X"),
+            prints: &["X"],
+        },
+        Case {
+            script: "s/a/aa/",
+            quiet: false,
+            original: "a\n",
+            neighbor: None,
+            expected: "aa\n",
+            text_change: Some("L1: ~ aa"),
+            prints: &[],
+        },
+        Case {
+            script: "s/a//p",
+            quiet: true,
+            original: "a\n",
+            neighbor: None,
+            expected: "\n",
+            text_change: Some("L1: ~ "),
+            prints: &[""],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: Some("L1: ~ a\r"),
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: Some("L1: ~ a\r"),
+            prints: &["a\r"],
+        },
+        Case {
+            script: r"s/a$/A\r/p",
+            quiet: true,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "A\r\n",
+            text_change: Some("L1: ~ A\r"),
+            prints: &["A\r"],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r",
+            neighbor: None,
+            expected: "a\r\r\n",
+            text_change: Some("L1: ~ a\r\r"),
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: None,
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\r\n",
+            neighbor: None,
+            expected: "a\r\n",
+            text_change: None,
+            prints: &["a\r"],
+        },
+        Case {
+            script: r"s/$/\r/",
+            quiet: false,
+            original: "a\r\nb\n",
+            neighbor: Some("c\r\n"),
+            expected: "a\r\nb\r\n",
+            text_change: Some("L2: ~ b\r"),
+            prints: &[],
+        },
+        Case {
+            script: r"s/$/\r/p",
+            quiet: true,
+            original: "a\r\nb\n",
+            neighbor: Some("c\r\n"),
+            expected: "a\r\nb\r\n",
+            text_change: Some("L2: ~ b\r"),
+            prints: &["a\r", "b\r"],
+        },
+    ];
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for context in ["--context=0", "--context=3", "--no-context"] {
+            for case in &cases {
+                for json in [true, false] {
+                    for (operation, answer, apply) in [
+                        ("--dry-run", "", false),
+                        ("--interactive", "n\n", false),
+                        ("--interactive", "y\n", true),
+                        ("--force", "", true),
+                    ] {
+                        let home = TempDir::new().unwrap();
+                        let dir = home.path();
+                        let input = write_file(dir, "input", case.original);
+                        let neighbor = case
+                            .neighbor
+                            .map(|bytes| write_file(dir, "neighbor", bytes));
+                        let mut command = sedx_isolated(dir);
+                        command
+                            .current_dir(dir)
+                            .args([mode, context, "--force", "--no-backup"]);
+                        if operation != "--force" {
+                            command.arg(operation);
+                        }
+                        command.args(json.then_some("--json"));
+                        command.args(case.quiet.then_some("-n"));
+                        command.args([case.script, "input", "./input"]);
+                        command.args(neighbor.as_ref());
+                        let result = command.write_stdin(answer).assert().success();
+                        let output = result.get_output();
+                        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+                        let changed = case.text_change.is_some();
+
+                        if json {
+                            let report: Value = serde_json::from_str(stdout).unwrap();
+                            let files = report["files"].as_array().unwrap();
+                            assert_eq!(files.len(), 1 + usize::from(neighbor.is_some()));
+                            assert_eq!(files[0]["is_streaming"], mode == "--streaming");
+                            assert_eq!(
+                                files[0]["summary"]["total"],
+                                usize::from(changed),
+                                "{mode} {context} {} {operation}",
+                                case.script
+                            );
+                            assert_eq!(files[0]["printed_lines"], serde_json::json!(case.prints));
+                            if let Some((line, content)) = case
+                                .text_change
+                                .and_then(|change| change.split_once(": ~ "))
+                            {
+                                let line: usize = line.strip_prefix('L').unwrap().parse().unwrap();
+                                let change = files[0]["changes"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|change| change["change_type"] == "modified")
+                                    .unwrap();
+                                assert_eq!(
+                                    change["line_number"], line,
+                                    "{mode} {context} {} {operation}: {stdout}",
+                                    case.script
+                                );
+                                assert_eq!(change["content"], content);
+                            }
+                            if neighbor.is_some() {
+                                assert_eq!(files[1]["summary"]["total"], 0);
+                            }
+                        } else {
+                            let path = input.canonicalize().unwrap();
+                            assert_eq!(
+                                stdout
+                                    .lines()
+                                    .filter(|line| *line == path.to_string_lossy())
+                                    .count(),
+                                1
+                            );
+                            if let Some(change) = case.text_change
+                                && (operation != "--force" || case.prints.is_empty())
+                            {
+                                assert!(stdout.contains(change), "{stdout}");
+                            }
+                            if case.original.contains("\r\nb\n") {
+                                assert!(!stdout.contains("L1: ~"), "{stdout}");
+                            }
+                            if case.prints == ["X"] {
+                                assert_eq!(stdout.lines().filter(|line| *line == "X").count(), 1);
+                            }
+                        }
+
+                        let prompt_output = if json {
+                            std::str::from_utf8(&output.stderr).unwrap()
+                        } else {
+                            stdout
+                        };
+                        assert_eq!(
+                            prompt_output.contains("Apply changes to"),
+                            changed && operation == "--interactive",
+                        );
+                        if changed && operation == "--interactive" {
+                            assert!(prompt_output.contains("Apply changes to 1 file(s)?"));
+                        }
+                        assert_eq!(
+                            std::fs::read(&input).unwrap(),
+                            if apply { case.expected } else { case.original }.as_bytes(),
+                            "{mode} {context} {} {operation}",
+                            case.script
+                        );
+                        if let Some(neighbor) = neighbor {
+                            assert_eq!(
+                                std::fs::read(neighbor).unwrap(),
+                                case.neighbor.unwrap().as_bytes()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn backup_contains_only_unique_changed_inputs() {
+    for mode in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        let dir = home.path();
+        let input = write_file(dir, "input", "a\n");
+        let neighbor = write_file(dir, "neighbor", "bb\r\n");
+        let backups = dir.join("backups");
+        sedx_isolated(dir)
+            .current_dir(dir)
+            .args([mode, "--json", "--backup-dir"])
+            .arg(&backups)
+            .args(["s/z/X/", "input", "./input", "neighbor"])
+            .assert()
+            .success();
+        assert!(!backups.exists());
+
+        sedx_isolated(dir)
+            .current_dir(dir)
+            .args([mode, "--json", "--backup-dir"])
+            .arg(&backups)
+            .args(["s/a/aa/", "input", "./input", "neighbor"])
+            .assert()
+            .success();
+
+        let entries: Vec<_> = std::fs::read_dir(backups).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let operation = entries.into_iter().next().unwrap().unwrap().path();
+        let metadata: Value =
+            serde_json::from_slice(&std::fs::read(operation.join("operation.json")).unwrap())
+                .unwrap();
+        let files = metadata["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0]["original_path"],
+            input.canonicalize().unwrap().to_string_lossy().as_ref()
+        );
+        assert_eq!(std::fs::read(input).unwrap(), b"aa\n");
+        assert_eq!(std::fs::read(neighbor).unwrap(), b"bb\r\n");
+    }
+}
+
+#[test]
+fn restored_crlf_is_neither_rewritten_nor_backed_up() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for quiet in [false, true] {
+            let home = TempDir::new().unwrap();
+            let dir = home.path();
+            let input = write_file(dir, "input", "a\n");
+            let neighbor = write_file(dir, "neighbor", "b\r\n");
+            let backups = dir.join("backups");
+            File::open(&neighbor)
+                .unwrap()
+                .set_times(
+                    FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+                )
+                .unwrap();
+            let modified = neighbor.metadata().unwrap().modified().unwrap();
+            let script = if quiet { r"s/$/\r/p" } else { r"s/$/\r/" };
+
+            for change_input in [false, true] {
+                let mut command = sedx_isolated(dir);
+                command
+                    .current_dir(dir)
+                    .args([mode, "--json", "--interactive", "--backup-dir"])
+                    .arg(&backups)
+                    .args(quiet.then_some("-n"))
+                    .arg(script)
+                    .args(change_input.then_some("input"))
+                    .arg("neighbor");
+                let result = command.write_stdin("y\n").assert().success();
+                let stderr = std::str::from_utf8(&result.get_output().stderr).unwrap();
+                assert_eq!(stderr.contains("Apply changes to"), change_input);
+                assert_eq!(stderr.contains("Apply changes to 1 file(s)?"), change_input);
+                assert_eq!(std::fs::read(&neighbor).unwrap(), b"b\r\n");
+                assert_eq!(neighbor.metadata().unwrap().modified().unwrap(), modified);
+                assert_eq!(backups.exists(), change_input);
+            }
+
+            let entries: Vec<_> = std::fs::read_dir(backups).unwrap().collect();
+            assert_eq!(entries.len(), 1);
+            let operation = entries.into_iter().next().unwrap().unwrap().path();
+            let metadata: Value =
+                serde_json::from_slice(&std::fs::read(operation.join("operation.json")).unwrap())
+                    .unwrap();
+            let files = metadata["files"].as_array().unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(
+                files[0]["original_path"],
+                input.canonicalize().unwrap().to_string_lossy().as_ref()
+            );
+            assert_eq!(std::fs::read(input).unwrap(), b"a\r\n");
+        }
+    }
+}

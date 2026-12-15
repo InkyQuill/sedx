@@ -338,17 +338,92 @@ fn range_edits_and_quiet_prints_match_across_files_and_stdin() {
                 .arg(&file)
                 .assert()
                 .success();
-            // In-memory print-only scripts report selections without editing the input.
-            let saved = if !streaming && matches!(action, Print) {
-                input
-            } else {
-                expected
-            };
             assert_eq!(
                 std::fs::read(file).unwrap(),
-                saved.as_bytes(),
+                expected.as_bytes(),
                 "{mode} {script}"
             );
+        }
+    }
+}
+
+#[test]
+fn hold_space_reads_preserve_file_bytes_and_print_snapshots() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    for (script, input, rewritten, prints) in [
+        ("s/a/X/p;g", "aa\n", "\n", &["Xa"][..]),
+        ("s/a/X/p;G", "aa\n", "Xa\n\n", &["Xa"][..]),
+        ("G;s/a/X/p", "aa\n", "Xa\n\n", &["Xa\n"][..]),
+        ("z;G", "aa\n", "\n\n", &[][..]),
+        ("h;z;G", "aa\n", "\naa\n", &[][..]),
+        ("z;g;p", "aa\n", "\n", &[""][..]),
+        ("z;G;p", "aa\n", "\n\n", &["\n"][..]),
+        ("h;z;g;p", "aa\n", "aa\n", &["aa"][..]),
+        ("h;z;G;p", "aa\n", "\naa\n", &["\naa"][..]),
+        ("h;s/a/b/;g;p", "aa\n", "aa\n", &["aa"][..]),
+        ("h;s/a/b/;G;p", "aa\n", "ba\naa\n", &["ba\naa"][..]),
+        (
+            "h;z;h;s/^/b/;p;g;p;G;p",
+            "aa\n",
+            "\n\n",
+            &["b", "", "\n"][..],
+        ),
+        ("x;G;p;x;g;p", "aa\n", "\naa\n", &["\naa", "\naa"][..]),
+        (
+            "1h;2g;3G;p",
+            "aa\nbb\ncc\n",
+            "aa\naa\ncc\naa\n",
+            &["aa", "aa", "cc\naa"][..],
+        ),
+        ("2g;2G;p", "aa\n", "aa\n", &["aa"][..]),
+        ("/wrong/{g;G};p", "aa\n", "aa\n", &["aa"][..]),
+    ] {
+        for script in [
+            script.to_owned(),
+            format!("{{ {script} }}"),
+            format!("1,3{{ {script} }}"),
+        ] {
+            for (mode, streaming) in [("--streaming", true), ("--no-streaming", false)] {
+                for quiet in [false, true] {
+                    let file = write_file(dir, "hold.txt", input);
+                    let quiet_flag = quiet.then_some("-n");
+                    let context = format!("{mode} {quiet_flag:?} {script}");
+                    for dry_run in [true, false] {
+                        let output = sedx_isolated(dir)
+                            .args([mode, "--json", "--force", "--no-backup"])
+                            .args(quiet_flag)
+                            .args(dry_run.then_some("--dry-run"))
+                            .arg(&script)
+                            .arg(&file)
+                            .assert()
+                            .success();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&output.get_output().stdout).unwrap();
+                        let report = &json["files"][0];
+                        assert_eq!(report["is_streaming"], streaming, "{context}");
+                        assert_eq!(
+                            report["printed_lines"],
+                            serde_json::json!(prints),
+                            "{context}"
+                        );
+                        let expected = if dry_run {
+                            input.to_owned()
+                        } else if quiet && prints.is_empty() {
+                            String::new()
+                        } else if quiet {
+                            format!("{}\n", prints.join("\n"))
+                        } else {
+                            rewritten.to_owned()
+                        };
+                        assert_eq!(
+                            std::fs::read(&file).unwrap(),
+                            expected.as_bytes(),
+                            "{context}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
