@@ -889,6 +889,26 @@ fn quiet_multiline_substitution_still_writes_append_output() {
     );
 }
 
+#[test]
+fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle() {
+    check_multiline_substitution_changes(
+        &[],
+        &[
+            r"s/a/X\nY/p;2a\Z",
+            r"{s/a/X\nY/p;2a\Z}",
+            r"1s/a/X\nY/p;n;2a\Z",
+        ],
+        "aaa\nbbb\n",
+        "X\nYaa\nbbb\nZ\n",
+        "X\nYaa",
+        serde_json::json!([
+            {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "aaa"},
+            {"line_number": 2, "change_type": "added", "content": "Yaa", "old_content": null},
+            {"line_number": 4, "change_type": "added", "content": "Z", "old_content": null},
+        ]),
+    );
+}
+
 fn check_multiline_substitution_changes(
     flags: &[&str],
     scripts: &[&str],
