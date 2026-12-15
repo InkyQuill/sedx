@@ -297,3 +297,169 @@ fn backup_restore_does_not_skip_an_unreadable_latest_archive() {
     assert_eq!(fs::read(unreadable.join("operation.json")).unwrap(), b"{");
     backup.restore();
 }
+
+#[cfg(unix)]
+#[test]
+fn rejects_links_before_edits_backups_or_script_output() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("real")).unwrap();
+    let target = write_file(&root, "real/file", "secret\n");
+    let input = write_file(&root, "input", "safe\n");
+    let links = [
+        ("dir", "real"),
+        ("link", "real/file"),
+        ("dangling", "missing"),
+    ];
+    for (name, dest) in links {
+        symlink(dest, root.join(name)).unwrap();
+    }
+    let reject = |args: &[&str]| {
+        sedx_isolated(&root)
+            .current_dir(&root)
+            .args(args)
+            .write_stdin("safe\n")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("symlink"))
+            .stdout("");
+        assert_eq!(fs::read(&target).unwrap(), b"secret\n");
+        assert_eq!(fs::read(&input).unwrap(), b"safe\n");
+        for (name, dest) in links {
+            assert_eq!(fs::read_link(root.join(name)).unwrap(), PathBuf::from(dest));
+        }
+        for name in ["real/new", "missing", "early", ".sedx/backups"] {
+            assert!(!root.join(name).exists(), "{name} created for {args:?}");
+        }
+    };
+    for path in ["link", "dir/file", "dir/../input", "dangling", "dir/new"] {
+        for mode in ["--streaming", "--no-streaming"] {
+            reject(&[mode, "s/.*/changed/", "input", path]);
+            reject(&[mode, "--no-backup", "--force", "s/.*/changed/", path]);
+            reject(&[mode, "--dry-run", "--json", "s/.*/changed/", path]);
+        }
+        for command in ["r", "R", "w", "W"] {
+            let expr = format!("{{ {{ {command} {path} }} }}");
+            reject(&[&expr, "input"]);
+            reject(&["--dry-run", "--json", &expr, "input"]);
+            reject(&[&format!("{command} {path}")]);
+        }
+    }
+    reject(&["w early;99{ { r link } }"]);
+}
+
+#[test]
+fn safe_parent_paths_and_dry_run_writes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    let input = write_file(&root, "input", "safe\n");
+    let out = write_file(&root, "out", "original\n");
+    sedx_isolated(&root)
+        .current_dir(&work)
+        .args(["--dry-run", "w ../out;W new", "../input"])
+        .assert()
+        .success();
+    sedx_isolated(&root)
+        .current_dir(&work)
+        .args(["--dry-run", "W ../out;w new"])
+        .write_stdin("line\n")
+        .assert()
+        .success()
+        .stdout("line\n");
+    assert_eq!(fs::read(&out).unwrap(), b"original\n");
+    assert!(!work.join("new").exists());
+    sedx_isolated(&root)
+        .current_dir(&work)
+        .args(["{ s/safe/ok/;w ../out }", "../input"])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&out).unwrap(), b"ok\n");
+    assert_eq!(fs::read(&input).unwrap(), b"ok\n");
+    sedx_isolated(&root)
+        .current_dir(&work)
+        .arg("r ../out")
+        .write_stdin("line\n")
+        .assert()
+        .success()
+        .stdout("line\nok\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn processors_reject_links_even_when_substituted_after_preview() {
+    use sedx::{FileProcessor, Parser, RegexFlavor, StreamProcessor};
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let input = write_file(&root, "input", "same bytes\n");
+    let target = write_file(&root, "target", "same bytes\n");
+    let commands = Parser::new(RegexFlavor::PCRE)
+        .parse("s/same/other/")
+        .unwrap();
+    let mut stream = StreamProcessor::new(commands.clone());
+    let mut memory = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
+    let (_, prepared) = stream.prepare_file_rewrite(&input, |_| Ok(())).unwrap();
+    fs::remove_file(&input).unwrap();
+    symlink(&target, &input).unwrap();
+
+    assert!(prepared.unwrap().apply(&input).is_err());
+    assert!(stream.process_streaming_forced(&input).is_err());
+    assert!(stream.prepare_file_rewrite(&input, |_| Ok(())).is_err());
+    assert!(memory.process_file_with_context(&input).is_err());
+    assert!(memory.apply_to_file(&input).is_err());
+    assert_eq!(fs::read_link(&input).unwrap(), target);
+    assert_eq!(fs::read(&target).unwrap(), b"same bytes\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmation_rechecks_the_whole_selection_before_backup() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    for mode in ["--streaming", "--no-streaming"] {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = write_file(&root, "first", "old\n");
+        let second = write_file(&root, "second", "old\n");
+        let target = write_file(&root, "target", "secret\n");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sedx"))
+            .env("SEDX_HOME", &root)
+            .current_dir(&root)
+            .args([
+                mode,
+                "--interactive",
+                "--json",
+                "s/old/new/",
+                "first",
+                "second",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut prompt = Vec::new();
+        stderr.read_until(b']', &mut prompt).unwrap();
+        assert!(String::from_utf8_lossy(&prompt).contains("[y/N]"));
+        fs::remove_file(&second).unwrap();
+        symlink(&target, &second).unwrap();
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let mut error = String::new();
+        stderr.read_to_string(&mut error).unwrap();
+        assert!(!output.status.success());
+        assert!(error.contains("symlink"), "{error}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+        assert_eq!(fs::read(&first).unwrap(), b"old\n");
+        assert_eq!(fs::read_link(&second).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"secret\n");
+        assert!(!root.join(".sedx/backups").exists());
+    }
+}

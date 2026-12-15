@@ -28,7 +28,7 @@ Use stdin for filters, extraction and pipelines. For example, `sedx -n '/ERROR/p
 
 Use `-B` for BRE, `-E` for ERE, or the default PCRE-style mode for new scripts. See the [migration guide](MIGRATION_GUIDE.md) for differences in grouping and replacements.
 
-Scripts using `w` or `W` have separate output files. The file-mode preview can write to those destinations, and input-file backups do not cover those outputs. Use scratch destinations when checking such a script. See the [command reference](SPECIFICATION.md#sed-commands).
+Scripts using `w` or `W` have separate output files. Use `--dry-run` to check paths without writing those outputs. An interactive preview can still write them before confirmation. Input-file backups do not cover them. Edits and script operands reject symbolic links, including linked directories. Use the actual path to a regular file. See the [file path rules](SPECIFICATION.md#file-paths).
 
 ## Backup System
 
