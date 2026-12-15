@@ -1,6 +1,7 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, matches_address,
+    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, diff_line_changes,
+    matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -252,8 +253,6 @@ impl FileProcessor {
     }
 
     fn generate_line_changes(&self, original: &[String], modified: &[String]) -> Vec<LineChange> {
-        use similar::{ChangeTag, TextDiff};
-
         let mut old_text = original.join("\n");
         if !old_text.is_empty() {
             old_text.push('\n');
@@ -262,64 +261,7 @@ impl FileProcessor {
         if !new_text.is_empty() {
             new_text.push('\n');
         }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut all_changes = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Added));
-                }
-                ChangeTag::Equal => {}
-            }
-        }
-
-        let mut changes = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for &(line_num, ref ct) in &all_changes {
-            if *ct == ChangeType::Deleted && !handled_deletes.contains(&line_num) {
-                if let Some(new_content) = insertions.get(&line_num) {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Modified,
-                        content: new_content.clone(),
-                        old_content: Some(deletions.get(&line_num).unwrap().clone()),
-                    });
-                    handled_deletes.insert(line_num);
-                    handled_inserts.insert(line_num);
-                } else {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Deleted,
-                        content: deletions.get(&line_num).unwrap().clone(),
-                        old_content: None,
-                    });
-                    handled_deletes.insert(line_num);
-                }
-            } else if *ct == ChangeType::Added && !handled_inserts.contains(&line_num) {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type: ChangeType::Added,
-                    content: insertions.get(&line_num).unwrap().clone(),
-                    old_content: None,
-                });
-                handled_inserts.insert(line_num);
-            }
-        }
-
-        changes
+        diff_line_changes(&old_text, &new_text)
     }
 
     fn generate_diff_lines(

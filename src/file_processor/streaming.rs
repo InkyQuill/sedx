@@ -2,7 +2,7 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, matches_address,
+    PatternRangeState, SubstitutionEngine, diff_line_changes, matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -819,6 +819,8 @@ impl StreamProcessor {
                                                     self.current_line = line_num;
                                                     self.current_is_last_line =
                                                         lines.peek().is_none();
+                                                    current_original_line.push('\n');
+                                                    current_original_line.push_str(&next_line);
                                                     processed_line.push('\n');
                                                     processed_line.push_str(&next_line);
                                                 }
@@ -1061,10 +1063,7 @@ impl StreamProcessor {
             };
 
             if let Some(text) = &append_text {
-                if !self.no_default_output {
-                    writeln!(writer, "{}", text)
-                        .with_context(|| "Failed to write appended line")?;
-                }
+                writeln!(writer, "{}", text).with_context(|| "Failed to write appended line")?;
                 if collect_changes {
                     changes.push(LineChange {
                         line_number: last_reported_line + 1,
@@ -1107,32 +1106,23 @@ impl StreamProcessor {
         line_changed: bool,
         has_append: bool,
     ) -> usize {
-        // A pattern space built by N already spans multiple input lines.
-        // For a single input line, the writer's terminator makes even an
-        // empty segment after a trailing newline an added line.
-        if let Some((first, rest)) = processed_line
-            .split_once('\n')
-            .filter(|_| !current_original_line.contains('\n'))
+        if processed_line != current_original_line
+            && (processed_line.contains('\n') || current_original_line.contains('\n'))
         {
+            // N advances the input address to the last line of the pattern space.
+            let first_line = line_num + 1 - current_original_line.split('\n').count();
+            let last_line = first_line + processed_line.split('\n').count() - 1;
             self.flush_buffer_to_changes(changes);
-            if first != current_original_line {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type: ChangeType::Modified,
-                    content: first.to_owned(),
-                    old_content: Some(current_original_line),
-                });
-            }
-            let mut last_line = line_num;
-            for content in rest.split('\n') {
-                last_line += 1;
-                changes.push(LineChange {
-                    line_number: last_line,
-                    change_type: ChangeType::Added,
-                    content: content.to_owned(),
-                    old_content: None,
-                });
-            }
+            // Compare the same physical lines that the writer emits, including
+            // an empty last line when the pattern space ends in a newline.
+            let old_text = current_original_line + "\n";
+            let new_text = processed_line + "\n";
+            changes.extend(diff_line_changes(&old_text, &new_text).into_iter().map(
+                |mut change| {
+                    change.line_number += first_line - 1;
+                    change
+                },
+            ));
             self.context_lines_to_read = self.context_size;
             return last_line;
         }
