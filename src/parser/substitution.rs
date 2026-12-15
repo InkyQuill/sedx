@@ -80,6 +80,12 @@ pub(super) fn check_substitution_tail(
     let sed = super::uses_sed_regex(parser);
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
+    if after_flags
+        .trim_start_matches([' ', '\t'])
+        .starts_with('\n')
+    {
+        return Ok(());
+    }
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
     let separator_error =
         || anyhow!("unexpected content after substitution command (expected ';')");

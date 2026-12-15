@@ -352,34 +352,19 @@ EXAMPLES:
     },
 }
 
-/// Read sed script from file and extract expressions
-/// Skips empty lines, comments, and shebang lines
-fn read_script_file(path: &str) -> Result<Vec<String>> {
-    use std::fs;
-
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read script file: {}", path))?;
-
-    let mut expressions = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        // Skip empty lines
-        if trimmed.is_empty() {
-            continue;
+fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> String {
+    let mut fragments = fragments.into_iter();
+    let mut script = fragments.next().unwrap_or_default();
+    for fragment in fragments {
+        let trailing_slashes = script.bytes().rev().take_while(|&b| b == b'\\').count();
+        script.push('\n');
+        if trailing_slashes % 2 == 0 {
+            // End SedX's inline text form, which can contain bare LF.
+            script.push(';');
         }
-
-        // Skip comments and shebang
-        if trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Add the expression
-        expressions.push(trimmed.to_string());
+        script.push_str(&fragment);
     }
-
-    Ok(expressions)
+    script
 }
 
 pub fn parse_args() -> Result<Args> {
@@ -410,36 +395,28 @@ pub fn parse_args() -> Result<Args> {
             let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
             // Combine expressions from script file (-f), -e flags, and/or positional argument
             let (expression, files) = if let Some(script_path) = &cli.script_file {
-                // When using -f flag, positional arguments are files, not expressions
-                // Read expressions from script file
-                let script_exprs = read_script_file(script_path)?;
-
-                // Combine script file expressions with -e flags
-                let mut all_exprs = script_exprs;
-
-                // Add -e expressions if provided
-                if !cli.expressions.is_empty() {
-                    all_exprs.extend(cli.expressions.clone());
-                }
-
-                if all_exprs.is_empty() {
+                let script = std::fs::read_to_string(script_path)
+                    .with_context(|| format!("Failed to read script file: {}", script_path))?;
+                if cli.expressions.is_empty()
+                    && script.lines().all(|line| {
+                        let line = line.trim();
+                        line.is_empty() || line.starts_with('#')
+                    })
+                {
                     anyhow::bail!(
                         "Script file '{}' is empty or contains no valid commands",
                         script_path
                     );
                 }
-
-                // Join with semicolons (sed syntax for multiple commands)
-                let expr = all_exprs.join("; ");
-                (expr, file_operands())
+                (
+                    join_script_fragments(std::iter::once(script).chain(cli.expressions.clone())),
+                    file_operands(),
+                )
             } else if !cli.expressions.is_empty() {
-                // -e flags were provided, combine them with semicolons
-                let exprs = cli.expressions.clone();
-
-                // Join with semicolons (sed syntax for multiple commands)
-                let expr = exprs.join("; ");
-
-                (expr, file_operands())
+                (
+                    join_script_fragments(cli.expressions.clone()),
+                    file_operands(),
+                )
             } else {
                 // No -e or -f flags, use positional expression
                 let expr = cli.expression

@@ -1982,3 +1982,199 @@ fn open_range_resets_between_file_operands() {
         assert_eq!(fs::read(dir.join("second")).unwrap(), b"outside\nX\n");
     }
 }
+
+#[test]
+fn addressed_side_reads_keep_raw_bytes_and_defer_read_line() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let cases = [
+        (&["-e", "0r side"][..], &b"S"[..], &b"S1\n2\n3\n"[..]),
+        (&["-e", "0r side"], b"S\r\nT\n", b"S\r\nT\n1\n2\n3\n"),
+        (&["-e", "1R side", "-e", "d"], b"A\nB", b"A\n"),
+        (&["-e", "1,3R side", "-e", "d"], b"A\r\nB", b"A\r\nB"),
+        (
+            &["-n", "-e", "1,2R side", "-e", "p"],
+            b"A\r\nB",
+            b"1\nA\r\n2\nB3\n",
+        ),
+        (
+            &["-e", "1,2R side", "-e", "1,2R side", "-e", "d"],
+            b"A\nB\n",
+            b"A\nB\n",
+        ),
+    ];
+    let input = b"1\n2\n3\n";
+    for (args, side, expected) in cases {
+        fs::write(dir.join("side"), side).unwrap();
+        for dialect in ["-B", "-E"] {
+            check_gnu_side_effect_script(dir, dialect, args, input, expected);
+            let script = [vec![dialect], args.to_vec()].concat();
+            assert_eq!(
+                contract_command_with_input(dir, &script, input).stdout,
+                expected,
+                "{script:?}"
+            );
+            for mode in ["--streaming", "--no-streaming"] {
+                fs::write(dir.join("input"), input).unwrap();
+                let command = [
+                    script.clone(),
+                    vec![mode, "--force", "--no-backup", "--json", "input"],
+                ]
+                .concat();
+                let output = contract_command(dir, &command);
+                let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(doc["files"][0]["is_streaming"], false);
+                if args.starts_with(&["-n"]) {
+                    assert_eq!(doc["files"][0]["printed_lines"], json!(["1", "2", "3"]));
+                }
+                assert_eq!(
+                    fs::read(dir.join("input")).unwrap(),
+                    expected,
+                    "{command:?}"
+                );
+                assert_eq!(fs::read(dir.join("side")).unwrap(), side);
+            }
+        }
+    }
+}
+
+#[test]
+fn ranged_side_writes_prepare_once_even_when_no_line_is_selected() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let side = dir.join("side");
+    let input = b"1\r\n2";
+    for dialect in ["-B", "-E"] {
+        for command in ["4,5w side", "4,5W side"] {
+            for mode in ["stdin", "--streaming", "--no-streaming"] {
+                for exists in [false, true] {
+                    if exists {
+                        fs::write(&side, b"KEEP").unwrap();
+                    }
+                    fs::write(dir.join("input"), input).unwrap();
+                    let mut args = vec![dialect, "-e", command];
+                    if mode != "stdin" {
+                        args.extend([mode, "--force", "--no-backup", "--json", "input"]);
+                    }
+                    let mut preview = args.clone();
+                    preview.push("--dry-run");
+                    contract_command_with_input(dir, &preview, input);
+                    assert_eq!(fs::read(&side).ok(), exists.then(|| b"KEEP".to_vec()));
+                    contract_command_with_input(dir, &args, input);
+                    assert_eq!(fs::read(&side).unwrap(), b"");
+                    assert_eq!(fs::read(dir.join("input")).unwrap(), input);
+                    fs::remove_file(&side).unwrap();
+                }
+            }
+        }
+
+        for mode in ["--streaming", "--no-streaming"] {
+            fs::write(dir.join("a"), input).unwrap();
+            fs::write(dir.join("b"), b"3\n4\n").unwrap();
+            contract_command(
+                dir,
+                &[
+                    dialect,
+                    mode,
+                    "--force",
+                    "--no-backup",
+                    "--json",
+                    "-e",
+                    "1,2w side",
+                    "-e",
+                    "1,2W side",
+                    "a",
+                    "b",
+                ],
+            );
+            assert_eq!(fs::read(&side).unwrap(), b"1\r\n1\r\n2\n2\n3\n3\n4\n4\n");
+        }
+        fs::remove_file(&side).unwrap();
+        let output = contract_command_with_input(
+            dir,
+            &[dialect, "-e", "1N", "-e", "1,2W side;d"],
+            b"1\r\n2",
+        );
+        assert_eq!(output.stdout, b"1\r\n2");
+        assert_eq!(fs::read(dir.join("side;d")).unwrap(), b"1\r\n");
+    }
+}
+
+#[test]
+fn ranged_append_and_insert_stop_at_a_script_line_boundary() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"1\n2\n3\n";
+    for (script, next, expected) in [
+        (r"1,2a\X;d", None, b"1\nX;d\n2\nX;d\n3\n".as_slice()),
+        (r"1,2i\X;d", None, b"X;d\n1\nX;d\n2\n3\n".as_slice()),
+        (r"1,2a\X;}", Some("3d"), b"1\nX;}\n2\nX;}\n".as_slice()),
+        ("1,2a\\", Some("X;d"), b"1\nX;d\n2\nX;d\n3\n".as_slice()),
+        (
+            "1,2{\n1,2i\\\nX;}\n}\n3d",
+            None,
+            b"X;}\n1\nX;}\n2\n".as_slice(),
+        ),
+        ("1,2a\\X\\\nY\n3d", None, b"1\nX\nY\n2\nX\nY\n".as_slice()),
+    ] {
+        for dialect in ["-B", "-E"] {
+            let mut args = vec![dialect, "-e", script];
+            if let Some(next) = next {
+                args.extend(["-e", next]);
+            }
+            check_gnu_side_effect_script(dir, dialect, &args[1..], input, expected);
+            assert_eq!(
+                contract_command_with_input(dir, &args, input).stdout,
+                expected,
+                "{args:?}"
+            );
+            for mode in ["--streaming", "--no-streaming"] {
+                fs::write(dir.join("input"), input).unwrap();
+                let command = [
+                    args.clone(),
+                    vec![mode, "--force", "--no-backup", "--json", "input"],
+                ]
+                .concat();
+                let output = contract_command(dir, &command);
+                let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let additions: Vec<_> = doc["files"][0]["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|change| change["change_type"] == "added")
+                    .map(|change| change["content"].as_str().unwrap())
+                    .collect();
+                let text: Vec<_> = std::str::from_utf8(expected)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| matches!(line.chars().next(), Some('X' | 'Y')))
+                    .collect();
+                assert_eq!(additions, text, "{command:?}");
+                assert_eq!(
+                    fs::read(dir.join("input")).unwrap(),
+                    expected,
+                    "{command:?}"
+                );
+            }
+        }
+    }
+}
+
+fn check_gnu_side_effect_script(
+    dir: &Path,
+    dialect: &str,
+    args: &[&str],
+    input: &[u8],
+    expected: &[u8],
+) {
+    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_none() {
+        return;
+    }
+    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let mut command = Command::new(program);
+    command.args((dialect == "-E").then_some("-E")).args(args);
+    let output = run(&mut command, dir, "C", input).unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    assert_eq!(output.stdout, expected, "{args:?}");
+}

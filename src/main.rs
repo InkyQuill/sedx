@@ -211,6 +211,7 @@ fn execute_command(
     let config_streaming = config.processing.streaming.unwrap_or(false);
 
     let previous_regex = PreviousRegex::default();
+    let write_outputs = file_processor::in_memory::WriteOutputs::default();
     for file_path in &file_paths {
         let metadata = match fs::metadata(file_path) {
             Ok(metadata) => metadata,
@@ -260,6 +261,7 @@ fn execute_command(
                         regex_flavor,
                     );
                     fp.set_previous_regex(previous_regex.clone());
+                    fp.set_write_outputs(write_outputs.clone());
                     fp.set_no_default_output(quiet);
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
@@ -338,6 +340,7 @@ fn execute_command(
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_previous_regex(previous_regex.clone());
+            fp.set_write_outputs(write_outputs.clone());
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
             fp.preview_file_rewrite(file_path, None, preview_selection)

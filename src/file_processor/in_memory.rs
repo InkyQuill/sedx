@@ -8,9 +8,10 @@ use crate::file_processor::common::{
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
-use std::collections::HashMap;
-use std::io::{BufWriter, Read, Write};
+use std::collections::{HashMap, hash_map::Entry};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// Iterator for input lines with lookahead support
 /// Required for n and N commands that need to read ahead
@@ -123,7 +124,7 @@ pub struct CycleState {
     pub inserted_before: Vec<String>,
 
     /// Text to be appended AFTER the pattern space (a, r commands)
-    pub appended_after: Vec<String>,
+    appended_after: Vec<(String, CycleOutput)>,
 
     /// Current filename (for F command)
     pub current_filename: String,
@@ -182,6 +183,7 @@ impl CycleState {
 enum CycleOutput {
     Default(bool, usize, usize),
     Insert,
+    RawInsert,
     Change { report_source: bool },
     Print(bool),
     LineNumber,
@@ -233,7 +235,7 @@ fn record_selected_patterns(
             if matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber) {
                 continue;
             }
-            let count = line.split('\n').count();
+            let count = output_line_count(line, *kind);
             if let CycleOutput::Print(_) = *kind {
                 prefixes.push(SelectedPrefix {
                     output_start: output,
@@ -348,8 +350,7 @@ pub struct FileProcessor {
     // Phase 5: Flow control support
     // Phase 5: File I/O support
     dry_run: bool,
-    write_handles: HashMap<String, BufWriter<std::fs::File>>, // File handles for w/W commands
-    read_positions: HashMap<String, usize>, // Current line position for R command (filename -> line_index)
+    write_outputs: WriteOutputs,
     // Substitution engine for centralized escape processing
     sub_engine: SubstitutionEngine,
 }
@@ -371,20 +372,72 @@ fn preserve_file_ending(original: &str, output: &mut String, quit_added_lf: bool
     }
 }
 
-fn render_records(records: &[Record<String>]) -> Result<String> {
+fn render_records(records: &[Emission]) -> Result<String> {
     let mut bytes = Vec::new();
     let mut pending_lf = false;
     for record in records {
-        write_record(
-            &mut bytes,
-            &mut pending_lf,
-            Record {
-                text: record.text.as_bytes(),
-                terminated: record.terminated,
-            },
-        )?;
+        match record {
+            Emission::Line(record) => write_record(
+                &mut bytes,
+                &mut pending_lf,
+                Record {
+                    text: record.text.as_bytes(),
+                    terminated: record.terminated,
+                },
+            )?,
+            Emission::Raw(text) => {
+                if std::mem::take(&mut pending_lf) {
+                    bytes.push(b'\n');
+                }
+                bytes.extend_from_slice(text.as_bytes());
+            }
+        }
     }
     Ok(String::from_utf8(bytes)?)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WriteOutputs(Arc<Mutex<HashMap<String, WriteOutput>>>);
+
+struct WriteOutput {
+    writer: BufWriter<std::fs::File>,
+    pending_lf: bool,
+}
+
+enum Emission {
+    Line(Record<String>),
+    Raw(String),
+}
+
+impl Emission {
+    fn line_count(&self) -> usize {
+        match self {
+            Self::Line(record) => output_line_count(&record.text, CycleOutput::Insert),
+            Self::Raw(text) => output_line_count(text, CycleOutput::RawInsert),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::Line(record) => record.text,
+            Self::Raw(text) => text,
+        }
+    }
+}
+
+fn flush_appends(state: &mut CycleState, kinds: &mut Vec<CycleOutput>) {
+    for (text, kind) in state.appended_after.drain(..) {
+        state.output_lines.push(text);
+        kinds.push(kind);
+    }
+}
+
+fn output_line_count(text: &str, kind: CycleOutput) -> usize {
+    if matches!(kind, CycleOutput::RawInsert) {
+        text.split_inclusive('\n').count()
+    } else {
+        text.split('\n').count()
+    }
 }
 
 type RewriteBytes = (Vec<u8>, Vec<u8>);
@@ -416,8 +469,7 @@ impl FileProcessor {
             hold_terminated: true,
             no_default_output: false,
             dry_run: false,
-            write_handles: HashMap::new(),
-            read_positions: HashMap::new(),
+            write_outputs: WriteOutputs::default(),
             sub_engine: SubstitutionEngine::new(regex_flavor),
         }
     }
@@ -425,6 +477,11 @@ impl FileProcessor {
     /// Share regex history with the other inputs in this script execution.
     pub fn set_previous_regex(&mut self, previous: PreviousRegex) {
         self.sub_engine.set_previous_regex(previous);
+    }
+
+    #[allow(dead_code, reason = "shares CLI write outputs across file operands")]
+    pub(crate) fn set_write_outputs(&mut self, outputs: WriteOutputs) {
+        self.write_outputs = outputs;
     }
 
     fn read_input(&self, mut reader: impl Read) -> Result<String> {
@@ -557,7 +614,7 @@ impl FileProcessor {
         self.apply_cycles(LineIterator::new(lines), None, None)?
             .0
             .into_iter()
-            .map(|record| Ok(String::from_utf8(self.output_bytes(record.text))?))
+            .map(|record| Ok(String::from_utf8(self.output_bytes(record.text()))?))
             .collect()
     }
 
@@ -579,7 +636,7 @@ impl FileProcessor {
         content: &str,
         filename: Option<&str>,
         edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<(Vec<Record<String>>, FileEffects)> {
+    ) -> Result<(Vec<Emission>, FileEffects)> {
         let (lines, endings) = content
             .split_inclusive('\n')
             .map(Record::from_source)
@@ -601,13 +658,31 @@ impl FileProcessor {
         lines: LineIterator,
         filename: Option<&str>,
         mut edits: Option<&mut Vec<PatternEdit>>,
-    ) -> Result<(Vec<Record<String>>, FileEffects)> {
+    ) -> Result<(Vec<Emission>, FileEffects)> {
         path_policy::validate_script(&self.commands)?;
         self.sub_engine.reset_search();
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
+        if !self.dry_run {
+            let mut outputs = self.write_outputs.0.lock().expect("script outputs lock");
+            for (cmd, _) in &entries {
+                if let Command::WriteFile { filename, .. }
+                | Command::WriteFirstLine { filename, .. } = cmd
+                    && let Entry::Vacant(entry) = outputs.entry(filename.clone())
+                {
+                    entry.insert(WriteOutput {
+                        writer: BufWriter::new(path_policy::open_output(
+                            Path::new(filename),
+                            true,
+                        )?),
+                        pending_lf: false,
+                    });
+                }
+            }
+        }
+        let mut readers = HashMap::new();
         let mut states = vec![RangeState::default(); entries.len()];
         let labels: HashMap<_, _> = entries
             .iter()
@@ -684,6 +759,26 @@ impl FileProcessor {
                     {
                         branch_to(label.as_deref(), &labels, entries.len())?
                     }
+                    Command::ReadLine { filename, .. } => {
+                        let reader = match readers.entry(filename.as_str()) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let path = Path::new(filename);
+                                let reader = path_policy::validate_operand(path)?
+                                    .map(|_| path_policy::open_input(path).map(BufReader::new))
+                                    .transpose()?;
+                                entry.insert(reader)
+                            }
+                        };
+                        if let Some(reader) = reader {
+                            let mut bytes = Vec::new();
+                            if reader.read_until(b'\n', &mut bytes)? != 0 {
+                                let text = self.read_input(bytes.as_slice())?;
+                                state.appended_after.push((text, CycleOutput::RawInsert));
+                            }
+                        }
+                        CycleResult::Continue
+                    }
                     _ => self.apply_command_to_cycle(
                         cmd,
                         &mut state,
@@ -739,7 +834,7 @@ impl FileProcessor {
                 .iter()
                 .zip(&output_kinds)
                 .filter(|(_, kind)| self.writes_cycle_output(**kind, include_prints_in_output))
-                .map(|(line, _)| line.split('\n').count())
+                .map(|(line, kind)| output_line_count(line, *kind))
                 .sum::<usize>();
             let replacement_lines = if replaces_pattern {
                 state
@@ -757,7 +852,7 @@ impl FileProcessor {
                 for (index, (line, kind)) in
                     state.output_lines.iter().zip(&output_kinds).enumerate()
                 {
-                    let count = line.split('\n').count();
+                    let count = output_line_count(line, *kind);
                     if let CycleOutput::Default(_, start, end) = *kind {
                         edits.push(PatternEdit {
                             input: start..end,
@@ -770,7 +865,7 @@ impl FileProcessor {
                             }]),
                         });
                         input = end;
-                    } else if matches!(kind, CycleOutput::Insert)
+                    } else if matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert)
                         && (!ranges.discards_pattern || index < ranges.output_start)
                     {
                         // The discard edit already includes insertions emitted
@@ -785,7 +880,7 @@ impl FileProcessor {
             ranges.effects.edited |= !state.appended_after.is_empty()
                 || output_kinds
                     .iter()
-                    .any(|kind| matches!(kind, CycleOutput::Insert))
+                    .any(|kind| matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert))
                 || (state.deleted && !quit)
                 || (!state.deleted && pattern_changed(&state, ranges.pattern_start));
             ranges.effects.selected |= output_kinds
@@ -808,15 +903,15 @@ impl FileProcessor {
                     if edits.is_some() {
                         default_origins = Some(state.pattern_origins.sources(&state.pattern_space));
                     }
-                    full_output.push(Record {
+                    full_output.push(Emission::Line(Record {
                         text: std::mem::take(&mut state.pattern_space),
                         terminated: state.pattern_terminated,
-                    });
+                    }));
                 } else if filename.is_some() {
-                    suppressed_lines.push(Record {
+                    suppressed_lines.push(Emission::Line(Record {
                         text: std::mem::take(&mut state.pattern_space),
                         terminated: state.pattern_terminated,
-                    });
+                    }));
                 }
             }
 
@@ -837,13 +932,11 @@ impl FileProcessor {
                 let pattern_output_end = output_count
                     + full_output[cycle_output_start..]
                         .iter()
-                        .map(|line| line.text.split('\n').count())
+                        .map(Emission::line_count)
                         .sum::<usize>();
                 if let Some(sources) = default_origins {
                     let end = pattern_output_end;
-                    let count = full_output
-                        .last()
-                        .map_or(0, |record| record.text.split('\n').count());
+                    let count = full_output.last().map_or(0, Emission::line_count);
                     edits.push(PatternEdit {
                         input: ranges.pattern_start..state.line_num,
                         output: end - count..end,
@@ -869,7 +962,7 @@ impl FileProcessor {
                     + state
                         .appended_after
                         .iter()
-                        .map(|line| line.split('\n').count())
+                        .map(|(text, kind)| output_line_count(text, *kind))
                         .sum::<usize>();
                 if output_count != pattern_output_end {
                     edits.push(PatternEdit::insertion(
@@ -888,13 +981,19 @@ impl FileProcessor {
                 }
             }
 
-            full_output.extend(state.appended_after.drain(..).map(|text| Record {
-                text,
-                terminated: true,
+            full_output.extend(state.appended_after.drain(..).map(|(text, kind)| {
+                if matches!(kind, CycleOutput::RawInsert) {
+                    Emission::Raw(text)
+                } else {
+                    Emission::Line(Record {
+                        text,
+                        terminated: true,
+                    })
+                }
             }));
             if quit {
                 if ranges.flush_on_quit
-                    && let Some(last) = full_output.last_mut()
+                    && let Some(Emission::Line(last)) = full_output.last_mut()
                 {
                     ranges.effects.quit_added_lf = !last.terminated;
                     last.terminated = true;
@@ -911,7 +1010,10 @@ impl FileProcessor {
             && full_output.is_empty()
             && suppressed_lines
                 .iter()
-                .map(|record| &record.text)
+                .filter_map(|record| match record {
+                    Emission::Line(line) => Some(&line.text),
+                    Emission::Raw(_) => None,
+                })
                 .eq(&state.line_iter.lines)
         {
             if let Some(edits) = edits {
@@ -919,13 +1021,25 @@ impl FileProcessor {
             }
             return Ok((suppressed_lines, ranges.effects));
         }
+        // An unterminated raw payload can share a physical line with the
+        // next emission. Recompute the diff from bytes in that case.
+        if full_output
+            .iter()
+            .any(|event| matches!(event, Emission::Raw(text) if !text.ends_with('\n')))
+            && let Some(edits) = edits
+        {
+            edits.clear();
+        }
         Ok((full_output, ranges.effects))
     }
 
     fn writes_cycle_output(&self, kind: CycleOutput, stdin: bool) -> bool {
         matches!(
             kind,
-            CycleOutput::Default(..) | CycleOutput::Insert | CycleOutput::Change { .. }
+            CycleOutput::Default(..)
+                | CycleOutput::Insert
+                | CycleOutput::RawInsert
+                | CycleOutput::Change { .. }
         ) || stdin
             || matches!(kind, CycleOutput::Print(..)) && self.no_default_output
     }
@@ -934,7 +1048,7 @@ impl FileProcessor {
         &mut self,
         state: &mut CycleState,
         output_kinds: &mut Vec<CycleOutput>,
-        full_output: &mut Vec<Record<String>>,
+        full_output: &mut Vec<Emission>,
         stdin: bool,
     ) -> bool {
         let mut reported_filename = false;
@@ -944,15 +1058,16 @@ impl FileProcessor {
                 _ => true,
             };
             match kind {
+                CycleOutput::RawInsert => full_output.push(Emission::Raw(text)),
                 CycleOutput::Default(..) | CycleOutput::Insert | CycleOutput::Change { .. } => {
-                    full_output.push(Record { text, terminated })
+                    full_output.push(Emission::Line(Record { text, terminated }))
                 }
                 _ => {
                     if self.writes_cycle_output(kind, stdin) {
-                        full_output.push(Record {
+                        full_output.push(Emission::Line(Record {
                             text: text.clone(),
                             terminated,
-                        });
+                        }));
                     }
                     reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
                     self.printed_lines
@@ -999,7 +1114,9 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::Append { text, .. } => {
-                state.appended_after.push(text.clone());
+                state
+                    .appended_after
+                    .push((text.clone(), CycleOutput::Insert));
                 Ok(CycleResult::Continue)
             }
             Command::Change { text, .. } => {
@@ -1070,49 +1187,51 @@ impl FileProcessor {
                 if self.dry_run {
                     return Ok(CycleResult::Continue);
                 }
-                let text = if matches!(cmd, Command::WriteFirstLine { .. }) {
-                    state.pattern_space.lines().next().unwrap_or("")
-                } else {
-                    &state.pattern_space
+                let pattern = Record {
+                    text: state.pattern_space.as_str(),
+                    terminated: state.pattern_terminated,
                 };
-                let writer = match self.write_handles.entry(filename.clone()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                        BufWriter::new(path_policy::open_output(Path::new(filename), true)?),
-                    ),
-                };
-                if self.sub_engine.byte_mode() {
-                    writer.write_all(&sed_regex::bytes(text))?;
-                    writer.write_all(b"\n")?;
+                let record = if matches!(cmd, Command::WriteFirstLine { .. }) {
+                    pattern.first()
                 } else {
-                    writeln!(writer, "{text}")?;
-                }
-                writer.flush()?;
+                    pattern
+                };
+                let bytes;
+                let text = if self.sub_engine.byte_mode() {
+                    bytes = sed_regex::bytes(record.text);
+                    &bytes
+                } else {
+                    record.text.as_bytes()
+                };
+                let mut outputs = self.write_outputs.0.lock().expect("script outputs lock");
+                let output = outputs.get_mut(filename).expect("prepared script output");
+                write_record(
+                    &mut output.writer,
+                    &mut output.pending_lf,
+                    Record {
+                        text,
+                        terminated: record.terminated,
+                    },
+                )?;
+                output.writer.flush()?;
                 Ok(CycleResult::Continue)
             }
             Command::ReadFile { filename, range } => {
-                let content = self.read_input(path_policy::open_input(Path::new(filename))?)?;
-                for line in content.lines() {
-                    if matches!(range, Some(Address::FirstLine)) {
-                        output_kinds.push(CycleOutput::Insert);
-                        state.output_lines.push(line.to_owned());
-                    } else {
-                        state.appended_after.push(line.to_owned());
+                let path = Path::new(filename);
+                if path_policy::validate_operand(path)?.is_some() {
+                    let content = self.read_input(path_policy::open_input(path)?)?;
+                    if !content.is_empty() {
+                        if matches!(range, Some(Address::FirstLine)) {
+                            output_kinds.push(CycleOutput::RawInsert);
+                            state.output_lines.push(content);
+                        } else {
+                            state.appended_after.push((content, CycleOutput::RawInsert));
+                        }
                     }
                 }
                 Ok(CycleResult::Continue)
             }
-            Command::ReadLine { filename, .. } => {
-                let content = self.read_input(path_policy::open_input(Path::new(filename))?)?;
-                let pos = self.read_positions.entry(filename.clone()).or_insert(0);
-                let lines: Vec<&str> = content.lines().collect();
-                if let Some(line) = lines.get(*pos) {
-                    state.pattern_space.push('\n');
-                    state.pattern_space.push_str(line);
-                    *pos += 1;
-                }
-                Ok(CycleResult::Continue)
-            }
+            Command::ReadLine { .. } => unreachable!("read cursor belongs to the command visit"),
             Command::PrintLineNumber { .. } => {
                 output_kinds.push(CycleOutput::LineNumber);
                 state.output_lines.push(state.line_num.to_string());
@@ -1146,9 +1265,8 @@ impl FileProcessor {
             ));
             state.emit_pattern(false);
         }
-        output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
         let pattern_end = state.output_lines.len();
-        state.output_lines.append(&mut state.appended_after);
+        flush_appends(state, output_kinds);
         if let Some(next) = state.line_iter.read_next() {
             if self.no_default_output {
                 ranges.completed_patterns.push((
@@ -1178,8 +1296,7 @@ impl FileProcessor {
     ) -> Result<CycleResult> {
         ranges.effects.input_read = true;
         if let Some(next) = state.line_iter.read_next() {
-            output_kinds.extend(state.appended_after.iter().map(|_| CycleOutput::Insert));
-            state.output_lines.append(&mut state.appended_after);
+            flush_appends(state, output_kinds);
             state.pattern_space.push('\n');
             state
                 .pattern_origins

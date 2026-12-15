@@ -163,6 +163,10 @@ fn parse_commands<'a>(
             }
             return Ok((commands, input));
         }
+        if input.starts_with('#') {
+            input = input.split_once('\n').map_or("", |(_, rest)| rest);
+            continue;
+        }
         if let Some(rest) = input.strip_prefix('}') {
             if depth == 0 {
                 bail!("unexpected closing '}}'");
@@ -170,7 +174,8 @@ fn parse_commands<'a>(
             return Ok((commands, rest));
         }
 
-        let (pos, _) = address::scan_prefix_with_modifiers(input, sed, parser.is_some() && !sed)?;
+        let (pos, comma) =
+            address::scan_prefix_with_modifiers(input, sed, parser.is_some() && !sed)?;
         let ch = input[pos..]
             .chars()
             .next()
@@ -178,14 +183,50 @@ fn parse_commands<'a>(
         if ch == '{' {
             let (command, rest) =
                 group::parse_group_at(input, pos, depth, check_brace_ambiguity, parser)?;
-            input = rest.trim_start();
-            if !input.is_empty() && !input.starts_with([';', '}']) {
+            input = rest.trim_start_matches([' ', '\t']);
+            if !input.is_empty() && !input.starts_with([';', '}', '\n']) {
                 bail!("unexpected trailing content after group command: {input} (expected ';')");
             }
             commands.push(command);
         } else {
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
+            if comma.is_some() && matches!(ch, 'a' | 'i') {
+                let args = args.trim_start_matches([' ', '\t']);
+                if args.is_empty() || args.starts_with('\n') {
+                    bail!("missing text for '{ch}' command");
+                }
+                let text = if let Some(text) = args.strip_prefix('\\') {
+                    text.strip_prefix('\n').unwrap_or(text)
+                } else {
+                    args
+                };
+                let end = find_unescaped(text, |ch| ch == '\n').unwrap_or(text.len());
+                let address = address::parse_address_field(&input[..pos], sed, false)?
+                    .expect("address prefix contains a comma");
+                let text_arg = text[..end].replace("\\\n", "\n");
+                let command = if ch == 'a' {
+                    Command::Append {
+                        text: text_arg,
+                        address,
+                    }
+                } else {
+                    Command::Insert {
+                        text: text_arg,
+                        address,
+                    }
+                };
+                commands.push(command);
+                input = &text[end..];
+                continue;
+            }
+            if comma.is_some() && matches!(ch, 'r' | 'R' | 'w' | 'W') {
+                // GNU treats semicolons and braces in these filenames as data.
+                let end = args_start + args.find('\n').unwrap_or(args.len());
+                commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
+                input = &input[end..];
+                continue;
+            }
             let trailing = match ch {
                 's' => {
                     let tail = substitution::substitution_fields(args, sed)?.2;
@@ -204,6 +245,7 @@ fn parse_commands<'a>(
                 ch,
                 'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
             );
+            let command_char = ch;
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
@@ -212,6 +254,7 @@ fn parse_commands<'a>(
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
                     ';' => return argument_depth == 0,
+                    '\n' if !matches!(command_char, 'i' | 'a' | 'c') => return true,
                     _ => {}
                 }
                 false
@@ -233,8 +276,8 @@ fn closes_enclosing_groups(mut rest: &str, depth: usize, parser: Option<&Parser>
         let Ok((_, remaining)) = parse_commands(rest, level, false, parser) else {
             return false;
         };
-        rest = remaining.trim_start();
-        if !rest.is_empty() && !rest.starts_with([';', '}']) {
+        rest = remaining.trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with([';', '}', '\n']) {
             return false;
         }
     }
