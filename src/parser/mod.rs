@@ -136,7 +136,7 @@ fn parse_commands(mut input: &str, depth: usize) -> Result<(Vec<Command>, &str)>
             let trailing = match ch {
                 's' => {
                     let tail = substitution::substitution_fields(args)?.2;
-                    substitution::check_substitution_tail(tail)?;
+                    substitution::check_substitution_tail(tail, depth != 0)?;
                     tail
                 }
                 'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),

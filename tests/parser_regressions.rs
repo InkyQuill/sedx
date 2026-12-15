@@ -636,22 +636,31 @@ fn substitution_requires_a_separator_before_the_next_command() {
 #[test]
 fn legacy_substitution_suffix_stops_at_the_command_boundary() {
     let home = TempDir::new().unwrap();
-    for (script, expected) in [
-        ("s/foo/bar/sg;s/g/g/", "bar\n"),
-        ("{s/foo/bar/sg;s/g/g/}", "bar\n"),
-        ("{s/foo/bar/sg};s/g/g/", "bar\n"),
-        ("{{s/foo/bar/sg;s/bar/egg/}}", "egg\n"),
+    for (script, input, expected) in [
+        ("s/foo/bar/sg;s/g/g/", "foo\n", "bar\n"),
+        ("{s/foo/bar/sg;s/g/g/}", "foo\n", "bar\n"),
+        ("{s/foo/bar/sg};s/g/g/", "foo\n", "bar\n"),
+        ("{{s/foo/bar/sg;s/bar/egg/}}", "foo\n", "egg\n"),
+        ("{s/foo/bar/2s}", "foo foo\n", "foo bar\n"),
+        ("{{{s/foo/bar/2s}}}", "foo foo\n", "foo bar\n"),
+        ("{{{s/foo/bar/2s;}}}", "foo foo\n", "foo bar\n"),
+        ("{{{s/foo/bar/2s} ;s/bar/baz/} }", "foo foo\n", "foo baz\n"),
+        (
+            "{s/foo/bar/2s};{s}bar}baz}};{s/baz/qux/}",
+            "foo foo\n",
+            "foo qux\n",
+        ),
     ] {
         common::sedx_isolated(home.path())
             .args(["-e", script])
-            .write_stdin("foo\n")
+            .write_stdin(input)
             .assert()
             .success()
             .stdout(expected)
             .stderr(predicate::str::is_empty());
 
         for mode in ["--streaming", "--no-streaming"] {
-            let path = common::write_file(home.path(), "input.txt", "foo\n");
+            let path = common::write_file(home.path(), "input.txt", input);
             common::sedx_isolated(home.path())
                 .args([mode, "-e", script])
                 .arg(&path)

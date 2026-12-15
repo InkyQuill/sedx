@@ -27,7 +27,7 @@ pub fn parse_substitution(cmd: &str) -> Result<Command> {
         .filter(|&(_, ch)| ch == 's')
         .ok_or_else(|| anyhow!("Substitution command missing 's'"))?;
     let (_, fields) = super::split_at_command(cmd, pos, 's')?;
-    check_substitution_tail(substitution_fields(fields)?.2)?;
+    check_substitution_tail(substitution_fields(fields)?.2, false)?;
     parse_substitution_at(cmd, pos)
 }
 
@@ -37,7 +37,7 @@ fn is_substitution_flag(ch: char) -> bool {
 
 // Inspect the whole tail before splitting. An adjacent address or substitution
 // can use a semicolon or closing brace within its fields.
-pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
+pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> {
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
@@ -51,6 +51,14 @@ pub(super) fn check_substitution_tail(tail: &str) -> Result<()> {
             // A digit alone can be a match number.
             let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
+                if in_group && delimiter == '}' {
+                    let rest = fields[1..].trim_start();
+                    // A legacy suffix may end the group. In that case the
+                    // remainder must start with a command or group boundary.
+                    if rest.is_empty() || rest.starts_with([';', '}']) {
+                        return false;
+                    }
+                }
                 if matches!(delimiter, ';' | '}') {
                     // A boundary character can itself open a substitution.
                     return substitution_fields(fields).is_ok();

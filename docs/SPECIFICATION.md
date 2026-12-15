@@ -55,7 +55,7 @@ Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the nex
 
 Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
 
-For compatibility, the legacy suffix `sg` is accepted before a command or group boundary. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions.
+For compatibility, legacy suffixes such as `sg` and `2s` are accepted before a command or group boundary. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
