@@ -49,7 +49,9 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 
-On stdin and with `--no-streaming`, a regex range includes its opening line and the next line that matches the closing regex, along with every selected line in between. For example, `/MARK/,/MARK/p` includes the lines between two occurrences of `MARK`. When the second line number precedes the first, as in `4,2p`, the range selects only the first addressed line. Each command, including a command inside a nested group, evaluates its own addresses. Range state starts fresh for each input file.
+On stdin and in both file processing modes, a regex range includes its opening line and the next line that matches the closing regex, along with every selected line in between. For example, `/MARK/,/MARK/p` includes the lines between two occurrences of `MARK`. When the second line number precedes the first, as in `4,2p`, the range selects only the first addressed line. Each command, including a command inside a nested group, evaluates its own addresses. Range state starts fresh for each input file.
+
+SedX validates regex addresses before executing any command, even for empty input, nested groups, negated ranges and endpoints that would never be reached. An invalid regex address produces a diagnostic and a nonzero exit status. Input files remain unchanged.
 
 The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four.
 

@@ -384,3 +384,63 @@ fn streaming_100mb_file_correctness() {
     assert_eq!(result.matches(" foo ").count(), 0);
     assert_eq!(result.matches(" bar ").count(), 1_000_000);
 }
+
+#[test]
+fn streaming_preference_falls_back_for_branches_and_file_io() {
+    for mode in ["--streaming", "--force-streaming", "--no-streaming"] {
+        for (script, expected) in [
+            ("1b skip;s/2/B/;:skip", "1\nB\n"),
+            ("r extra", "1\nextra\n2\nextra\n"),
+            ("{ r extra\n}", "1\nextra\n2\nextra\n"),
+            ("w copy", "1\n2\n"),
+            ("{ w copy\n}", "1\n2\n"),
+        ] {
+            let home = TempDir::new().unwrap();
+            let dir = home.path();
+            write_file(dir, "extra", "extra\n");
+            let file = write_file(dir, "input", "1\n2\n");
+            let result = sedx_isolated(dir)
+                .current_dir(dir)
+                .timeout(std::time::Duration::from_secs(5))
+                .args([mode, "--force", "--no-backup", "--json", script])
+                .arg(&file)
+                .assert()
+                .success();
+            let json: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(json["files"][0]["is_streaming"], false, "{mode} {script}");
+            assert_eq!(read_file(&file), expected, "{mode} {script}");
+            if script.contains("w copy") {
+                assert_eq!(read_file(&dir.join("copy")), "1\n2\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_stream_processor_starts_with_closed_ranges() {
+    let parser = Parser::new(RegexFlavor::PCRE);
+    let commands = parser.parse("/OPEN/,/END/s/x/y/; /OPEN/,3s/a/b/").unwrap();
+    let mut processor = StreamProcessor::new(commands);
+    processor
+        .process_reader_to_writer(Cursor::new("OPEN\n"), Vec::new(), "first")
+        .unwrap();
+    let mut output = Vec::new();
+    processor
+        .process_reader_to_writer(Cursor::new("xa\n"), &mut output, "second")
+        .unwrap();
+    assert_eq!(output, b"xa\n");
+}
+
+#[test]
+fn stream_reader_validates_unreached_addresses_before_writing() {
+    let parser = Parser::new(RegexFlavor::PCRE);
+    let commands = parser.parse("999,/[bad/p").unwrap();
+    let mut output = Vec::new();
+    let error = StreamProcessor::new(commands)
+        .process_reader_to_writer(Cursor::new("foo\n"), &mut output, "input")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Invalid regex address"));
+    assert!(output.is_empty());
+}
