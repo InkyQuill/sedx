@@ -20,7 +20,6 @@ use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
 use logger::init_debug_logging;
 use parser::Parser;
-use regex_error::EnhancedRegexError;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -64,7 +63,7 @@ fn main() -> Result<ExitCode> {
             json,
         } => {
             if files.is_empty() {
-                execute_stdin(&expression, regex_flavor, quiet)?;
+                execute_stdin(&expression, regex_flavor, quiet, dry_run)?;
             } else {
                 return execute_command(
                     &expression,
@@ -124,7 +123,12 @@ fn main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn execute_stdin(expression: &str, regex_flavor: RegexFlavor, quiet: bool) -> Result<()> {
+fn execute_stdin(
+    expression: &str,
+    regex_flavor: RegexFlavor,
+    quiet: bool,
+    dry_run: bool,
+) -> Result<()> {
     if let Ok(config) = load_config() {
         emit_compatibility_warnings(expression, regex_flavor, &config);
     }
@@ -134,12 +138,14 @@ fn execute_stdin(expression: &str, regex_flavor: RegexFlavor, quiet: bool) -> Re
         .parse(expression)
         .context("Failed to parse expression")?;
 
+    path_policy::validate_script(&commands)?;
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
     let lines: Vec<String> = input.lines().map(|s| s.to_string()).collect();
 
     let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
     processor.set_no_default_output(quiet);
+    processor.set_dry_run(dry_run);
 
     let result_lines = processor.apply_cycle_based(lines)?;
     for line in result_lines {
@@ -171,6 +177,7 @@ fn execute_command(
         .parse(expression)
         .context("Failed to parse expression")?;
 
+    path_policy::validate_script(&commands)?;
     let can_modify_files = commands_can_modify_files(&commands);
     let quiet_print = quiet && contains_explicit_print(&commands);
     let supports_streaming = can_use_streaming(&commands);
@@ -178,6 +185,7 @@ fn execute_command(
     let mut file_paths = Vec::new();
     for f in files {
         let path = PathBuf::from(f);
+        path_policy::validate_operand(&path)?;
         if let Ok(p) = fs::canonicalize(&path) {
             file_paths.push(p);
         } else {
@@ -270,6 +278,7 @@ fn execute_command(
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
+            fp.set_dry_run(dry_run);
             fp.process_file_with_context(file_path)
                 .map(|diff| (diff, None))
         };
@@ -278,15 +287,10 @@ fn execute_command(
             Ok(diff) => diffs.push(diff),
             Err(error) => {
                 eprintln!("{}", format_processing_error(file_path, &error));
-                if quiet_print && use_streaming
-                    || error.is::<EnhancedRegexError>()
-                    || error.chain().any(|cause| cause.is::<regex::Error>())
-                {
-                    if json {
-                        DiffFormatter::write_json(io::stdout().lock(), &mut [], expression)?;
-                    }
-                    return Ok(ExitCode::FAILURE);
+                if json {
+                    DiffFormatter::write_json(io::stdout().lock(), &mut [], expression)?;
                 }
+                return Ok(ExitCode::FAILURE);
             }
         }
     }
@@ -363,11 +367,16 @@ fn execute_command(
             writeln!(prompt_output, "Operation cancelled.")?;
             return Ok(ExitCode::SUCCESS);
         }
-        // Check the whole selection before any backup or rewrite.
-        for path in &files_to_apply {
-            if let Some(prepared) = prepared_rewrites.get_mut(path) {
-                prepared.verify(path)?;
-            }
+    }
+
+    // Paths can change while the user is reviewing the preview. Check every
+    // selected input before backing up or committing even the first rewrite.
+    path_policy::validate_script(&commands)?;
+    for path in &files_to_apply {
+        path_policy::validate_operand(path)?
+            .with_context(|| format!("Input file disappeared: {}", path.display()))?;
+        if let Some(prepared) = prepared_rewrites.get_mut(path) {
+            prepared.verify(path)?;
         }
     }
 

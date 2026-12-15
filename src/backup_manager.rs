@@ -278,7 +278,7 @@ impl BackupManager {
         let mut original_paths = Vec::new();
         let mut total_size = 0u64;
         for path in files {
-            if !path.try_exists()? {
+            if crate::path_policy::validate_operand(path)?.is_none() {
                 continue;
             }
             let original = path.canonicalize()?;

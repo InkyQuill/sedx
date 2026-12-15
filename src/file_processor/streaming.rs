@@ -2,8 +2,9 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, matches_address, preserve_perms_after,
+    PatternRangeState, SubstitutionEngine, matches_address,
 };
+use crate::path_policy;
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +24,7 @@ impl PreparedRewrite {
         self.original.rewind()?;
         let mut original = BufReader::new(&self.original);
         let mut current = BufReader::new(
-            File::open(path)
+            path_policy::open_input(path)
                 .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
         );
         loop {
@@ -48,11 +49,12 @@ impl PreparedRewrite {
 }
 
 fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
-    preserve_perms_after(path, || {
-        file.persist(path)
-            .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
-        Ok(())
-    })
+    let metadata =
+        path_policy::validate_operand(path)?.context("Rewrite destination disappeared")?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.persist(path)
+        .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+    Ok(())
 }
 
 fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
@@ -183,9 +185,10 @@ impl StreamProcessor {
         path: &Path,
         mut on_change: impl FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
+        let mut input = path_policy::open_input(path)?;
         let parent = path.parent().unwrap_or(Path::new("."));
         let mut original = tempfile::tempfile_in(parent)?;
-        io::copy(&mut File::open(path)?, &mut original)?;
+        io::copy(&mut input, &mut original)?;
         original.rewind()?;
         let rewritten = NamedTempFile::new_in(parent)?;
         self.sub_engine.validate_patterns(&self.commands)?;
@@ -221,12 +224,11 @@ impl StreamProcessor {
         file_path: &Path,
         on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
+        let input_file = path_policy::open_input(file_path)?;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
 
-        let input_file = File::open(file_path)
-            .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
         self.sub_engine.validate_patterns(&self.commands)?;
 
         if let Some(on_change) = on_change {
@@ -262,6 +264,7 @@ impl StreamProcessor {
         source_name: &str,
         collect_changes: bool,
     ) -> Result<FileDiff> {
+        path_policy::validate_script(&self.commands)?;
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines: Vec<String> = Vec::new();
@@ -1423,7 +1426,8 @@ mod tests {
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_passthrough() {
-        let test_file_path = "/tmp/test_streaming.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
 
         {
@@ -1436,7 +1440,7 @@ mod tests {
         let commands = parser.parse("").expect("Failed to parse empty expression");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1451,14 +1455,13 @@ mod tests {
             processed_content, original_content,
             "Content should be unchanged"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_substitution() {
-        let test_file_path = "/tmp/test_substitution.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo bar\nbaz foo\nfoo foo\n";
 
         {
@@ -1473,7 +1476,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1483,14 +1486,13 @@ mod tests {
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
         let expected = "QUX bar\nbaz QUX\nQUX foo\n";
         assert_eq!(processed_content, expected, "Content should be substituted");
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_global_substitution() {
-        let test_file_path = "/tmp/test_global.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo\nbar foo bar\n";
 
         {
@@ -1505,7 +1507,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1515,14 +1517,13 @@ mod tests {
             processed_content, expected,
             "All occurrences should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_numbered_substitution() {
-        let test_file_path = "/tmp/test_numbered.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo foo\n";
 
         {
@@ -1537,7 +1538,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1547,14 +1548,13 @@ mod tests {
             processed_content, expected,
             "Only 2nd occurrence should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_case_insensitive() {
-        let test_file_path = "/tmp/test_case_insensitive.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "FOO bar Foo baz\n";
 
         {
@@ -1569,7 +1569,7 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1579,14 +1579,13 @@ mod tests {
             processed_content, expected,
             "All case variants should be substituted"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_delete() {
-        let test_file_path = "/tmp/test_delete.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
@@ -1599,7 +1598,7 @@ mod tests {
         let commands = parser.parse(r"1,$d").expect("Failed to parse delete");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let diff = result.unwrap();
@@ -1608,14 +1607,13 @@ mod tests {
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
         assert_eq!(processed_content, "", "All lines should be deleted");
-
-        fs::remove_file(test_file_path).ok();
     }
 
     #[cfg_attr(not(unix), ignore)]
     #[test]
     fn test_streaming_print() {
-        let test_file_path = "/tmp/test_print.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
@@ -1628,7 +1626,7 @@ mod tests {
         let commands = parser.parse(r"1,$p").expect("Failed to parse print");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(Path::new(test_file_path));
+        let result = processor.process_streaming_forced(test_file_path);
         assert!(result.is_ok(), "Processing should succeed");
 
         let processed_content =
@@ -1637,7 +1635,5 @@ mod tests {
             processed_content, original_content,
             "File should be unchanged"
         );
-
-        fs::remove_file(test_file_path).ok();
     }
 }

@@ -37,6 +37,8 @@ For transformed text on stdout, pass the input through stdin. This leaves `sampl
 sedx 's/foo/bar/' < sample.txt
 ```
 
+Use regular files for edits and for `r`, `R`, `w`, and `W`. SedX rejects symbolic links anywhere in these paths, including parent directories. Pass the real path explicitly if you intend to edit the target. See [file path rules](docs/SPECIFICATION.md#file-paths).
+
 ## Documentation
 
 - [User guide](docs/USER_GUIDE.md) for editing, previewing, and recovering files.

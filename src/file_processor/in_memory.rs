@@ -1,11 +1,10 @@
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, matches_address,
-    preserve_perms_after,
 };
+use crate::path_policy;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -179,6 +178,7 @@ pub struct FileProcessor {
     // Phase 5: Flow control support
     label_registry: HashMap<String, usize>, // Maps label names to command indices
     // Phase 5: File I/O support
+    dry_run: bool,
     write_handles: HashMap<String, BufWriter<std::fs::File>>, // File handles for w/W commands
     read_positions: HashMap<String, usize>, // Current line position for R command (filename -> line_index)
     // Substitution engine for centralized escape processing
@@ -203,10 +203,15 @@ impl FileProcessor {
             hold_space: String::new(),
             no_default_output: false,
             label_registry,
+            dry_run: false,
             write_handles: HashMap::new(),
             read_positions: HashMap::new(),
             sub_engine: SubstitutionEngine::new(regex_flavor),
         }
+    }
+
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        self.dry_run = dry_run;
     }
 
     pub fn set_no_default_output(&mut self, no_output: bool) {
@@ -214,7 +219,7 @@ impl FileProcessor {
     }
 
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
-        let content = fs::read_to_string(file_path)
+        let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
         self.sub_engine.validate_patterns(&self.commands)?;
 
@@ -388,18 +393,20 @@ impl FileProcessor {
     }
 
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
-        let content = fs::read_to_string(file_path)
+        let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
         self.sub_engine.validate_patterns(&self.commands)?;
 
         let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let result_lines = self.apply_cycles(lines, Some(&file_path.to_string_lossy()))?;
 
+        if self.dry_run {
+            return Ok(result_lines.len());
+        }
         let new_content = result_lines.join("\n") + "\n";
-        preserve_perms_after(file_path, || {
-            fs::write(file_path, &new_content)
-                .with_context(|| format!("Failed to write file: {}", file_path.display()))
-        })?;
+        path_policy::open_output(file_path, false)?
+            .write_all(new_content.as_bytes())
+            .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
 
         Ok(result_lines.len())
     }
@@ -409,6 +416,7 @@ impl FileProcessor {
     }
 
     fn apply_cycles(&mut self, lines: Vec<String>, filename: Option<&str>) -> Result<Vec<String>> {
+        path_policy::validate_script(&self.commands)?;
         let commands = self.commands.clone();
         let mut state = CycleState::new(
             self.hold_space.clone(),
@@ -911,42 +919,36 @@ impl FileProcessor {
                 }
                 Ok(CycleResult::Continue)
             }
-            Command::WriteFile { filename, .. } => {
-                if let Some(writer) = self.write_handles.get_mut(filename) {
-                    writeln!(writer, "{}", state.pattern_space)?;
-                    writer.flush()?;
-                } else {
-                    let file = File::create(filename)?;
-                    let mut writer = BufWriter::new(file);
-                    writeln!(writer, "{}", state.pattern_space)?;
-                    writer.flush()?;
-                    self.write_handles.insert(filename.clone(), writer);
+            Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+                if self.dry_run {
+                    return Ok(CycleResult::Continue);
                 }
-                Ok(CycleResult::Continue)
-            }
-            Command::WriteFirstLine { filename, .. } => {
-                let first = state.pattern_space.lines().next().unwrap_or("");
-                if let Some(writer) = self.write_handles.get_mut(filename) {
-                    writeln!(writer, "{}", first)?;
-                    writer.flush()?;
+                let text = if matches!(cmd, Command::WriteFirstLine { .. }) {
+                    state.pattern_space.lines().next().unwrap_or("")
                 } else {
-                    let file = File::create(filename)?;
-                    let mut writer = BufWriter::new(file);
-                    writeln!(writer, "{}", first)?;
-                    writer.flush()?;
-                    self.write_handles.insert(filename.clone(), writer);
-                }
+                    &state.pattern_space
+                };
+                let writer = match self.write_handles.entry(filename.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                        BufWriter::new(path_policy::open_output(Path::new(filename), true)?),
+                    ),
+                };
+                writeln!(writer, "{text}")?;
+                writer.flush()?;
                 Ok(CycleResult::Continue)
             }
             Command::ReadFile { filename, .. } => {
-                let content = fs::read_to_string(filename)?;
+                let content =
+                    std::io::read_to_string(path_policy::open_input(Path::new(filename))?)?;
                 for line in content.lines() {
                     state.appended_after.push(line.to_string());
                 }
                 Ok(CycleResult::Continue)
             }
             Command::ReadLine { filename, .. } => {
-                let content = fs::read_to_string(filename)?;
+                let content =
+                    std::io::read_to_string(path_policy::open_input(Path::new(filename))?)?;
                 let pos = self.read_positions.entry(filename.clone()).or_insert(0);
                 let lines: Vec<&str> = content.lines().collect();
                 if let Some(line) = lines.get(*pos) {
