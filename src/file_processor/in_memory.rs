@@ -793,7 +793,13 @@ impl FileProcessor {
                 replacement,
                 flags,
                 ..
-            } => self.apply_substitution_cycle(state, pattern, replacement, flags),
+            } => self.apply_substitution_cycle(
+                state,
+                pattern,
+                replacement,
+                flags,
+                explicit_print_indices,
+            ),
             Command::Insert { text, .. } => {
                 state.inserted_before.push(text.clone());
                 Ok(CycleResult::Continue)
@@ -1015,6 +1021,7 @@ impl FileProcessor {
         pattern: &str,
         replacement: &str,
         flags: &SubstitutionFlags,
+        explicit_print_indices: &mut Vec<usize>,
     ) -> Result<CycleResult> {
         let original = state.pattern_space.clone();
         let result = self
@@ -1025,6 +1032,7 @@ impl FileProcessor {
             state.pattern_space = result;
             state.substitution_made = true;
             if flags.print {
+                explicit_print_indices.push(state.output_lines.len());
                 state.output_lines.push(state.pattern_space.clone());
             }
         }

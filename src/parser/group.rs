@@ -11,18 +11,19 @@ pub fn parse_group(cmd: &str) -> Result<Command> {
     Ok(command)
 }
 
-pub(super) fn parse_group_at(
-    cmd: &str,
+pub(super) fn parse_group_at<'a>(
+    cmd: &'a str,
     pos: usize,
     depth: usize,
     check_brace_ambiguity: bool,
-) -> Result<(Command, &str)> {
+    parser: Option<&super::Parser>,
+) -> Result<(Command, &'a str)> {
     if depth >= super::MAX_NESTING {
         bail!("group nesting exceeds {} levels", super::MAX_NESTING);
     }
     let (address, body) = super::split_at_command(cmd, pos, '{')?;
     let range = parse_optional_range(address)?;
-    let (commands, rest) = super::parse_commands(body, depth + 1, check_brace_ambiguity)?;
+    let (commands, rest) = super::parse_commands(body, depth + 1, check_brace_ambiguity, parser)?;
     if commands.is_empty() {
         bail!("empty group: no commands inside braces");
     }
@@ -36,7 +37,7 @@ mod tests {
     #[test]
     fn invalid_opening_positions_return_errors() {
         for pos in [1, 2, 4, usize::MAX] {
-            assert!(parse_group_at("ép", pos, 0, true).is_err());
+            assert!(parse_group_at("ép", pos, 0, true, None).is_err());
         }
     }
 

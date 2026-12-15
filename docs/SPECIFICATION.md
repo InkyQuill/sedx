@@ -75,6 +75,19 @@ For an alternative address delimiter, write `\XpatternX` with `X` replaced by th
 
 The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
 
+### Substitution flags and replacement text
+
+Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. SedX treats zero as global. A missing occurrence leaves the line unchanged.
+
+Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
+
+- In default mode, `$&` and `$0` refer to the full match. Write `$$&` for literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference.
+- In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
+- In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
+
+The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal, so `s$foo$a\$1$` writes `a$1`. Semicolons and braces inside either field are data.
+
+
 ## Backup storage
 
 By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and a separate gzip payload for each input file, including files with the same basename. New archives record absolute destinations, so rollback can run from a different working directory. Use the complete operation ID. If an unreadable archive prevents SedX from identifying the newest backup, choose a backup by ID.

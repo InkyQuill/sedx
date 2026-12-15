@@ -153,7 +153,7 @@ pub struct SubstitutionFlags {
     /// i - case-insensitive matching
     pub case_insensitive: bool,
 
-    /// N - substitute Nth occurrence only
+    /// N selects the Nth occurrence, Ng starts there, and 0 selects all.
     pub nth: Option<usize>,
 }
 

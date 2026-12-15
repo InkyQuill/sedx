@@ -16,13 +16,12 @@
 /// - `\|` → `|` - Remove escape from alternation
 /// - `\1`..\`\9` → `$1`..`$9` - Convert backreferences to Rust regex style
 /// - `\&` → `$&` - Convert match backreference
-/// - `\\` → `\` - Convert double backslash to single
+/// - Preserve doubled backslashes for the regex engine.
 pub fn convert_bre_to_pcre(pattern: &str) -> String {
     let mut result = String::new();
-    let mut chars = pattern.chars().peekable();
     let mut escape_next = false;
 
-    while let Some(c) = chars.next() {
+    for c in pattern.chars() {
         if escape_next {
             match c {
                 '(' | ')' | '{' | '}' => {
@@ -33,10 +32,6 @@ pub fn convert_bre_to_pcre(pattern: &str) -> String {
                     // BRE escaped quantifiers/alternation → PCRE
                     result.push(c);
                 }
-                '\\' => {
-                    // Double backslash → single backslash
-                    result.push('\\');
-                }
                 '1'..='9' => {
                     // Backreference: \1 → $1
                     result.push('$');
@@ -46,11 +41,6 @@ pub fn convert_bre_to_pcre(pattern: &str) -> String {
                     // Match backreference: \& → $&
                     result.push('$');
                     result.push('&');
-                }
-                'n' if chars.peek().is_none() => {
-                    // \ n at end is literal newline, not escape
-                    result.push('\\');
-                    result.push(c);
                 }
                 _ => {
                     // Unknown escape sequence, keep as-is
@@ -78,58 +68,49 @@ pub fn convert_bre_to_pcre(pattern: &str) -> String {
 ///
 /// # Conversion Rules
 ///
-/// - `\1`..`\9` → `$1`..`$9` - Backreference conversion
-/// - `\&` → `$&` - Match reference
-/// - `\\` → `\` - Escape backslash
+/// - `\0`..`\9` → `${0}`..`${9}` - Backreference conversion
+/// - `$` → `$$` - Literal dollar in Rust regex replacement syntax
+/// - `&` → `${0}` - Match reference
+/// - `\&` → `&` - Literal ampersand
+/// - `\\` remains `\\` - Escape processing happens after conversion
 ///
 /// This is used separately from pattern conversion because replacement strings
 /// have slightly different rules than patterns.
 pub fn convert_sed_backreferences(replacement: &str) -> String {
-    let mut result = String::new();
-    let chars = replacement.chars().peekable();
-    let mut escape_next = false;
+    convert_replacement(replacement, false)
+}
 
-    for c in chars {
-        if escape_next {
-            match c {
-                '1'..='9' => {
-                    // Backreference: \1 → $1
-                    result.push('$');
-                    result.push(c);
+/// Default mode also supports Rust dollar references and the $& alias.
+pub fn convert_pcre_replacement(replacement: &str) -> String {
+    convert_replacement(replacement, true)
+}
+
+fn convert_replacement(replacement: &str, dollar_refs: bool) -> String {
+    let mut result = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(digit @ '0'..='9') => {
+                    // Keep the following text outside the reference.
+                    result.push_str("${");
+                    result.push(digit);
+                    result.push('}');
                 }
-                '&' => {
-                    // Match backreference: \& → $&
-                    result.push('$');
-                    result.push('&');
-                }
-                '\\' => {
-                    // Double backslash → single
+                Some('&') => result.push('&'),
+                Some('$') => result.push_str("$$"),
+                Some(other) => {
+                    // The engine decodes newline and backslash escapes once.
                     result.push('\\');
+                    result.push(other);
                 }
-                'n' => {
-                    // Newline escape
-                    result.push('\\');
-                    result.push('n');
-                }
-                _ => {
-                    // Unknown escape, keep literal
-                    result.push('\\');
-                    result.push(c);
-                }
-            }
-            escape_next = false;
-        } else if c == '\\' {
-            escape_next = true;
-        } else {
-            result.push(c);
+                None => result.push('\\'),
+            },
+            '$' if !dollar_refs => result.push_str("$$"),
+            '&' if !dollar_refs || !result.ends_with('$') => result.push_str("${0}"),
+            _ => result.push(c),
         }
     }
-
-    // Handle trailing backslash
-    if escape_next {
-        result.push('\\');
-    }
-
     result
 }
 
@@ -191,9 +172,10 @@ mod tests {
 
     #[test]
     fn test_convert_backslash() {
-        assert_eq!(convert_bre_to_pcre(r#"\\"#), "\\");
-        assert_eq!(convert_bre_to_pcre(r#"foo\\"#), "foo\\");
-        assert_eq!(convert_bre_to_pcre(r#"\\\\)"#), r#"\\)"#); // \\ → \
+        for text in [r"foo\", r"a\b", r"\\"] {
+            let pattern = convert_bre_to_pcre(&text.replace('\\', r"\\"));
+            assert!(regex::Regex::new(&pattern).unwrap().is_match(text));
+        }
     }
 
     #[test]
@@ -218,18 +200,35 @@ mod tests {
 
     #[test]
     fn test_convert_sed_backreferences() {
-        assert_eq!(convert_sed_backreferences(r#"\1"#), "$1");
-        assert_eq!(convert_sed_backreferences(r#"\2\1"#), "$2$1");
-        assert_eq!(convert_sed_backreferences(r#"\&"#), "$&");
-        assert_eq!(convert_sed_backreferences(r#"\\"#), "\\");
+        assert_eq!(convert_sed_backreferences(r#"\1"#), "${1}");
+        assert_eq!(convert_sed_backreferences(r#"\0"#), "${0}");
+        assert_eq!(convert_sed_backreferences(r#"\2\1"#), "${2}${1}");
+        assert_eq!(convert_sed_backreferences(r#"&"#), "${0}");
+        assert_eq!(convert_sed_backreferences(r#"\&"#), "&");
+        assert_eq!(convert_sed_backreferences(r#"\\"#), r#"\\"#);
         assert_eq!(convert_sed_backreferences(r#"\n"#), "\\n");
-        assert_eq!(convert_sed_backreferences(r#"foo\1bar"#), "foo$1bar");
+        assert_eq!(convert_sed_backreferences(r#"foo\1bar"#), "foo${1}bar");
+        assert_eq!(convert_sed_backreferences(r#"$&"#), "$$${0}");
+        assert_eq!(convert_sed_backreferences(r#"$$"#), "$$$$");
+        assert_eq!(convert_sed_backreferences(r#"$$&"#), "$$$$${0}");
     }
 
     #[test]
     fn test_no_backreference_conversion() {
         assert_eq!(convert_sed_backreferences(r#"foo"#), "foo");
         assert_eq!(convert_sed_backreferences(r#"foo bar"#), "foo bar");
+    }
+
+    #[test]
+    fn test_pcre_replacement_preserves_dollar_syntax() {
+        assert_eq!(convert_pcre_replacement(r#"$1"#), "$1");
+        assert_eq!(convert_pcre_replacement(r#"$&"#), "$&");
+        assert_eq!(convert_pcre_replacement(r#"$$&"#), "$$&");
+        assert_eq!(convert_pcre_replacement(r#"&"#), "${0}");
+        assert_eq!(convert_pcre_replacement(r#"\&"#), "&");
+        assert_eq!(convert_pcre_replacement(r#"\1"#), "${1}");
+        assert_eq!(convert_pcre_replacement(r#"\1bar"#), "${1}bar");
+        assert_eq!(convert_pcre_replacement(r#"$1bar"#), "$1bar");
     }
 
     #[test]
@@ -315,29 +314,31 @@ mod tests {
     #[test]
     fn test_multiple_backreferences_in_replacement() {
         // Multiple backreferences
-        assert_eq!(convert_sed_backreferences(r#"\1\2\3"#), "$1$2$3");
+        assert_eq!(convert_sed_backreferences(r#"\1\2\3"#), "${1}${2}${3}");
+        assert_eq!(convert_sed_backreferences(r#"\0\1"#), "${0}${1}");
         assert_eq!(
             convert_sed_backreferences(r#"\9\8\7\6\5\4\3\2\1"#),
-            "$9$8$7$6$5$4$3$2$1"
+            "${9}${8}${7}${6}${5}${4}${3}${2}${1}"
         );
 
         // Backreferences with text
         assert_eq!(
             convert_sed_backreferences(r#"start\1middle\2end"#),
-            "start$1middle$2end"
+            "start${1}middle${2}end"
         );
 
         // Multiple consecutive same backreference
-        assert_eq!(convert_sed_backreferences(r#"\1\1\1"#), "$1$1$1");
+        assert_eq!(convert_sed_backreferences(r#"\1\1\1"#), "${1}${1}${1}");
     }
 
     #[test]
     fn test_match_reference_in_replacement() {
-        // Match reference \&
-        assert_eq!(convert_sed_backreferences(r#"\&"#), "$&");
-        assert_eq!(convert_sed_backreferences(r#"foo\&bar"#), "foo$&bar");
-        assert_eq!(convert_sed_backreferences(r#"\&\&"#), "$&$&");
-        assert_eq!(convert_sed_backreferences(r#"\1\&\2"#), "$1$&$2");
+        assert_eq!(convert_sed_backreferences(r#"&"#), "${0}");
+        assert_eq!(convert_sed_backreferences(r#"\&"#), "&");
+        assert_eq!(convert_sed_backreferences(r#"foo&bar"#), "foo${0}bar");
+        assert_eq!(convert_sed_backreferences(r#"foo\&bar"#), "foo&bar");
+        assert_eq!(convert_sed_backreferences(r#"&&"#), "${0}${0}");
+        assert_eq!(convert_sed_backreferences(r#"\1&\2"#), "${1}${0}${2}");
     }
 
     #[test]
@@ -345,13 +346,13 @@ mod tests {
         // Complex replacement patterns
         assert_eq!(
             convert_sed_backreferences(r#"prefix_\1_suffix"#),
-            "prefix_$1_suffix"
+            "prefix_${1}_suffix"
         );
         assert_eq!(
             convert_sed_backreferences(r#"Result: \1, \2"#),
-            "Result: $1, $2"
+            "Result: ${1}, ${2}"
         );
-        assert_eq!(convert_sed_backreferences(r#"\1:\&:\2"#), "$1:$&:$2");
+        assert_eq!(convert_sed_backreferences(r#"\1:&:\2"#), "${1}:${0}:${2}");
     }
 
     #[test]
@@ -359,7 +360,7 @@ mod tests {
         // Regular text without backreferences
         assert_eq!(convert_sed_backreferences("simple text"), "simple text");
         assert_eq!(convert_sed_backreferences("1234567890"), "1234567890");
-        assert_eq!(convert_sed_backreferences("!@#$%^&*()"), "!@#$%^&*()");
+        assert_eq!(convert_sed_backreferences("!@#$%^&*()"), "!@#$$%^${0}*()");
         assert_eq!(convert_sed_backreferences(""), "");
     }
 
@@ -376,27 +377,27 @@ mod tests {
         // Trailing backslash in replacement
         assert_eq!(convert_sed_backreferences(r#"foo\"#), r#"foo\"#);
         assert_eq!(convert_sed_backreferences(r#"\"#), r#"\"#);
-        assert_eq!(convert_sed_backreferences(r#"\1\"#), r#"$1\"#);
+        assert_eq!(convert_sed_backreferences(r#"\1\"#), r#"${1}\"#);
     }
 
     #[test]
     fn test_double_backslash_conversion() {
-        // Double backslash to single
-        assert_eq!(convert_bre_to_pcre(r#"\\"#), "\\");
-        assert_eq!(convert_bre_to_pcre(r#"foo\\bar"#), "foo\\bar");
-        assert_eq!(convert_bre_to_pcre(r#"\\("#), r#"\("#); // \\ then \( → \ then (
+        // A literal backslash must stay escaped until regex compilation.
+        assert_eq!(convert_bre_to_pcre(r#"\\"#), r#"\\"#);
+        assert_eq!(convert_bre_to_pcre(r#"foo\\bar"#), r#"foo\\bar"#);
+        assert_eq!(convert_bre_to_pcre(r#"\\("#), r#"\\("#);
 
         // Triple and quadruple backslash
-        assert_eq!(convert_bre_to_pcre(r#"\\\"#), r#"\\"#); // \\\" → \\
-        assert_eq!(convert_bre_to_pcre(r#"\\\\"#), r#"\\"#); // \\\\ → \\
+        assert_eq!(convert_bre_to_pcre(r#"\\\"#), r#"\\\"#);
+        assert_eq!(convert_bre_to_pcre(r#"\\\\"#), r#"\\\\"#);
     }
 
     #[test]
     fn test_double_backslash_replacement() {
-        // Double backslash to single in replacement
-        assert_eq!(convert_sed_backreferences(r#"\\"#), "\\");
-        assert_eq!(convert_sed_backreferences(r#"foo\\bar"#), "foo\\bar");
-        assert_eq!(convert_sed_backreferences(r#"\1\\n"#), "$1\\n");
+        // Double backslashes are preserved for later replacement escape processing.
+        assert_eq!(convert_sed_backreferences(r#"\\"#), r#"\\"#);
+        assert_eq!(convert_sed_backreferences(r#"foo\\bar"#), r#"foo\\bar"#);
+        assert_eq!(convert_sed_backreferences(r#"\1\\n"#), r#"${1}\\n"#);
     }
 
     #[test]

@@ -518,3 +518,98 @@ fn clear_pattern_space_drops_content() {
         .success()
         .stdout("CLEARED\n");
 }
+
+#[test]
+fn substitution_bytes_match_across_processors() {
+    let home = TempDir::new().unwrap();
+    for (flavor, script, input, expected) in [
+        ("", "s/a/X/2g", "aaa\n", "aXX\n"),
+        ("", r"s/(a)/[$1]/2g", "aaa\n", "a[a][a]\n"),
+        ("", r"s/(a)/[$&]/12", "aaa\n", "aaa\n"),
+        ("", r"s/^/X/1g", "abc\n", "Xabc\n"),
+        ("", r"s§a\§b§x\§y;z§;s/z/Z/", "a§b\n", "x§y;Z\n"),
+        ("-E", r"s/(a)/\10_\1x/2i", "aAa\n", "aA0_Axa\n"),
+        ("-E", r"s/foo/[&]\n\\n/", "foo\n", "[foo]\n\\n\n"),
+        ("-B", r"s/\(a\)/\&\1$1/0", "aa\n", "&a$1&a$1\n"),
+        ("-B", r"s/\\/X/g", "a\\b\n", "aXb\n"),
+        ("-B", r"s|a\|b|X|", "a|b\n", "X\n"),
+        ("-E", r"s|a\|b|X|", "a|b\n", "X|b\n"),
+        (
+            "-E",
+            r"s/(a)/[\1]/10g",
+            "aaaaaaaaaaa\n",
+            "aaaaaaaaa[a][a]\n",
+        ),
+        ("", r"s/(a)/[$1]/10", "aaaaaaaaaa\n", "aaaaaaaaa[a]\n"),
+    ] {
+        let args = || [flavor, script].into_iter().filter(|arg| !arg.is_empty());
+        sedx_isolated(home.path())
+            .args(args())
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = write_file(home.path(), "input", input);
+            let output = sedx_isolated(home.path())
+                .args([mode, "--json"])
+                .args(args())
+                .arg(&path)
+                .assert()
+                .success();
+            let json: serde_json::Value =
+                serde_json::from_slice(&output.get_output().stdout).unwrap();
+            assert_eq!(json["files"][0]["is_streaming"], mode == "--streaming");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                expected.as_bytes(),
+                "{mode} {script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn substitution_print_reports_expanded_captures_once_per_changed_line() {
+    let home = TempDir::new().unwrap();
+    let script = r"s/(a)/[\1]/2gIp";
+    sedx_isolated(home.path())
+        .args(["-n", "-E", script])
+        .write_stdin("aaA\nx\n")
+        .assert()
+        .success()
+        .stdout("a[a][A]\n");
+    for mode in ["--streaming", "--no-streaming"] {
+        let file = write_file(home.path(), "input", "aaA\nx\n");
+        let output = sedx_isolated(home.path())
+            .args([mode, "--json", "-E", script])
+            .arg(&file)
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(
+            json["files"][0]["printed_lines"],
+            serde_json::json!(["a[a][A]"])
+        );
+        assert_eq!(std::fs::read(file).unwrap(), b"a[a][A]\nx\n");
+    }
+}
+
+#[test]
+fn numbered_global_substitution_has_the_same_text_diff_in_both_modes() {
+    let home = TempDir::new().unwrap();
+    for mode in ["--streaming", "--no-streaming"] {
+        let path = write_file(home.path(), "input", "aaa\n");
+        let expected = format!(
+            "{}\nL1: ~ aXX\n\nTotal: 1 changes (1 modified, 0 added, 0 deleted)\n",
+            path.display()
+        );
+        sedx_isolated(home.path())
+            .args([mode, "--force", "--no-backup", "s/a/X/2g"])
+            .arg(&path)
+            .assert()
+            .success()
+            .stdout(expected);
+        assert_eq!(std::fs::read(path).unwrap(), b"aXX\n");
+    }
+}

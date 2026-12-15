@@ -254,36 +254,28 @@ impl SubstitutionEngine {
 
         let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
 
+        let replacement = processed_replacement.as_str();
         match nth_occurrence {
-            Some(n) if n > 0 => {
-                // Replace only the Nth occurrence
-                let mut result = line.to_string();
-                let mut count = 0;
-                for mat in re.find_iter(line) {
-                    count += 1;
-                    if count == n {
-                        result = format!(
-                            "{}{}{}",
-                            &line[..mat.start()],
-                            processed_replacement,
-                            &line[mat.end()..]
-                        );
+            Some(0) => Ok(re.replace_all(line, replacement).into_owned()),
+            Some(n) => {
+                let mut result = String::with_capacity(line.len());
+                let mut last_end = 0;
+                for captures in re.captures_iter(line).skip(n - 1) {
+                    let matched = captures
+                        .get(0)
+                        .expect("a capture set includes the whole match");
+                    result.push_str(&line[last_end..matched.start()]);
+                    captures.expand(replacement, &mut result);
+                    last_end = matched.end();
+                    if !global {
                         break;
                     }
                 }
+                result.push_str(&line[last_end..]);
                 Ok(result)
             }
-            Some(_) => Ok(line.to_string()), // 0 means no substitution
-            None => {
-                // Standard behavior
-                if global {
-                    Ok(re
-                        .replace_all(line, processed_replacement.as_str())
-                        .to_string())
-                } else {
-                    Ok(re.replace(line, processed_replacement.as_str()).to_string())
-                }
-            }
+            None if global => Ok(re.replace_all(line, replacement).into_owned()),
+            None => Ok(re.replace(line, replacement).into_owned()),
         }
     }
 
@@ -357,20 +349,17 @@ impl SubstitutionEngine {
                     }
                 }
             } else if c == '$' {
-                // Handle backreferences: $1, $2, ${name}
-                let mut reference = String::from('$');
-                while let Some(&next_c) = chars.peek() {
-                    if next_c.is_ascii_digit() || next_c == '{' {
-                        reference.push(next_c);
+                match chars.peek() {
+                    Some('$') => {
                         chars.next();
-                        if next_c == '}' {
-                            break;
-                        }
-                    } else {
-                        break;
+                        result.push_str("$$");
                     }
+                    Some('&' | '0') => {
+                        chars.next();
+                        result.push_str("${0}");
+                    }
+                    _ => result.push('$'),
                 }
-                result.push_str(&reference);
             } else {
                 result.push(c);
             }
