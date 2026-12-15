@@ -422,44 +422,54 @@ impl FileProcessor {
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
-        self.preview_file_rewrite(file_path).map(|(diff, _)| diff)
+        self.preview_file_rewrite(file_path, None)
+            .map(|(diff, _)| diff)
     }
 
     pub(crate) fn preview_file_rewrite(
         &mut self,
         file_path: &Path,
+        read_only_output: Option<&mut dyn Write>,
     ) -> Result<(FileDiff, Option<(String, String)>)> {
         let content = std::io::read_to_string(path_policy::open_input(file_path)?)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
-        let output = self.apply_source(&content, Some(&filename), Some(&mut edits))?;
+        let output = self.apply_source(
+            &content,
+            Some(&filename),
+            read_only_output.is_none().then_some(&mut edits),
+        )?;
+        let mut report = FileDiff {
+            file_path: filename.into_owned(),
+            changes: Vec::new(),
+            all_lines: Vec::new(),
+            printed_lines: self.printed_lines.clone(),
+            is_streaming: false,
+        };
         let new_text = render_records(&output)?;
+        if let Some(writer) = read_only_output {
+            writer.write_all(new_text.as_bytes())?;
+            return Ok((report, None));
+        }
         let diff = if content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits)
         } else {
             diff_line_changes(&content, &new_text, true)
         };
-        let changes = diff
+        report.changes = diff
             .iter()
             .filter(|line| line.change_type != ChangeType::Unchanged)
             .cloned()
             .collect();
-        let all_lines = diff
+        report.all_lines = diff
             .into_iter()
             .map(|line| (line.line_number, line.content, line.change_type))
             .collect();
 
-        let diff = FileDiff {
-            file_path: filename.into_owned(),
-            changes,
-            all_lines,
-            printed_lines: self.printed_lines.clone(),
-            is_streaming: false,
-        };
         let rewrite = (content != new_text).then_some((content, new_text));
-        Ok((diff, rewrite))
+        Ok((report, rewrite))
     }
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]

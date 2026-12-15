@@ -22,7 +22,7 @@ use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 
@@ -178,10 +178,14 @@ fn execute_command(
     path_policy::validate_script(&commands)?;
     let can_rewrite =
         commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
+    // Quiet previews also report the selected output. In ordinary file mode,
+    // output from a read-only script does not describe edits to the file.
+    let report_changes = can_rewrite || quiet;
+    let has_quit = contains_quit(&commands);
     let quiet_read_preview = quiet
         && json
         && !can_rewrite
-        && (contains_quit(&commands) || file_processor::common::contains_input_read(&commands));
+        && (has_quit || file_processor::common::contains_input_read(&commands));
     let supports_streaming = can_use_streaming(&commands);
 
     let mut seen = HashSet::new();
@@ -198,6 +202,7 @@ fn execute_command(
     let mut diffs = Vec::new();
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
+    let mut read_only_output = HashMap::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
@@ -217,7 +222,42 @@ fn execute_command(
             && !no_streaming
             && (streaming || config_streaming || metadata.len() >= max_mem_bytes);
 
-        let preview = if use_streaming {
+        let preview = if !report_changes {
+            (|| {
+                let mut output = (!json && has_quit).then(tempfile::tempfile).transpose()?;
+                let mut sink = io::sink();
+                let mut writer = BufWriter::new(match &mut output {
+                    Some(file) => file as &mut dyn Write,
+                    None => &mut sink,
+                });
+                let diff = if use_streaming {
+                    file_processor::StreamProcessor::with_regex_flavor(
+                        commands.clone(),
+                        regex_flavor,
+                    )
+                    .with_print_line_to_stdout(false)
+                    .without_changes()
+                    .process_reader_to_writer(
+                        BufReader::new(path_policy::open_input(file_path)?),
+                        &mut writer,
+                        &file_path.to_string_lossy(),
+                    )?
+                } else {
+                    file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor)
+                        .preview_file_rewrite(file_path, Some(&mut writer))?
+                        .0
+                };
+                writer.flush()?;
+                drop(writer);
+                if diff.printed_lines.is_empty()
+                    && let Some(mut output) = output
+                {
+                    output.rewind()?;
+                    read_only_output.insert(diff.file_path.clone(), output);
+                }
+                Ok((diff, false, None))
+            })()
+        } else if use_streaming {
             let mut sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
                     .with_context_size(context)
@@ -274,7 +314,7 @@ fn execute_command(
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
-            fp.preview_file_rewrite(file_path)
+            fp.preview_file_rewrite(file_path, None)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);
                     let changed = rewrite.is_some();
@@ -320,6 +360,11 @@ fn execute_command(
                 );
             }
             for (diff, _) in &diffs {
+                if let Some(output) = read_only_output.get_mut(&diff.file_path)
+                    && io::copy(output, &mut io::stdout().lock())? > 0
+                {
+                    println!();
+                }
                 if (dry_run || interactive) && can_rewrite && !diff.changes.is_empty() {
                     for line in &diff.printed_lines {
                         println!("{line}");

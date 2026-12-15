@@ -783,6 +783,97 @@ fn queued_append_reports_the_separator_written_before_it() {
     );
 }
 
+#[test]
+fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
+    // GNU sed 4.10 on stdin flushes the pending LF on q. In SedX ordinary
+    // file mode q only stops execution, so there is no file change to report.
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for input in ["a", "a\r", "a\n", "a\r\n", "a\nb"] {
+                for (script, printed) in [
+                    ("q", vec![]),
+                    ("1{q;}", vec![]),
+                    ("Q", vec![]),
+                    ("=;p;q", vec!["1", input.split('\n').next().unwrap()]),
+                ] {
+                    let dir = tempdir().unwrap();
+                    for name in ["preview", "apply"] {
+                        fs::write(dir.path().join(name), input).unwrap();
+                    }
+                    let path = dir.path().join("apply");
+                    let before = fs::metadata(&path).unwrap();
+                    let args = [mode, dialect, "--no-context", "-e", script];
+                    let command = |suffix: &[&str]| {
+                        contract_command(dir.path(), &[args.as_slice(), suffix].concat()).stdout
+                    };
+                    for suffix in [
+                        ["--dry-run", "--json", "preview"].as_slice(),
+                        &["--json", "apply"],
+                    ] {
+                        let report: Value = serde_json::from_slice(&command(suffix)).unwrap();
+                        let file = &report["files"][0];
+                        assert_eq!(file["is_streaming"], mode == "--streaming");
+                        assert_eq!(file["changes"], json!([]), "{mode} {script} {input:?}");
+                        assert_eq!(file["summary"]["total"], 0);
+                        assert_eq!(file["printed_lines"], json!(printed));
+                    }
+                    let text = String::from_utf8(command(&["--dry-run", "preview"])).unwrap();
+                    if printed.is_empty() {
+                        assert!(text.contains("Total: 0 changes"), "{text:?}");
+                        if script != "Q" {
+                            let first = input.split('\n').next().unwrap();
+                            assert!(text.contains(&format!("\n{first}\n")), "{text:?}");
+                        }
+                    } else {
+                        assert!(
+                            text.ends_with(&format!("{}\n", printed.join("\n"))),
+                            "{text:?}"
+                        );
+                    }
+                    let after = fs::metadata(&path).unwrap();
+                    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        assert_eq!(after.ino(), before.ino());
+                    }
+                    assert_eq!(fs::read(path).unwrap(), input.as_bytes());
+                    assert_eq!(
+                        fs::read(dir.path().join("preview")).unwrap(),
+                        input.as_bytes()
+                    );
+                    assert!(
+                        contract_command(dir.path(), &["backup", "list"])
+                            .stdout
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn quit_reports_the_lf_when_the_script_rewrites_the_file() {
+    for (input, content) in [("a", "a"), ("a\r", "a\r")] {
+        for (script, quiet, replacement, printed) in [
+            ("p;q", true, content.to_owned(), Some(content)),
+            ("s/a/A/;q", false, content.replacen('a', "A", 1), None),
+        ] {
+            check_record_reports(
+                script,
+                quiet,
+                input,
+                &format!("{replacement}\n"),
+                printed,
+                &json!([{"line_number": 1, "change_type": "modified",
+                         "content": replacement, "old_content": content}]),
+                &format!("L1: ~ {replacement}\n"),
+            );
+        }
+    }
+}
+
 fn check_record_reports(
     script: &str,
     quiet: bool,
@@ -792,8 +883,10 @@ fn check_record_reports(
     expected: &Value,
     expected_text: &str,
 ) {
-    let total = expected.as_array().unwrap().len();
-    let modified = total - 1;
+    let rows = expected.as_array().unwrap();
+    let total = rows.len();
+    let count = |kind| rows.iter().filter(|row| row["change_type"] == kind).count();
+    let (modified, added, deleted) = (count("modified"), count("added"), count("deleted"));
     for mode in ["--streaming", "--no-streaming"] {
         let dir = tempdir().unwrap();
         for name in ["preview", "apply"] {
@@ -826,7 +919,7 @@ fn check_record_reports(
             assert_eq!(
                 file["summary"],
                 json!({
-                    "total": total, "modified": modified, "added": 1, "deleted": 0
+                    "total": total, "modified": modified, "added": added, "deleted": deleted
                 })
             );
         }
@@ -836,7 +929,7 @@ fn check_record_reports(
             "{mode} {script} {input:?}: {text:?}"
         );
         assert!(text.contains(&format!(
-            "Total: {total} changes ({modified} modified, 1 added, 0 deleted)"
+            "Total: {total} changes ({modified} modified, {added} added, {deleted} deleted)"
         )));
         assert_eq!(
             fs::read(dir.path().join("preview")).unwrap(),
