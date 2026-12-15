@@ -1934,6 +1934,194 @@ fn ranged_file_write_and_read_have_one_effect_per_selected_visit() {
 }
 
 #[test]
+fn side_reads_observe_buffered_script_outputs() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"1\n2\n3\n";
+    for address in ["1", "1,2"] {
+        let written = if address == "1" {
+            &input[..2]
+        } else {
+            &input[..4]
+        };
+        for write in ["w", "W"] {
+            for read in ["r", "R"] {
+                for read_path in ["side", "other"] {
+                    let write_command = format!("{address}{write} side");
+                    let read_command = format!("{address}{read} {read_path}");
+                    let script = ["-e", &write_command, "-e", &read_command];
+                    let expected = match (read_path, read, address) {
+                        ("side", _, _) => input.as_slice(),
+                        (_, _, "1") => b"1\nold\n2\n3\n",
+                        (_, "r", _) => b"1\nold\n2\nold\n3\n",
+                        _ => b"1\nold\n2\n3\n",
+                    };
+                    let preview_additions = if address == "1" || read == "R" { 1 } else { 2 };
+
+                    for dialect in ["-B", "-E"] {
+                        let reset = || {
+                            for file in ["side", "other"] {
+                                fs::write(dir.join(file), b"old\n").unwrap();
+                            }
+                            fs::write(dir.join("input"), input).unwrap();
+                        };
+
+                        reset();
+                        check_gnu_side_effect_script(dir, dialect, &script, input, expected);
+                        reset();
+                        let args = [&[dialect][..], &script].concat();
+                        assert_eq!(
+                            contract_command_with_input(dir, &args, input).stdout,
+                            expected
+                        );
+                        assert_eq!(fs::read(dir.join("side")).unwrap(), written);
+
+                        for mode in ["--streaming", "--no-streaming"] {
+                            let args =
+                                [&args[..], &[mode, "--json", "--force", "--no-backup"]].concat();
+                            reset();
+                            let output = contract_command(dir, &[&args[..], &["input"]].concat());
+                            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            assert_eq!(json["files"][0]["is_streaming"], false);
+                            assert_eq!(
+                                json["files"][0]["summary"]["added"],
+                                if read_path == "side" {
+                                    0
+                                } else {
+                                    preview_additions
+                                }
+                            );
+                            assert_eq!(fs::read(dir.join("input")).unwrap(), expected);
+                            assert_eq!(fs::read(dir.join("side")).unwrap(), written);
+
+                            reset();
+                            let output = contract_command(
+                                dir,
+                                &[&args[..], &["--dry-run", "input"]].concat(),
+                            );
+                            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            assert_eq!(json["files"][0]["is_streaming"], false);
+                            let changes = json["files"][0]["changes"].as_array().unwrap();
+                            assert_eq!(changes.len(), preview_additions);
+                            assert!(changes.iter().all(|change| change["content"] == "old"));
+                            assert_eq!(fs::read(dir.join("input")).unwrap(), input);
+                            assert_eq!(fs::read(dir.join("side")).unwrap(), b"old\n");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn side_write_buffer_survives_between_file_operands() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let script = ["-e", "1w side", "-e", "1,2r side", "-e", "1R side"];
+    let first = b"1\n2\n";
+    let second = b"3\n4\n";
+    let expected_side = b"1\n3\n";
+    let reset = || {
+        fs::write(dir.join("first"), first).unwrap();
+        fs::write(dir.join("second"), second).unwrap();
+        fs::write(dir.join("side"), b"old\n").unwrap();
+    };
+
+    for dialect in ["-B", "-E"] {
+        reset();
+        let gnu_args = [&["-s"][..], &script, &["first", "second"]].concat();
+        check_gnu_side_effect_script(
+            dir,
+            dialect,
+            &gnu_args,
+            b"",
+            &[first.as_slice(), second].concat(),
+        );
+        for mode in ["--streaming", "--no-streaming"] {
+            reset();
+            let args = [
+                &[dialect, mode, "--json"][..],
+                &script,
+                &["first", "second"],
+            ]
+            .concat();
+            let output = contract_command(dir, &args);
+            let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let files = doc["files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            for file in files {
+                assert_eq!(file["is_streaming"], false);
+                assert_eq!(file["changes"], json!([]));
+            }
+            assert_eq!(fs::read(dir.join("first")).unwrap(), first);
+            assert_eq!(fs::read(dir.join("second")).unwrap(), second);
+            assert_eq!(fs::read(dir.join("side")).unwrap(), expected_side);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn side_reads_respect_stdio_boundaries_and_read_timing() {
+    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_none() {
+        return;
+    }
+    let sed = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let side = dir.join("side");
+    let mut input = b"short\n".to_vec();
+    input.extend(vec![b'x'; 65_541]);
+    input.extend_from_slice(b"\nlast\n");
+
+    for script in [
+        ["-e", "1,3r side", "-e", "2w side"],
+        ["-e", "1,3R side", "-e", "2W side"],
+        ["-e", "2R side", "-e", "2w side"],
+        ["-e", "2w side", "-e", "2R side"],
+        ["-e", "2r side", "-e", "2w side\n2n"],
+        ["-e", "2w side", "-e", "2r side\n2Q"],
+    ] {
+        for initially_exists in [false, true] {
+            let reset = || {
+                if side.exists() {
+                    fs::remove_file(&side).unwrap();
+                }
+                if initially_exists {
+                    fs::write(&side, b"old\n").unwrap();
+                }
+            };
+            for dialect in ["-B", "-E"] {
+                reset();
+                let mut reference = Command::new(&sed);
+                reference
+                    .args((dialect == "-E").then_some("-E"))
+                    .args(script);
+                let reference = run(&mut reference, dir, "C", &input).unwrap();
+                assert!(
+                    reference.status.success(),
+                    "{script:?}: {:?}",
+                    reference.stderr
+                );
+                let written = fs::read(&side).ok();
+
+                reset();
+                let args = [&[dialect][..], &script].concat();
+                let actual = contract_command_with_input(dir, &args, &input);
+                assert!(
+                    actual.stdout == reference.stdout,
+                    "{script:?}, initially_exists={initially_exists}, {dialect}. Expected {} bytes, got {}",
+                    reference.stdout.len(),
+                    actual.stdout.len()
+                );
+                assert_eq!(fs::read(&side).ok(), written, "{script:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_equal_numeric_range_closes_before_branch_reentry() {
     // At the second visit to the print command, the input line number is
     // still 1 and the pattern space has changed to ONE.

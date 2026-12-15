@@ -383,6 +383,7 @@ fn execute_command(
         }
     }
 
+    write_outputs.flush()?;
     let has_changes = !files_to_apply.is_empty();
 
     if dry_run || !has_changes || interactive {
