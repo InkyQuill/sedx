@@ -465,6 +465,26 @@ fn stepped_change_uses_the_last_match_before_the_endpoint_or_eof() {
             &[(2, "deleted"), (4, "deleted"), (6, "modified")],
             "1\n3\n5\nX\n7\n",
         ),
+        (
+            "1,5{ 1~2,10c\\X\n}",
+            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
+            "2\n4\nX\n6\n7\n",
+        ),
+        (
+            "1,5{ 1~2,$c\\X\n}",
+            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
+            "2\n4\nX\n6\n7\n",
+        ),
+        (
+            "1,6{ 2,4{ 1~2,$c\\X\n} }; 6,7{ 1~2,$c\\Y\n}",
+            &[(3, "modified"), (7, "modified")],
+            "1\n2\nX\n4\n5\n6\nY\n",
+        ),
+        (
+            "/^[135]$/{ 1~2,$c\\X\n}",
+            &[(1, "deleted"), (3, "deleted"), (5, "modified")],
+            "2\n4\nX\n6\n7\n",
+        ),
     ] {
         let file = write_file(dir, "input", input);
         let preview = sedx_isolated(dir)
@@ -497,6 +517,35 @@ fn stepped_change_uses_the_last_match_before_the_endpoint_or_eof() {
             .success();
         assert_eq!(read_file(&file), expected_output, "{script}");
     }
+}
+
+#[test]
+fn grouped_stepped_change_preserves_quiet_print_order() {
+    let home = TempDir::new().unwrap();
+    let input = "1\n2\n3\n4\n5\n6\n7\n";
+    let file = write_file(home.path(), "input", input);
+    let script = "p; 1,5{ 1~2,$c\\X\n}; p";
+    let preview = sedx_isolated(home.path())
+        .args(["--streaming", "-n", "--dry-run", "--json", script])
+        .arg(&file)
+        .assert()
+        .success();
+
+    let json: serde_json::Value = serde_json::from_slice(&preview.get_output().stdout).unwrap();
+    let report = &json["files"][0];
+    assert_eq!(report["is_streaming"], true);
+    assert_eq!(
+        report["printed_lines"],
+        serde_json::json!(["1", "2", "2", "3", "4", "4", "5", "6", "6", "7", "7"])
+    );
+    assert_eq!(read_file(&file), input);
+
+    sedx_isolated(home.path())
+        .args(["--streaming", "-n", "--force", "--no-backup", script])
+        .arg(&file)
+        .assert()
+        .success();
+    assert_eq!(read_file(&file), "1\n2\n2\n3\n4\n4\n5\nX\n6\n6\n7\n7\n");
 }
 
 #[test]

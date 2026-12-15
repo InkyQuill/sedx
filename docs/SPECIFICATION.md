@@ -55,7 +55,7 @@ SedX validates regex addresses before executing any command, even for empty inpu
 
 The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four.
 
-In streaming mode, a stepping address followed by a line number selects only step matches up to that line or the end of the input, whichever comes first. An end address of `$` selects step matches through the end of the input. The final step match is the closing line. For example, `1~2,4c\replacement` removes line one, replaces line three, and leaves all other lines intact.
+In streaming mode, a stepping address followed by a line number selects only step matches up to that line or the end of the input, whichever comes first. An end address of `$` selects step matches through the end of the input. The final step match reached by the command is the closing line, taking into account the selection of any enclosing groups. For example, `1~2,4c\replacement` removes line one, replaces line three, and leaves all other lines intact.
 
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
