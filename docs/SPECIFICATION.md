@@ -57,6 +57,8 @@ Close both fields of each substitution. A second substitution joined without a s
 
 For compatibility, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
 
+A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
+
 An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`.
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.

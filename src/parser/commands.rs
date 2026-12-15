@@ -4,10 +4,13 @@ use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow};
 
 pub fn find_command_char(cmd: &str) -> Option<(usize, char)> {
-    const COMMANDS: &str = "sdpqQiachHgGxnNPD:btT=FzrRwW{}";
     let (pos, _) = super::address::scan_address_prefix(cmd).ok()?;
     let ch = cmd[pos..].chars().next()?;
-    COMMANDS.contains(ch).then_some((pos, ch))
+    is_command_char(ch).then_some((pos, ch))
+}
+
+pub(super) fn is_command_char(ch: char) -> bool {
+    "sdpqQiachHgGxnNPD:btT=FzrRwW{}".contains(ch)
 }
 
 pub fn parse_delete(cmd: &str) -> Result<Command> {

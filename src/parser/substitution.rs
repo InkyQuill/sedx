@@ -1,6 +1,6 @@
 use crate::command::{Command, SubstitutionFlags};
-use crate::parser::address::parse_optional_range;
-use crate::parser::commands::find_command_char;
+use crate::parser::address::{parse_optional_range, scan_address_prefix};
+use crate::parser::commands::{find_command_char, is_command_char};
 use anyhow::{Result, anyhow, bail};
 
 /// Fold a raw sed-flag character sequence into a SubstitutionFlags value.
@@ -41,15 +41,21 @@ pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> 
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
-    let joined_insert = flags.ends_with('i') && after_flags.starts_with('\\');
+    let separator_error =
+        || anyhow!("unexpected content after substitution command (expected ';')");
+    if flags.ends_with('i') && after_flags.starts_with('\\') {
+        return Err(separator_error());
+    }
     // Trailing digits can begin either a match number or an address.
     let numeric_start = flags.trim_end_matches(|ch: char| ch.is_ascii_digit()).len();
     let next = &tail[numeric_start..];
-    let missing_separator = match find_command_char(next) {
-        Some((pos, 's')) => {
+    let (pos, _) = scan_address_prefix(next)?;
+    let address = &next[..pos];
+    let missing_separator = match next[pos..].chars().next() {
+        Some('s') => {
             let fields = &next[pos + 1..];
             // A digit alone can be a match number.
-            let has_explicit_address = next[..pos].trim().chars().any(|ch| !ch.is_ascii_digit());
+            let has_explicit_address = address.trim().chars().any(|ch| !ch.is_ascii_digit());
             let starts_substitution = fields.chars().next().is_some_and(|delimiter| {
                 if in_group && delimiter == '}' {
                     let rest = fields[1..].trim_start();
@@ -77,11 +83,13 @@ pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> 
             });
             has_explicit_address || starts_substitution
         }
-        Some((_, '}')) | None => false,
-        Some(_) => true,
+        Some(ch) if ch != '}' && is_command_char(ch) => true,
+        // A pattern address belongs to a separate command even if the command
+        // is missing or its letter is invalid.
+        _ => address.contains(['/', '\\']),
     };
-    if joined_insert || missing_separator {
-        bail!("unexpected content after substitution command (expected ';')");
+    if missing_separator {
+        return Err(separator_error());
     }
     Ok(())
 }

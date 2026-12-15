@@ -496,6 +496,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "s/foo/bar//bar/s/bar/baz/",
         "s/foo/bar/s;p;p;",
         "s/foo/bar//bar/d",
+        "s/foo/bar//bar/",
         "s/foo/bar/d",
         "s/foo/bar/1s;p;p;",
         "s/foo/bar/s/bar/baz",
@@ -553,6 +554,8 @@ fn substitution_requires_a_separator_before_the_next_command() {
         "{s/foo/bar/s;p;p;}",
         "{{s/foo/bar/gis;p;p;}}",
         "{s/foo/bar//bar/d}",
+        "{s/foo/bar//bar/}",
+        "{s/foo/bar//xyz};s/foo/bar/",
         r"{{s/foo/bar/g\#b;{a}r#p}}",
         "{s/foo/bar/1,2d}",
         "{s/foo/bar/$p}",
@@ -634,6 +637,45 @@ fn substitution_requires_a_separator_before_the_next_command() {
                 .success()
                 .stderr(predicate::str::is_empty());
             assert_eq!(common::read_file(&path), output, "{mode}: {script}");
+        }
+    }
+}
+
+#[test]
+fn malformed_address_after_substitution_is_rejected_before_writing() {
+    let home = TempDir::new().unwrap();
+    let input = "foo foo\n";
+    for (tail, diagnostic) in [
+        ("/xyz", "pattern address is missing closing '/'"),
+        ("gi2/xyz", "pattern address is missing closing '/'"),
+        ("1,/xyz", "pattern address is missing closing '/'"),
+        (r"g\🦀xyz", "pattern address is missing closing '🦀'"),
+    ] {
+        let command = format!("s/foo/bar/{tail}");
+        let error = sedx::parser::substitution::parse_substitution(&command).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{command}: {error}");
+
+        for script in [command.clone(), format!("{{{command}}}")] {
+            let error = parse_sed_expression(&script).unwrap_err();
+            assert!(error.to_string().contains(diagnostic), "{script}: {error}");
+            common::sedx_isolated(home.path())
+                .args(["-e", &script])
+                .write_stdin(input)
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic));
+
+            for mode in ["--streaming", "--no-streaming"] {
+                let path = common::write_file(home.path(), "input.txt", input);
+                common::sedx_isolated(home.path())
+                    .args([mode, "-e", &script])
+                    .arg(&path)
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains(diagnostic));
+                assert_eq!(common::read_file(&path), input, "{mode}: {script}");
+            }
         }
     }
 }
