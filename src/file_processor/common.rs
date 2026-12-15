@@ -428,9 +428,9 @@ impl FileEffects {
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
-        // Metadata alone has no selection. Explicit input reads still report
-        // the physical lines that quiet mode suppresses.
-        preview_selection && (!self.metadata || self.input_read)
+        // Metadata alone has no selection. Reads and exits can suppress
+        // physical input records even when the script also prints metadata.
+        preview_selection && (!self.metadata || self.input_read || self.quit)
     }
 }
 

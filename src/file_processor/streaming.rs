@@ -185,21 +185,6 @@ fn record_selected_pattern(
     Ok(())
 }
 
-fn write_appended_lines(
-    writer: &mut OutputWriter<impl Write>,
-    changes: &mut Vec<LineChange>,
-    appended_after: &mut Vec<&str>,
-    effects: &mut FileEffects,
-) -> Result<()> {
-    for text in appended_after.drain(..) {
-        writer
-            .emit_added(text, changes)
-            .context("Failed to write appended text")?;
-        effects.edited = true;
-    }
-    Ok(())
-}
-
 fn flatten_commands<'a>(
     commands: &'a [Command],
     entries: &mut Vec<(&'a Command, MixedRangeKey, usize)>,
@@ -358,6 +343,34 @@ impl StreamProcessor {
                 old_content: None,
             });
         }
+    }
+
+    fn emit_added(
+        &mut self,
+        writer: &mut OutputWriter<impl Write>,
+        changes: &mut Vec<LineChange>,
+        text: &str,
+    ) -> Result<()> {
+        if writer.collect_changes {
+            self.flush_buffer_to_changes(changes);
+            self.context_lines_to_read = self.context_size;
+        }
+        writer.emit_added(text, changes)?;
+        self.effects.edited = true;
+        Ok(())
+    }
+
+    fn write_appended_lines(
+        &mut self,
+        writer: &mut OutputWriter<impl Write>,
+        changes: &mut Vec<LineChange>,
+        appended_after: &mut Vec<&str>,
+    ) -> Result<()> {
+        for text in appended_after.drain(..) {
+            self.emit_added(writer, changes, text)
+                .context("Failed to write appended text")?;
+        }
+        Ok(())
     }
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -637,6 +650,8 @@ impl StreamProcessor {
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
         self.effects = FileEffects::default();
+        self.context_lines_to_read = 0;
+        self.context_buffer.clear();
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
         let mut negated_step_changes = HashMap::new();
@@ -772,9 +787,7 @@ impl StreamProcessor {
                     Command::Insert { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
-                        self.effects.edited = true;
-                        writer
-                            .emit_added(text, &mut changes)
+                        self.emit_added(&mut writer, &mut changes, text)
                             .context("Failed to write inserted text")?;
                     }
                     Command::Append { text, address }
@@ -893,7 +906,6 @@ impl StreamProcessor {
                                             },
                                             current_original_line,
                                             processed_line,
-                                            false,
                                         );
                                     }
                                     record_selected_pattern(
@@ -915,11 +927,10 @@ impl StreamProcessor {
                                         source_line_content(&original_bytes).to_owned();
                                     current_original_line = processed_line.clone();
                                     unchanged_cycles = false;
-                                    write_appended_lines(
+                                    self.write_appended_lines(
                                         &mut writer,
                                         &mut changes,
                                         &mut appended_after,
-                                        &mut self.effects,
                                     )?;
                                     pattern_output_line = None;
                                     output_start = writer.next_line;
@@ -951,11 +962,10 @@ impl StreamProcessor {
                                     line_num += 1;
                                     self.current_line = line_num;
                                     self.current_is_last_line = lines.peek().is_none();
-                                    write_appended_lines(
+                                    self.write_appended_lines(
                                         &mut writer,
                                         &mut changes,
                                         &mut appended_after,
-                                        &mut self.effects,
                                     )?;
                                     current_original_line.push('\n');
                                     let next_content = source_line_content(&next_line);
@@ -1200,11 +1210,15 @@ impl StreamProcessor {
                         },
                         current_original_line,
                         processed_line,
-                        has_append,
                     );
                 }
             }
 
+            // At EOF, n finishes the current cycle. Its queued output
+            // belongs to the same selection as the last suppressed pattern.
+            if self.no_default_output && suppress_default_output {
+                self.write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
+            }
             if !skip_line || discarded_with_selection {
                 record_selected_pattern(
                     &mut self.pattern_edits,
@@ -1215,12 +1229,7 @@ impl StreamProcessor {
                     report_replacement_source,
                 )?;
             }
-            write_appended_lines(
-                &mut writer,
-                &mut changes,
-                &mut appended_after,
-                &mut self.effects,
-            )?;
+            self.write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
 
             if should_quit_after_line {
                 if flush_on_quit && writer.pending_lf {
@@ -1263,7 +1272,8 @@ impl StreamProcessor {
             }
         }
 
-        self.flush_buffer_to_changes(&mut changes);
+        // Buffered lines are waiting for a later change to make them context.
+        self.context_buffer.clear();
         if collect_changes {
             self.spool_changes(&mut changes)?;
         }
@@ -1291,7 +1301,6 @@ impl StreamProcessor {
         position: PatternPosition<'_>,
         current_original_line: String,
         processed_line: String,
-        has_append: bool,
     ) {
         let line_changed = processed_line != current_original_line
             || position.original_bytes.ends_with('\n') != position.terminated;
@@ -1321,47 +1330,60 @@ impl StreamProcessor {
                     sources,
                 }]),
             };
-            self.flush_buffer_to_changes(changes);
-            changes.extend(edit.selected_changes(
+            for change in edit.selected_changes(
                 &old,
                 &new,
-                false,
+                self.context_size > 0,
                 |line| source_line_content(line).to_owned(),
                 |line| source_line_content(line).to_owned(),
-            ));
-            self.context_lines_to_read = self.context_size;
+            ) {
+                self.record_output_change(changes, change);
+            }
             return;
         }
 
         let line_num = position.output_start.unwrap_or(position.input_end);
-        let change_type = if line_changed {
-            ChangeType::Modified
-        } else {
-            ChangeType::Unchanged
-        };
+        if line_changed || self.context_size > 0 && !processed_line.contains('\n') {
+            self.record_output_change(
+                changes,
+                LineChange {
+                    line_number: line_num,
+                    change_type: if line_changed {
+                        ChangeType::Modified
+                    } else {
+                        ChangeType::Unchanged
+                    },
+                    content: processed_line,
+                    old_content: line_changed.then_some(current_original_line),
+                },
+            );
+        } else if self.context_size > 0 {
+            for (index, content) in processed_line.split('\n').enumerate() {
+                self.record_output_change(
+                    changes,
+                    LineChange {
+                        line_number: line_num + index,
+                        change_type: ChangeType::Unchanged,
+                        content: content.to_owned(),
+                        old_content: None,
+                    },
+                );
+            }
+        }
+    }
 
-        if line_changed || has_append {
+    fn record_output_change(&mut self, changes: &mut Vec<LineChange>, change: LineChange) {
+        if change.change_type != ChangeType::Unchanged {
             self.flush_buffer_to_changes(changes);
-            changes.push(LineChange {
-                line_number: line_num,
-                change_type,
-                content: processed_line,
-                old_content: line_changed.then_some(current_original_line),
-            });
+            changes.push(change);
             self.context_lines_to_read = self.context_size;
         } else if self.context_lines_to_read > 0 {
-            changes.push(LineChange {
-                line_number: line_num,
-                change_type,
-                content: processed_line,
-                old_content: None,
-            });
+            changes.push(change);
             self.context_lines_to_read -= 1;
         } else {
             self.context_buffer
-                .push_back((line_num, processed_line, change_type));
-
-            while self.context_buffer.len() > self.context_size {
+                .push_back((change.line_number, change.content, change.change_type));
+            if self.context_buffer.len() > self.context_size {
                 self.context_buffer.pop_front();
             }
         }

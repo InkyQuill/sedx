@@ -952,6 +952,129 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
 }
 
 #[test]
+fn deferred_append_reports_physical_output_in_emission_order() {
+    // GNU sed 4.10, LC_ALL=C: pass the append and the remaining commands
+    // as separate -e arguments so the latter are not part of the text.
+    let input = "a\r\nb\nc";
+    for (script, output, rows) in [
+        (
+            r"1a\M;1n;2Q",
+            "a\r\nM\n",
+            &["L1: = a\r", "L2: + M", "L2: - b", "L3: - c"][..],
+        ),
+        (
+            r"1a\M;1n;2q",
+            "a\r\nM\nb\n",
+            &["L1: = a\r", "L2: + M", "L3: = b", "L3: - c"],
+        ),
+        (
+            r"1a\M;1N;2Q",
+            "M\n",
+            &["L1: + M", "L1: - a\r", "L2: - b", "L3: - c"],
+        ),
+        (
+            r"1a\M;1N;2q",
+            "M\na\r\nb\n",
+            &["L1: + M", "L2: = a\r", "L3: = b", "L3: - c"],
+        ),
+        (
+            r"1a\M;1n",
+            "a\r\nM\nb\nc",
+            &["L1: = a\r", "L2: + M", "L3: = b", "L4: = c"],
+        ),
+        (
+            r"1a\M;1N",
+            "M\na\r\nb\nc",
+            &["L1: + M", "L2: = a\r", "L3: = b"],
+        ),
+        (
+            r"1a\M;1n;2s/b/B/",
+            "a\r\nM\nB\nc",
+            &["L1: = a\r", "L2: + M", "L3: ~ B", "L4: = c"],
+        ),
+        (
+            r"1a\M;1N;2s/a/A/",
+            "M\nA\r\nb\nc",
+            &["L1: + M", "L2: ~ A\r", "L3: = b", "L4: = c"],
+        ),
+    ] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for dialect in ["-B", "-E"] {
+                let dir = tempdir().unwrap();
+                for name in ["preview", "apply"] {
+                    fs::write(dir.path().join(name), input).unwrap();
+                }
+                let stdin = contract_command_with_input(
+                    dir.path(),
+                    &[dialect, "-e", script],
+                    input.as_bytes(),
+                );
+                assert_eq!(stdin.stdout, output.as_bytes());
+                let args = [mode, dialect, "-e", script];
+                let command = |suffix: &[&str]| {
+                    contract_command(dir.path(), &[args.as_slice(), suffix].concat()).stdout
+                };
+                for (flags, show_context) in [
+                    (&["--dry-run", "preview"][..], true),
+                    (&["--dry-run", "--no-context", "preview"][..], false),
+                ] {
+                    let text = String::from_utf8(command(flags)).unwrap();
+                    let actual: Vec<_> = text
+                        .split('\n')
+                        .filter(|line| line.starts_with('L'))
+                        .collect();
+                    let expected: Vec<_> = rows
+                        .iter()
+                        .copied()
+                        .filter(|line| show_context || !line.contains(": = "))
+                        .collect();
+                    assert_eq!(actual, expected, "{mode} {dialect} {script}");
+                }
+                for flags in [
+                    &["--dry-run", "--json", "preview"][..],
+                    &["--json", "apply"][..],
+                ] {
+                    let report: Value = serde_json::from_slice(&command(flags)).unwrap();
+                    let actual: Vec<_> = report["files"][0]["changes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|change| {
+                            let marker = match change["change_type"].as_str().unwrap() {
+                                "added" => "+",
+                                "deleted" => "-",
+                                "modified" => "~",
+                                "unchanged" => "=",
+                                other => panic!("Unexpected change type {other}"),
+                            };
+                            format!(
+                                "L{}: {marker} {}",
+                                change["line_number"],
+                                change["content"].as_str().unwrap()
+                            )
+                        })
+                        .collect();
+                    let expected: Vec<_> = rows
+                        .iter()
+                        .copied()
+                        .filter(|line| mode == "--streaming" || !line.contains(": = "))
+                        .collect();
+                    assert_eq!(actual, expected, "{mode} {dialect} {script}");
+                }
+                assert_eq!(
+                    fs::read(dir.path().join("preview")).unwrap(),
+                    input.as_bytes()
+                );
+                assert_eq!(
+                    fs::read(dir.path().join("apply")).unwrap(),
+                    output.as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn quiet_metadata_is_separate_from_file_selection() {
     for mode in ["--streaming", "--no-streaming"] {
         for dialect in ["-B", "-E"] {
@@ -960,7 +1083,11 @@ fn quiet_metadata_is_separate_from_file_selection() {
                 ("2=", "a\r", vec![], None, 0),
                 ("1=", "a\r\nb", vec!["1"], None, 0),
                 ("1{=;}", "a\r\nb", vec!["1"], None, 0),
-                ("=;1q", "a\r\nb", vec!["1"], None, 0),
+                ("1=;1q", "a\r\nb", vec!["1"], None, 2),
+                ("1=;1Q", "a\r\nb", vec!["1"], None, 2),
+                ("1{=;q;}", "a\r\nb", vec!["1"], None, 2),
+                ("1{=;Q;}", "a\r\nb", vec!["1"], None, 2),
+                ("1=;9q", "a\r\nb", vec!["1"], None, 0),
                 ("q", "a\r\nb", vec![], None, 2),
                 ("1{q;}", "a\r\nb", vec![], None, 2),
                 ("1Q", "a\r\nb", vec![], None, 2),
