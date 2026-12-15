@@ -642,6 +642,57 @@ fn substitution_requires_a_separator_before_the_next_command() {
 }
 
 #[test]
+fn joined_substitution_can_contain_command_boundaries_in_its_fields() {
+    let home = TempDir::new().unwrap();
+    for (fields, input) in [
+        ("p;:xpBAZp", "foo;:x\n"),
+        ("g}gBAZg", "foo}\n"),
+        (r"i;:x\;iBAZi", "foo;:x;\n"),
+        ("2;:x2BAZ2", "foo;:x\n"),
+    ] {
+        let script = format!("{{s/foo/bar/s{fields}}}");
+        let error = parse_sed_expression(&script).unwrap_err();
+        assert!(
+            error.to_string().contains("expected ';'"),
+            "{script}: {error}"
+        );
+        common::sedx_isolated(home.path())
+            .args(["-e", &script])
+            .write_stdin(input)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("expected ';'"));
+
+        let separated = format!("{{s/foo/bar/;s{fields}}}");
+        common::sedx_isolated(home.path())
+            .args(["-e", &separated])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout("barBAZ\n");
+
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = common::write_file(home.path(), "input.txt", input);
+            common::sedx_isolated(home.path())
+                .args([mode, "-e", &script])
+                .arg(&path)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains("expected ';'"));
+            assert_eq!(common::read_file(&path), input, "{mode}: {script}");
+
+            common::sedx_isolated(home.path())
+                .args([mode, "-e", &separated])
+                .arg(&path)
+                .assert()
+                .success();
+            assert_eq!(common::read_file(&path), "barBAZ\n", "{mode}: {separated}");
+        }
+    }
+}
+
+#[test]
 fn malformed_address_after_substitution_is_rejected_before_writing() {
     let home = TempDir::new().unwrap();
     let input = "foo foo\n";

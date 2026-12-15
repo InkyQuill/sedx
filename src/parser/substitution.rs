@@ -72,14 +72,24 @@ pub(super) fn check_substitution_tail(tail: &str, in_group: bool) -> Result<()> 
                 let end = super::find_unescaped(fields, |ch| matches!(ch, ';' | '}'))
                     .unwrap_or(fields.len());
                 let field_prefix = &fields[..end];
-                // Resolve ambiguous legacy suffixes such as "sg" before looking
-                // at the next command. A non-flag or a second delimiter before
-                // the boundary marks a joined substitution, even if incomplete.
-                !field_prefix.trim_end().chars().all(is_substitution_flag)
+                // A non-flag or a second delimiter before the boundary marks
+                // a joined substitution, even if incomplete.
+                if !field_prefix.trim_end().chars().all(is_substitution_flag)
                     || super::find_unescaped(&field_prefix[delimiter.len_utf8()..], |ch| {
                         ch == delimiter
                     })
                     .is_some()
+                {
+                    return true;
+                }
+
+                // The apparent suffix may open a field that spans the first
+                // semicolon or brace. Require a command boundary after both
+                // fields so "sg;s/g/g/" keeps its legacy interpretation.
+                substitution_fields(fields).is_ok_and(|(_, _, tail)| {
+                    let rest = tail.trim_start_matches(is_substitution_flag).trim_start();
+                    rest.is_empty() || rest.starts_with(';') || (in_group && rest.starts_with('}'))
+                })
             });
             has_explicit_address || starts_substitution
         }

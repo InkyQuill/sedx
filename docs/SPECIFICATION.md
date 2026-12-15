@@ -59,7 +59,7 @@ For compatibility, legacy suffixes such as `sg` and `2s` are accepted at unambig
 
 A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
 
-An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`.
+An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`. A flag letter can also serve as a delimiter. In `{s/foo/bar/;sp;:xpBAZp}`, the first semicolon separates the commands and the second belongs to the pattern `;:x`. Omitting the first semicolon makes the script ambiguous.
 
 Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
 
