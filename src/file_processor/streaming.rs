@@ -791,8 +791,8 @@ impl StreamProcessor {
                                 range_key,
                             )?,
                         };
-                        if should_apply && !self.hold_space.is_empty() {
-                            processed_line = self.hold_space.clone();
+                        if should_apply {
+                            processed_line.clone_from(&self.hold_space);
                             line_changed = true;
                         }
                     }
@@ -805,7 +805,7 @@ impl StreamProcessor {
                                 range_key,
                             )?,
                         };
-                        if should_apply && !self.hold_space.is_empty() {
+                        if should_apply {
                             processed_line.push('\n');
                             processed_line.push_str(&self.hold_space);
                             line_changed = true;
@@ -1194,8 +1194,8 @@ impl StreamProcessor {
                                                     range_key,
                                                 )?,
                                         };
-                                        if should_apply && !self.hold_space.is_empty() {
-                                            processed_line = self.hold_space.clone();
+                                        if should_apply {
+                                            processed_line.clone_from(&self.hold_space);
                                             line_changed = true;
                                         }
                                     }
@@ -1209,7 +1209,7 @@ impl StreamProcessor {
                                                     range_key,
                                                 )?,
                                         };
-                                        if should_apply && !self.hold_space.is_empty() {
+                                        if should_apply {
                                             processed_line.push('\n');
                                             processed_line.push_str(&self.hold_space);
                                             line_changed = true;

@@ -725,9 +725,7 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::GetAppend { .. } => {
-                if !state.pattern_space.is_empty() {
-                    state.pattern_space.push('\n');
-                }
+                state.pattern_space.push('\n');
                 state.pattern_space.push_str(&state.hold_space);
                 Ok(CycleResult::Continue)
             }
