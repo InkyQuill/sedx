@@ -54,7 +54,7 @@ matrix against the recorded GNU results, so it needs no GNU sed installation.
 
 The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
 cases, 12 BRE cases, six insertion combinations, an explicit line-number
-print and five neighboring controls. The report logs each ID, input, locale,
+print, five neighboring controls and 11 record and output cases. The report logs each ID, input, locale,
 dialect and argument vector, with the first differing byte offset and final
 LF for byte differences. Each file run uses a fresh file. GNU sed writes its
 transformed data to stdout. SedX writes transformed bytes to disk and reports

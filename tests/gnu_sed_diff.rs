@@ -131,6 +131,8 @@ struct Case {
     input: Bytes,
     gnu_script: String,
     sedx_script: Option<String>,
+    #[serde(default)]
+    quiet: bool,
     gnu: Observation,
     file: Bytes,
     #[serde(default)]
@@ -145,6 +147,7 @@ impl Case {
         self.dialect
             .gnu_flag()
             .into_iter()
+            .chain(self.quiet.then_some("-n"))
             .chain(["--sandbox", "-e", &self.gnu_script])
             .chain(file.then_some("input"))
             .collect()
@@ -156,7 +159,9 @@ impl Case {
         } else {
             self.sedx_script.as_ref().unwrap_or(&self.gnu_script)
         };
-        let mut args = vec![self.dialect.sedx_flag(), "-e", script];
+        let mut args = vec![self.dialect.sedx_flag()];
+        args.extend(self.quiet.then_some("-n"));
+        args.extend(["-e", script]);
         if let Some(flag) = mode.flag() {
             args.extend([flag, "--force", "--no-backup", "--json", "input"]);
         }
@@ -344,7 +349,7 @@ fn observe_sedx(case: &Case, mode: Mode, original: bool) -> Result<Observation, 
             let doc: Value = serde_json::from_slice(&actual.stdout.0)
                 .map_err(|e| format!("invalid JSON: {e}; stdout={:?}", actual.stdout))?;
             let files = doc["files"].as_array().ok_or("missing JSON files array")?;
-            if doc["expression"] != args[2] {
+            if doc["expression"] != args[usize::from(case.quiet) + 2] {
                 return Err(format!("wrong JSON expression: {doc}"));
             }
             if actual.status == 0 {
@@ -468,6 +473,17 @@ fn compatibility_matrix() {
         "ere-no-final-lf",
         "ere-invalid",
         "mixed-eol-edit",
+        "record-empty",
+        "record-cr-without-lf",
+        "record-delete-duplicate",
+        "record-join-split",
+        "record-hold-append",
+        "record-quiet-print",
+        "record-quiet-collapse",
+        "record-append-before-next",
+        "record-restart",
+        "record-quit",
+        "record-quit-discard",
     ];
     for id in audit_ids.chain(control_ids.map(str::to_owned)) {
         if !ids.contains(&id) {
@@ -546,10 +562,10 @@ fn check_file_contract(mode: &str) {
         }
         assert!(!backups.exists());
     };
-    let run_edit = |script: &str, preview: bool| {
+    let run_edit = |script: &str, preview: bool, operand: &str| {
         let mut args = vec![mode, "--json", "--no-context", "-B", "-e", script];
         args.extend(preview.then_some("--dry-run"));
-        args.push("input");
+        args.push(operand);
         let output = contract_command(dir, &args);
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(document["expression"], script);
@@ -560,9 +576,9 @@ fn check_file_contract(mode: &str) {
     };
 
     let print = r"1i\aa;1d;4=";
-    let preview = run_edit(print, true);
+    let preview = run_edit(print, true, "input");
     check_untouched();
-    let applied = run_edit(print, false);
+    let applied = run_edit(print, false, "input");
     check_untouched();
     assert_eq!(preview, applied);
     assert_eq!(applied["printed_lines"], json!(["4"]));
@@ -573,10 +589,14 @@ fn check_file_contract(mode: &str) {
     );
 
     let change = "2s/bb/XX/";
-    let preview = run_edit(change, true);
+    let mut preview = run_edit(change, true, "input");
     check_untouched();
-    let applied = run_edit(change, false);
+    let edited_file = dir.join("edited");
+    fs::copy(&file, &edited_file).unwrap();
+    let applied = run_edit(change, false, "edited");
+    preview["path"] = applied["path"].clone();
     assert_eq!(preview, applied);
+    assert_eq!(fs::read(file).unwrap(), input);
     assert_eq!(applied["printed_lines"], json!([]));
     assert_eq!(
         applied["changes"],
@@ -595,10 +615,7 @@ fn check_file_contract(mode: &str) {
         .unwrap();
     assert_eq!(fixture.input.0, input);
     assert_eq!(fixture.gnu_script, change);
-    let edited = fixture.known.get(mode).map_or(&fixture.file, |known| {
-        known.observation.file.as_ref().unwrap()
-    });
-    assert_eq!(fs::read(&file).unwrap(), edited.0);
+    assert_eq!(fs::read(&edited_file).unwrap(), fixture.file.0);
 
     let operations: Vec<_> = fs::read_dir(backups)
         .unwrap()
@@ -617,7 +634,7 @@ fn check_file_contract(mode: &str) {
     assert_eq!(original, input);
     let id = metadata["id"].as_str().unwrap();
     contract_command(dir, &["rollback", id]);
-    assert_eq!(fs::read(file).unwrap(), input);
+    assert_eq!(fs::read(edited_file).unwrap(), input);
 }
 
 #[test]
@@ -628,4 +645,86 @@ fn streaming_file_contract() {
 #[test]
 fn in_memory_file_contract() {
     check_file_contract("--no-streaming");
+}
+
+#[test]
+fn record_provenance_matches_in_both_file_reports() {
+    for (script, quiet, input, expected) in [
+        (
+            r"1N;2s/dup/X\nY/",
+            false,
+            "dup\r\ndup\r\nlast",
+            json!([
+                {"line_number": 1, "change_type": "modified", "content": "X", "old_content": "dup\r"},
+                {"line_number": 2, "change_type": "added", "content": "Y\r", "old_content": null}
+            ]),
+        ),
+        (
+            "2P",
+            true,
+            "dup\r\ndup\r\nlast",
+            json!([
+                {"line_number": 1, "change_type": "deleted", "content": "dup\r", "old_content": null},
+                {"line_number": 3, "change_type": "deleted", "content": "last", "old_content": null}
+            ]),
+        ),
+        (
+            r"1i\Z;1D;2a\W",
+            false,
+            "aa\r\nbb\n",
+            json!([
+                {"line_number": 1, "change_type": "added", "content": "Z", "old_content": null},
+                {"line_number": 1, "change_type": "deleted", "content": "aa\r", "old_content": null},
+                {"line_number": 3, "change_type": "added", "content": "W", "old_content": null}
+            ]),
+        ),
+    ] {
+        for mode in ["--streaming", "--no-streaming"] {
+            let dir = tempdir().unwrap();
+            let input_path = dir.path().join("input");
+            fs::write(&input_path, input).unwrap();
+            let mut args = vec![mode, "--no-context", "--json", "--dry-run", "-B"];
+            args.extend(quiet.then_some("-n"));
+            args.extend(["-e", script, "input"]);
+            let output = contract_command(dir.path(), &args);
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let changes: Vec<_> = report["files"][0]["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|change| change["change_type"] != "unchanged")
+                .collect();
+            assert_eq!(json!(changes), expected, "{mode} {script}");
+            assert_eq!(fs::read(input_path).unwrap(), input.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn decoding_failure_leaves_source_bytes_untouched() {
+    for mode in ["--streaming", "--no-streaming"] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("input");
+        let input = b"before\r\n\xffafter";
+        fs::write(&file, input).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let output = run(
+            Command::new(env!("CARGO_BIN_EXE_sedx")).args([
+                mode,
+                "--json",
+                "-B",
+                "-e",
+                "s/before/X/",
+                "input",
+            ]),
+            dir.path(),
+            "C",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode}: {output:?}");
+        assert_eq!(fs::read(&file).unwrap(), input);
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+        assert!(!dir.path().join("state/.sedx/backups").exists());
+    }
 }

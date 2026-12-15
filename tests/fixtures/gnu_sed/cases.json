@@ -468,10 +468,7 @@
     "gnu_script": "1i\\\naa\n1d\n4h;4g",
     "sedx_script": "1i\\aa;1d;4h;4g",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-02",
@@ -482,10 +479,7 @@
     "gnu_script": "1i\\\naa\n1d\n4h;4G;4s/\\n.*//",
     "sedx_script": "1i\\aa;1d;4h;4G;4s/\\n.*//",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-03",
@@ -496,10 +490,7 @@
     "gnu_script": "1i\\\naa\n1d\n4q",
     "sedx_script": "1i\\aa;1d;4q",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-04",
@@ -510,10 +501,7 @@
     "gnu_script": "1i\\\naa\n1d\n4h;4x",
     "sedx_script": "1i\\aa;1d;4h;4x",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-05",
@@ -524,10 +512,7 @@
     "gnu_script": "1i\\\naa\n1d\n4s/Z/Y/",
     "sedx_script": "1i\\aa;1d;4s/Z/Y/",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-06",
@@ -538,10 +523,7 @@
     "gnu_script": "1i\\\naa\n1d\n4h;4H;4g;4s/\\n.*//",
     "sedx_script": "1i\\aa;1d;4h;4H;4g;4s/\\n.*//",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
-    "file": "aa\nbb\ncc\ndd\r\n",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\ndd\n", "stderr": ""}
-    }
+    "file": "aa\nbb\ncc\ndd\r\n"
   },
   {
     "id": "insert-print-number",
@@ -555,10 +537,9 @@
     "file": "aa\nbb\ncc\ndd\r\n",
     "printed": ["4"],
     "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "aa\nbb\ncc\n4\ndd\n", "stderr": ""},
-      "stdin-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "stderr": ""},
-      "--streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []},
-      "--no-streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\n", "printed": []}
+      "stdin-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "stderr": ""},
+      "--streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "printed": []},
+      "--no-streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "printed": []}
     }
   },
   {
@@ -589,12 +570,7 @@
     "input": "ab",
     "gnu_script": "s/(ab)/X/",
     "gnu": {"status": 0, "stdout": "X", "stderr": ""},
-    "file": "X",
-    "known": {
-      "stdin": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "X\n", "stderr": ""},
-      "--streaming": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []},
-      "--no-streaming": {"task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e", "status": 0, "stdout": "", "stderr": "", "file": "X\n", "printed": []}
-    }
+    "file": "X"
   },
   {
     "id": "ere-invalid",
@@ -619,30 +595,170 @@
       "stdout": "aa\nXX\ncc\ndd\r\n",
       "stderr": ""
     },
-    "file": "aa\nXX\ncc\ndd\r\n",
-    "known": {
-      "stdin": {
-        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
-        "status": 0,
-        "stdout": "aa\nXX\ncc\ndd\n",
-        "stderr": ""
-      },
-      "--streaming": {
-        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
-        "status": 0,
-        "stdout": "",
-        "stderr": "",
-        "file": "aa\nXX\ncc\ndd\n",
-        "printed": []
-      },
-      "--no-streaming": {
-        "task": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
-        "status": 0,
-        "stdout": "",
-        "stderr": "",
-        "file": "aa\nXX\ncc\ndd\n",
-        "printed": []
-      }
-    }
+    "file": "aa\nXX\ncc\ndd\r\n"
+  },
+  {
+    "id": "record-empty",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "",
+    "gnu_script": "s/a/X/",
+    "gnu": {
+      "status": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "file": ""
+  },
+  {
+    "id": "record-cr-without-lf",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r",
+    "gnu_script": "s/\\r//",
+    "gnu": {
+      "status": 0,
+      "stdout": "a",
+      "stderr": ""
+    },
+    "file": "a"
+  },
+  {
+    "id": "record-delete-duplicate",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "dup\r\ndup\r\ntail",
+    "gnu_script": "1d;2s/dup/end/",
+    "gnu": {
+      "status": 0,
+      "stdout": "end\r\ntail",
+      "stderr": ""
+    },
+    "file": "end\r\ntail"
+  },
+  {
+    "id": "record-join-split",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "dup\r\ndup\r\nlast",
+    "gnu_script": "1N;2s/dup/X\\nY/",
+    "gnu": {
+      "status": 0,
+      "stdout": "X\nY\r\ndup\r\nlast",
+      "stderr": ""
+    },
+    "file": "X\nY\r\ndup\r\nlast"
+  },
+  {
+    "id": "record-hold-append",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r\nb\nc",
+    "gnu_script": "1,2H;3g",
+    "gnu": {
+      "status": 0,
+      "stdout": "a\r\nb\n\na\r\nb\n",
+      "stderr": ""
+    },
+    "file": "a\r\nb\n\na\r\nb\n"
+  },
+  {
+    "id": "record-quiet-print",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "dup\r\ndup\r\nlast",
+    "gnu_script": "2P",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "dup\r\n",
+      "stderr": ""
+    },
+    "file": "dup\r\n",
+    "printed": [
+      "dup\r"
+    ]
+  },
+  {
+    "id": "record-quiet-collapse",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\r\nbb",
+    "gnu_script": "N;s/\\n//p",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "aa\rbb",
+      "stderr": ""
+    },
+    "file": "aa\rbb",
+    "printed": [
+      "aa\rbb"
+    ]
+  },
+  {
+    "id": "record-append-before-next",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r\nb",
+    "gnu_script": "1a\\\ninserted\n1N",
+    "sedx_script": "1a\\inserted;1N",
+    "gnu": {
+      "status": 0,
+      "stdout": "inserted\na\r\nb",
+      "stderr": ""
+    },
+    "file": "inserted\na\r\nb"
+  },
+  {
+    "id": "record-restart",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r\nb\nc",
+    "gnu_script": "1N;/^a/D",
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nc",
+      "stderr": ""
+    },
+    "file": "b\nc"
+  },
+  {
+    "id": "record-quit",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r",
+    "gnu_script": "s/Z/Y/;q",
+    "gnu": {
+      "status": 0,
+      "stdout": "a\r\n",
+      "stderr": ""
+    },
+    "file": "a\r\n"
+  },
+  {
+    "id": "record-quit-discard",
+    "source": "c174fda5-c6b8-48d4-9ce5-f75307fe882e",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\r\nb",
+    "gnu_script": "1a\\\ninserted\nQ",
+    "sedx_script": "1a\\inserted;Q",
+    "gnu": {
+      "status": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "file": ""
   }
 ]

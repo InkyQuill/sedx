@@ -141,16 +141,14 @@ fn execute_stdin(
     path_policy::validate_script(&commands)?;
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
-    let lines: Vec<String> = input.lines().map(|s| s.to_string()).collect();
 
     let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
     processor.set_no_default_output(quiet);
     processor.set_dry_run(dry_run);
 
-    let result_lines = processor.apply_cycle_based(lines)?;
-    for line in result_lines {
-        println!("{}", line);
-    }
+    io::stdout()
+        .lock()
+        .write_all(processor.apply_stdin(&input)?.as_bytes())?;
     Ok(())
 }
 
@@ -199,7 +197,6 @@ fn execute_command(
 
     let mut diffs = Vec::new();
     let mut files_to_apply = Vec::new();
-    let mut streaming_files = HashSet::new();
     let mut prepared_rewrites = HashMap::new();
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
@@ -228,9 +225,8 @@ fn execute_command(
                     .with_no_default_output(quiet)
                     .with_dry_run(true);
             if can_rewrite {
-                streaming_files.insert(file_path);
                 (|| {
-                    let prepare = interactive && !dry_run;
+                    let prepare = !dry_run;
                     if !(prepare || quiet && json) {
                         let (diff, changed) = sp.preview_file_rewrite(file_path)?;
                         return Ok((diff, changed, None));
@@ -278,10 +274,20 @@ fn execute_command(
                 file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
-            fp.process_file_with_context(file_path).map(|diff| {
-                let changed = can_rewrite && !diff.changes.is_empty();
-                (diff, changed, None)
-            })
+            fp.preview_file_rewrite(file_path)
+                .and_then(|(diff, rewrite)| {
+                    let rewrite = rewrite.filter(|_| can_rewrite);
+                    let changed = rewrite.is_some();
+                    if !dry_run && let Some((before, after)) = rewrite {
+                        let prepared = file_processor::streaming::PreparedRewrite::from_bytes(
+                            file_path,
+                            before.as_bytes(),
+                            after.as_bytes(),
+                        )?;
+                        prepared_rewrites.insert(file_path, prepared);
+                    }
+                    Ok((diff, changed, None))
+                })
         };
 
         match preview {
@@ -382,22 +388,10 @@ fn execute_command(
     };
 
     for file_path in &files_to_apply {
-        if let Some(prepared) = prepared_rewrites.remove(file_path) {
-            prepared.apply(file_path)?;
-        } else if streaming_files.contains(file_path) {
-            let sp =
-                file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
-                    .with_context_size(context)
-                    .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(false)
-                    .with_dry_run(false);
-            sp.without_changes().process_streaming_forced(file_path)?;
-        } else {
-            let mut fp =
-                file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
-            fp.set_no_default_output(quiet);
-            fp.apply_to_file(file_path)?;
-        }
+        prepared_rewrites
+            .remove(file_path)
+            .context("Missing prepared file rewrite")?
+            .apply(file_path)?;
     }
 
     if !interactive {
@@ -477,6 +471,8 @@ fn can_use_streaming(commands: &[Command]) -> bool {
         match cmd {
             Command::Substitution { .. }
             | Command::Delete { .. }
+            | Command::DeleteFirstLine { .. }
+            | Command::QuitWithoutPrint { .. }
             | Command::Print { .. }
             | Command::Quit { .. }
             | Command::Hold { .. }
@@ -516,7 +512,7 @@ fn contains_explicit_print(commands: &[Command]) -> bool {
 
 fn contains_quit(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
-        Command::Quit { .. } => true,
+        Command::Quit { .. } | Command::QuitWithoutPrint { .. } => true,
         Command::Group { commands, .. } => contains_quit(commands),
         _ => false,
     })

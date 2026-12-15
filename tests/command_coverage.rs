@@ -270,14 +270,13 @@ fn hold_copy_and_get() {
 #[test]
 fn hold_append_and_get() {
     // H at 1,2 builds up hold space; g at 3 copies it back into pattern space.
-    // sedx prints the resulting pattern space without emitting the leading
-    // empty line that H's implicit "\n" separator produces on an empty hold.
+    // GNU sed always adds the separator, including when hold space is empty.
     common::sedx()
         .arg("1,2H; 3g")
         .write_stdin("a\nb\nc\n")
         .assert()
         .success()
-        .stdout("a\nb\na\nb\n");
+        .stdout("a\nb\n\na\nb\n");
 }
 
 #[test]
@@ -1267,10 +1266,10 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
             "n",
             ";s/a/X/p",
             "aa\r\n",
-            "aa\n",
-            &["aa"][..],
+            "aa\r\n",
+            &["aa\r"][..],
         ),
-        ("aa", "p;", "N", ";s/a/X/p", "aa", "aa\n", &["aa"][..]),
+        ("aa", "p;", "N", ";s/a/X/p", "aa", "aa", &["aa"][..]),
         (
             "aa\nbb\n",
             "s/a/X/p;",
@@ -1570,15 +1569,7 @@ fn cycle_exit_reports_previously_printed_lines_when_discarding_pattern() {
     for (script, output, prints, changes) in [
         ("p;N;d", "aa\n", json!(["aa"]), json!([removed])),
         ("{{P;N;d}};p", "aa\n", json!(["aa"]), json!([removed])),
-        (
-            "p;N;P;d",
-            "aa\naa\n",
-            json!(["aa", "aa"]),
-            json!([
-                {"line_number": 2, "change_type": "added", "content": "aa", "old_content": null},
-                removed,
-            ]),
-        ),
+        ("p;N;P;d", "aa\naa\n", json!(["aa", "aa"]), json!([])),
         (r"p;N;2c\Z", "aa\nZ\n", json!(["aa"]), json!([replaced])),
         (
             "{{p;N;2c\\Z\nW}};p",
@@ -1664,14 +1655,14 @@ fn cycle_exit_reports_quiet_input_reads_by_source_position() {
         (
             "{{N}};s/a/X/p",
             "aa\r\nbb\r\n",
-            "Xa\nbb\n",
+            "Xa\r\nbb\r\n",
             &[][..],
-            &["Xa\nbb"][..],
+            &["Xa\r\nbb\r"][..],
         ),
         (
             "{{N}};s/a/X/p",
             "aa\nbb",
-            "Xa\nbb\n",
+            "Xa\nbb",
             &[][..],
             &["Xa\nbb"][..],
         ),

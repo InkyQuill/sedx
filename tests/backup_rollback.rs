@@ -162,7 +162,7 @@ fn failed_or_interrupted_backup_leaves_previous_operation_available() {
             .assert()
             .success()
             .stdout(predicate::str::contains(&id));
-        assert_eq!(fs::read(&first).unwrap(), b"bar\n");
+        assert_eq!(fs::read(&first).unwrap(), b"bar\r\n");
         sedx_isolated(home.path())
             .arg("rollback")
             .assert()

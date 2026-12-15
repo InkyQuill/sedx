@@ -912,7 +912,7 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             prints: &["a\r"],
         },
         Case {
-            script: r"s/a$/A\r/p",
+            script: r"s/a\r$/A\r/p",
             quiet: true,
             original: "a\r\n",
             neighbor: None,
@@ -925,12 +925,12 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             quiet: false,
             original: "a\r",
             neighbor: None,
-            expected: "a\r\r\n",
+            expected: "a\r\r",
             text_change: Some("L1: ~ a\r\r"),
             prints: &[],
         },
         Case {
-            script: r"s/$/\r/",
+            script: r"s/\r*$/\r/",
             quiet: false,
             original: "a\r\n",
             neighbor: None,
@@ -939,7 +939,7 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             prints: &[],
         },
         Case {
-            script: r"s/$/\r/p",
+            script: r"s/\r*$/\r/p",
             quiet: true,
             original: "a\r\n",
             neighbor: None,
@@ -948,7 +948,7 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             prints: &["a\r"],
         },
         Case {
-            script: r"s/$/\r/",
+            script: r"s/\r*$/\r/",
             quiet: false,
             original: "a\r\nb\n",
             neighbor: Some("c\r\n"),
@@ -957,7 +957,7 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
             prints: &[],
         },
         Case {
-            script: r"s/$/\r/p",
+            script: r"s/\r*$/\r/p",
             quiet: true,
             original: "a\r\nb\n",
             neighbor: Some("c\r\n"),
@@ -1146,7 +1146,7 @@ fn restored_crlf_is_neither_rewritten_nor_backed_up() {
                 )
                 .unwrap();
             let modified = neighbor.metadata().unwrap().modified().unwrap();
-            let script = if quiet { r"s/$/\r/p" } else { r"s/$/\r/" };
+            let script = if quiet { r"s/\r*$/\r/p" } else { r"s/\r*$/\r/" };
 
             for change_input in [false, true] {
                 let mut command = sedx_isolated(dir);

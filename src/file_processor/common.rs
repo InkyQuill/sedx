@@ -158,7 +158,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ChangeType {
     Unchanged, // Line not modified
     Modified,  // Line content changed
@@ -166,7 +166,7 @@ pub enum ChangeType {
     Deleted,   // Line removed
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LineChange {
     pub line_number: usize,
     pub change_type: ChangeType,
@@ -198,18 +198,76 @@ pub fn contains_input_read(commands: &[Command]) -> bool {
     })
 }
 
-pub(super) fn tracks_quiet_selection(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Next { .. } | Command::NextAppend { .. } | Command::Quit { .. } => true,
-        Command::Group { commands, .. } => tracks_quiet_selection(commands),
-        _ => false,
-    })
+/// Byte offsets at which physical input records entered a buffer.
+#[derive(Clone, Default)]
+pub(super) struct Origins(Vec<(usize, usize)>);
+
+impl Origins {
+    pub fn input(index: usize) -> Self {
+        Self(vec![(0, index)])
+    }
+
+    pub fn append(&mut self, offset: usize, other: &Self) {
+        self.0
+            .extend(other.0.iter().map(|&(at, index)| (offset + at, index)));
+    }
+
+    pub fn discard_prefix(&mut self, offset: usize) {
+        self.0.retain_mut(|(at, _)| {
+            if let Some(new_offset) = at.checked_sub(offset) {
+                *at = new_offset;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn sources(&self, text: &str) -> Vec<Option<usize>> {
+        let mut anchors = self.0.iter().peekable();
+        let mut offset = 0;
+        text.split('\n')
+            .map(|line| {
+                let end = offset + line.len();
+                let mut source = None;
+                while let Some(&(_, index)) = anchors.next_if(|&&(at, _)| at <= end) {
+                    source.get_or_insert(index);
+                }
+                offset = end + 1;
+                source
+            })
+            .collect()
+    }
+
+    fn substitute(&mut self, edits: &[(std::ops::Range<usize>, usize)]) {
+        let mut edits = edits.iter().peekable();
+        let mut before = 0;
+        let mut after = 0;
+        self.0.retain_mut(|(at, _)| {
+            while let Some((old, new_len)) = edits.peek()
+                && old.start < *at
+                && old.end <= *at
+            {
+                after += old.start - before + new_len;
+                before = old.end;
+                edits.next();
+            }
+            if edits
+                .peek()
+                .is_some_and(|(old, _)| old.start < *at && *at < old.end)
+            {
+                return false;
+            }
+            *at = after + (*at - before);
+            true
+        });
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SelectedPrefix {
     pub output_start: usize,
-    pub input_count: usize,
+    pub sources: Vec<Option<usize>>,
 }
 
 /// A pattern space can span multiple physical input lines after N.
@@ -232,24 +290,31 @@ impl PatternEdit {
         new_text: impl Fn(&T) -> String,
     ) -> Vec<LineChange> {
         let prefixes = self.selection.as_deref().expect("selected pattern");
-        // Each print starts at the beginning of the pattern. A later print
-        // can duplicate that prefix and also select newly appended input.
         let mut sources = vec![None; new.len()];
-        let mut retained = 0;
+        let mut retained = vec![false; old.len()];
         for prefix in prefixes {
-            for index in retained..prefix.input_count {
-                sources[prefix.output_start - self.output.start + index] = Some(index);
+            let start = prefix.output_start - self.output.start;
+            for (slot, origin) in sources.iter_mut().skip(start).zip(&prefix.sources) {
+                let Some(index) = origin.and_then(|origin| origin.checked_sub(self.input.start))
+                else {
+                    continue;
+                };
+                if let Some(seen) = retained.get_mut(index)
+                    && !*seen
+                {
+                    *slot = Some(index);
+                    *seen = true;
+                }
             }
-            retained = retained.max(prefix.input_count);
         }
 
-        // A change replaces the first physical line still unaccounted for
-        // after earlier prints from this pattern.
+        // c replaces the first consumed input record that was not printed.
         if let Some(replacement) = self.replacement
-            && retained < old.len()
+            && let Some(index) = retained.iter().position(|&seen| !seen)
+            && let Some(slot) = sources.get_mut(replacement - self.output.start)
         {
-            sources[replacement - self.output.start] = Some(retained);
-            retained += 1;
+            *slot = Some(index);
+            retained[index] = true;
         }
 
         let mut changes = Vec::new();
@@ -281,7 +346,7 @@ impl PatternEdit {
         changes.extend(
             old.iter()
                 .enumerate()
-                .skip(retained)
+                .filter(|(index, _)| !retained[*index])
                 .map(|(index, line)| deleted_line(self.input.start + index + 1, old_text(line))),
         );
         changes
@@ -335,12 +400,48 @@ pub(super) fn negated_step_end(range: &(Address, Address)) -> Option<&Address> {
     }
 }
 
+/// A record in LF mode. A carriage return is ordinary payload.
+#[derive(Clone, Copy)]
+pub(super) struct Record<T> {
+    pub text: T,
+    pub terminated: bool,
+}
+
+impl<'a> Record<&'a str> {
+    pub fn from_source(raw: &'a str) -> Self {
+        Self {
+            text: raw.strip_suffix('\n').unwrap_or(raw),
+            terminated: raw.ends_with('\n'),
+        }
+    }
+
+    pub fn first(self) -> Self {
+        self.text.split_once('\n').map_or(self, |(text, _)| Self {
+            text,
+            terminated: true,
+        })
+    }
+}
+
+/// Each output channel defers a missing LF until the next emission.
+pub(super) fn write_record(
+    writer: &mut impl std::io::Write,
+    pending_lf: &mut bool,
+    record: Record<&str>,
+) -> std::io::Result<()> {
+    if *pending_lf {
+        writer.write_all(b"\n")?;
+    }
+    writer.write_all(record.text.as_bytes())?;
+    if record.terminated {
+        writer.write_all(b"\n")?;
+    }
+    *pending_lf = !record.terminated;
+    Ok(())
+}
+
 pub(super) fn original_line_text(line: &[u8]) -> String {
-    let content = line
-        .strip_suffix(b"\r\n")
-        .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line);
-    String::from_utf8_lossy(content).into_owned()
+    output_line_text(line)
 }
 
 pub(super) fn output_line_text(line: &[u8]) -> String {
@@ -348,25 +449,7 @@ pub(super) fn output_line_text(line: &[u8]) -> String {
 }
 
 pub(super) fn source_line_content(line: &str) -> &str {
-    line.strip_suffix("\r\n")
-        .or_else(|| line.strip_suffix('\n'))
-        .unwrap_or(line)
-}
-
-// Keep an input CRLF in the comparison when the script emits those exact
-// bytes. Otherwise compare against the line content the script received.
-pub(super) fn rewrite_diff_input(original: &str, rewritten: &str) -> String {
-    let mut rewritten = rewritten.split_inclusive('\n');
-    let mut baseline = String::with_capacity(original.len());
-    for line in original.split_inclusive('\n') {
-        if rewritten.next() == Some(line) {
-            baseline.push_str(line);
-        } else {
-            baseline.push_str(source_line_content(line));
-            baseline.push('\n');
-        }
-    }
-    baseline
+    Record::from_source(line).text
 }
 
 pub(super) fn diff_line_changes(
@@ -480,6 +563,7 @@ impl SubstitutionEngine {
     }
 
     /// Apply substitution to a single line
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply(
         &self,
         line: &str,
@@ -487,6 +571,18 @@ impl SubstitutionEngine {
         replacement: &str,
         flags: &SubstitutionFlags,
     ) -> Result<String> {
+        self.apply_with_origins(line, pattern, replacement, flags, &mut Origins::default())
+            .map(|(text, _)| text)
+    }
+
+    pub(super) fn apply_with_origins(
+        &self,
+        line: &str,
+        pattern: &str,
+        replacement: &str,
+        flags: &SubstitutionFlags,
+        origins: &mut Origins,
+    ) -> Result<(String, bool)> {
         let global = flags.global;
         let case_insensitive = flags.case_insensitive;
         let nth_occurrence = flags.nth;
@@ -496,28 +592,36 @@ impl SubstitutionEngine {
         let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
 
         let replacement = processed_replacement.as_str();
-        match nth_occurrence {
-            Some(0) => Ok(re.replace_all(line, replacement).into_owned()),
-            Some(n) => {
-                let mut result = String::with_capacity(line.len());
-                let mut last_end = 0;
-                for captures in re.captures_iter(line).skip(n - 1) {
-                    let matched = captures
-                        .get(0)
-                        .expect("a capture set includes the whole match");
-                    result.push_str(&line[last_end..matched.start()]);
-                    captures.expand(replacement, &mut result);
-                    last_end = matched.end();
-                    if !global {
-                        break;
-                    }
-                }
-                result.push_str(&line[last_end..]);
-                Ok(result)
-            }
-            None if global => Ok(re.replace_all(line, replacement).into_owned()),
-            None => Ok(re.replace(line, replacement).into_owned()),
+        let some_or_all = global || nth_occurrence == Some(0);
+        let mut captures = re
+            .captures_iter(line)
+            .skip(nth_occurrence.unwrap_or(1).saturating_sub(1))
+            .peekable();
+        if captures.peek().is_none() {
+            return Ok((line.to_owned(), false));
         }
+
+        let mut result = String::with_capacity(line.len());
+        let mut last_end = 0;
+        let mut edits = Vec::new();
+        for captures in captures {
+            let matched = captures
+                .get(0)
+                .expect("a capture set includes the whole match");
+            result.push_str(&line[last_end..matched.start()]);
+            let start = result.len();
+            captures.expand(replacement, &mut result);
+            if matched.as_str() != &result[start..] {
+                edits.push((matched.range(), result.len() - start));
+            }
+            last_end = matched.end();
+            if !some_or_all {
+                break;
+            }
+        }
+        result.push_str(&line[last_end..]);
+        origins.substitute(&edits);
+        Ok((result, true))
     }
 
     /// Process escape sequences in replacement string
