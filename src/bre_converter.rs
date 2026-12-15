@@ -91,20 +91,21 @@ fn convert_replacement(replacement: &str, dollar_refs: bool) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\\' => match chars.next() {
-                Some(digit @ '0'..='9') => {
-                    // Keep the following text outside the reference.
-                    result.push_str("${");
-                    result.push(digit);
-                    result.push('}');
-                }
-                Some('&') => {
-                    // Pair a trailing unescaped dollar so removing the backslash
-                    // cannot create a whole-match reference.
+                Some(escaped @ ('0'..='9' | '&')) => {
+                    // Keep a trailing literal dollar separate from the
+                    // ampersand or capture token this escape produces.
                     let trailing_dollars = result.bytes().rev().take_while(|&b| b == b'$').count();
                     if !trailing_dollars.is_multiple_of(2) {
                         result.push('$');
                     }
-                    result.push('&');
+                    if escaped == '&' {
+                        result.push('&');
+                    } else {
+                        // Keep the following text outside the reference.
+                        result.push_str("${");
+                        result.push(escaped);
+                        result.push('}');
+                    }
                 }
                 Some('$') => result.push_str("$$"),
                 Some(other) => {

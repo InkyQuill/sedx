@@ -81,7 +81,7 @@ Without flags, only the first match on each line changes. Use `g` for all matche
 
 Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
 
-- In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Both `$$&` and `$\&` write literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference.
+- In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Both `$$&` and `$\&` write literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference. For example, `s/(a)/$\1/` replaces `a` with `$a`.
 - In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
 - In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
 
