@@ -590,3 +590,141 @@ fn ere_nth_substitution_expands_whole_match() {
         .success()
         .stdout("foobar [foobar]\n");
 }
+
+fn assert_bre_substitution(scripts: [&str; 2], input: &str, expected: &str) {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("sedx-home");
+    for script in scripts {
+        common::sedx_isolated(&home)
+            .args(["-B", script])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected.to_owned());
+
+        for mode in ["--no-streaming", "--streaming"] {
+            let file = common::write_file(dir.path(), "input.txt", input);
+            let result = common::sedx_isolated(&home)
+                .args(["-B", mode, "--json", "--force", "--no-backup", script])
+                .arg(&file)
+                .assert()
+                .success();
+            let report: serde_json::Value =
+                serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert!(report["files"].is_array(), "{mode} {script}: {report}");
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                expected.as_bytes(),
+                "{mode} {script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bre_literal_operators_survive_delimiter_changes() {
+    for (scripts, input, expected) in [
+        (["s/a+b/X/", r"s+a\+b+X+"], "a+b aab\n", "X aab\n"),
+        (["s/a?b/X/", r"s?a\?b?X?"], "a?b ab\n", "X ab\n"),
+        (["s/a|b/X/", r"s|a\|b|X|"], "a|b ab\n", "X ab\n"),
+        (["s/(foo)/X/", r"s(\(foo)(X("], "(foo) foo\n", "X foo\n"),
+        (["s/(foo)/X/", r"s)(foo\))X)"], "(foo) foo\n", "X foo\n"),
+        (["s/a{2}/X/", r"s{a\{2}{X{"], "a{2} aa\n", "X aa\n"),
+        (["s/a{2}/X/", r"s}a{2\}}X}"], "a{2} aa\n", "X aa\n"),
+    ] {
+        assert_bre_substitution(scripts, input, expected);
+    }
+}
+
+#[test]
+fn bre_escaped_operators_survive_delimiter_changes() {
+    for (pattern, replacement, input, expected) in [
+        (r"^a\+b$", "X", "aab\na+b\n", "X\na+b\n"),
+        (r"^a\?b$", "X", "b\nab\na?b\n", "X\nX\na?b\n"),
+        (r"^\(a\|b\)$", "X", "a\nb\na|b\n", "X\nX\na|b\n"),
+        (r"^\(foo\)$", r"[\1]", "foo\nbar\n", "[foo]\nbar\n"),
+        (r"^a\{2\}$", "X", "aa\na{2}\n", "X\na{2}\n"),
+        (r"^a\{2,3\}$", "X", "aa\naaa\naaaa\n", "X\nX\naaaa\n"),
+        (r"^a\{2,\}$", "X", "a\naa\naaaa\n", "a\nX\nX\n"),
+    ] {
+        let slash = format!("s/{pattern}/{replacement}/");
+        let hash = format!("s#{pattern}#{replacement}#");
+        assert_bre_substitution([&slash, &hash], input, expected);
+    }
+}
+
+#[test]
+fn bre_class_syntax_and_backslash_parity_survive_delimiter_changes() {
+    for (scripts, input, expected) in [
+        ([r"s/^[+?]\+$/X/", r"s?^[+?]\+$?X?"], "+??\nx\n", "X\nx\n"),
+        (
+            [r"s/^[|()]\+$/X/", r"s|^[\|()]\+$|X|"],
+            "|()\nx\n",
+            "X\nx\n",
+        ),
+        ([r"s/^[{}]\+$/X/", r"s}^[{}]\+$}X}"], "{}\nx\n", "X\nx\n"),
+        ([r"s/^[^+?]\+$/X/", r"s?^[^+?]\+$?X?"], "abc\n?\n", "X\n?\n"),
+        (
+            [r"s#^[[:alpha:]/]\+$#X#", r"s/^[[:alpha:]/]\+$/X/"],
+            "a/b\n1\n",
+            "X\n1\n",
+        ),
+        ([r"s#^[]/]\+$#X#", r"s/^[]/]\+$/X/"], "]/]\n1\n", "X\n1\n"),
+        ([r"s/^[a\-z]$/X/", r"s#^[a\-z]$#X#"], "-\nm\n", "X\nm\n"),
+        (
+            [r"s/^a\\+b$/X/", r"s+^a\\\+b$+X+"],
+            "a\\+b\nab\n",
+            "X\nab\n",
+        ),
+        ([r"s/^a\\$/X/", r"s$^a\\$X$"], "a\\\na\n", "X\na\n"),
+    ] {
+        assert_bre_substitution(scripts, input, expected);
+    }
+}
+
+#[test]
+fn bre_hyphen_delimiter_preserves_class_ranges() {
+    for (scripts, input, expected) in [
+        ([r"s-^[a-z]$-X-", r"s-^[a\-z]$-X-"], "-\nm\n", "-\nX\n"),
+        ([r"s/^[^a-z]$/X/", r"s-^[^a\-z]$-X-"], "-\nm\n", "X\nm\n"),
+        ([r"s/^[0-9]$/X/", r"s-^[0\-9]$-X-"], "-\n5\n", "-\nX\n"),
+        (
+            [r"s/^[-az]$/X/", r"s-^[-az]$-X-"],
+            "-\na\nm\nz\n",
+            "X\nX\nm\nX\n",
+        ),
+        (
+            [r"s/^[a-z-]$/X/", r"s-^[a\-z\-]$-X-"],
+            "-\nm\n5\n",
+            "X\nX\n5\n",
+        ),
+    ] {
+        assert_bre_substitution(scripts, input, expected);
+    }
+}
+
+#[test]
+fn invalid_bre_operator_does_not_modify_files() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("sedx-home");
+    let input = "foo\n";
+    for mode in ["--no-streaming", "--streaming"] {
+        let file = common::write_file(dir.path(), "input.txt", input);
+        let result = common::sedx_isolated(&home)
+            .args([
+                "-B",
+                mode,
+                "--json",
+                "--force",
+                "--no-backup",
+                r"s/\(foo/X/",
+            ])
+            .arg(&file)
+            .assert()
+            .code(1);
+        let report: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(report["files"], serde_json::json!([]));
+        assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+    }
+}

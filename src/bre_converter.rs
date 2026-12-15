@@ -16,52 +16,91 @@
 /// - `\|` → `|` - Remove escape from alternation
 /// - `\1`..\`\9` → `$1`..`$9` - Convert backreferences to Rust regex style
 /// - `\&` → `$&` - Convert match backreference
-/// - Preserve doubled backslashes for the regex engine.
+/// - Unescaped group, interval, alternation and quantifier punctuation is literal.
+/// - Preserve the regex syntax within bracket expressions and doubled backslashes.
 pub fn convert_bre_to_pcre(pattern: &str) -> String {
-    let mut result = String::new();
-    let mut escape_next = false;
+    convert_bre_pattern(pattern, None)
+}
 
-    for c in pattern.chars() {
-        if escape_next {
-            match c {
-                '(' | ')' | '{' | '}' => {
-                    // BRE escaped meta-char → PCRE meta-char
-                    result.push(c);
+pub(crate) fn convert_bre_pattern(pattern: &str, delimiter: Option<char>) -> String {
+    let mut result = String::with_capacity(pattern.len());
+    let mut chars = pattern.char_indices();
+    let mut class_end = 0;
+    while let Some((pos, ch)) = chars.next() {
+        let in_class = pos < class_end;
+        match ch {
+            '\\' => match chars.next() {
+                Some((_, escaped)) if Some(escaped) == delimiter => {
+                    // A quoted delimiter takes precedence over a BRE operator.
+                    if in_class && escaped != '-' {
+                        result.push_str(&regex::escape(escaped.encode_utf8(&mut [0; 4])));
+                    } else {
+                        // Within a class, a quoted '-' delimiter can still form a range.
+                        if is_bre_operator(escaped) {
+                            result.push('\\');
+                        }
+                        result.push(escaped);
+                    }
                 }
-                '+' | '?' | '|' => {
-                    // BRE escaped quantifiers/alternation → PCRE
-                    result.push(c);
-                }
-                '1'..='9' => {
-                    // Backreference: \1 → $1
+                Some((_, escaped)) if !in_class && is_bre_operator(escaped) => result.push(escaped),
+                Some((_, escaped @ ('1'..='9' | '&'))) if !in_class => {
                     result.push('$');
-                    result.push(c);
+                    result.push(escaped);
                 }
-                '&' => {
-                    // Match backreference: \& → $&
-                    result.push('$');
-                    result.push('&');
-                }
-                _ => {
-                    // Unknown escape sequence, keep as-is
+                Some((_, escaped)) => {
                     result.push('\\');
-                    result.push(c);
+                    result.push(escaped);
                 }
+                None => result.push('\\'),
+            },
+            '[' if !in_class => {
+                class_end = pos + bracket_len(&pattern[pos..]).unwrap_or(pattern.len() - pos);
+                result.push(ch);
             }
-            escape_next = false;
-        } else if c == '\\' {
-            escape_next = true;
-        } else {
-            result.push(c);
+            _ => {
+                if !in_class && is_bre_operator(ch) {
+                    result.push('\\');
+                }
+                result.push(ch);
+            }
         }
     }
-
-    // Handle trailing backslash
-    if escape_next {
-        result.push('\\');
-    }
-
     result
+}
+
+fn is_bre_operator(ch: char) -> bool {
+    matches!(ch, '+' | '?' | '|' | '(' | ')' | '{' | '}')
+}
+
+// Include the initial literal ']' and any POSIX bracket elements when
+// finding the end of the outer expression.
+pub(crate) fn bracket_len(input: &str) -> Option<usize> {
+    let mut body = input.strip_prefix('[')?;
+    body = body.strip_prefix('^').unwrap_or(body);
+    body = body.strip_prefix(']').unwrap_or(body);
+    while let Some(ch) = body.chars().next() {
+        body = &body[ch.len_utf8()..];
+        match ch {
+            ']' => return Some(input.len() - body.len()),
+            '\\' => {
+                let escaped = body.chars().next()?;
+                body = &body[escaped.len_utf8()..];
+            }
+            '[' => {
+                let terminator = match body.as_bytes().first() {
+                    Some(b':') => ":]",
+                    Some(b'.') => ".]",
+                    Some(b'=') => "=]",
+                    _ => continue,
+                };
+                if let Some(end) = body.find(terminator) {
+                    body = &body[end + 2..];
+                }
+            }
+            _ => (),
+        }
+    }
+    None
 }
 
 /// Convert sed-style backreferences in replacement string to Rust regex style
@@ -200,10 +239,10 @@ mod tests {
     }
 
     #[test]
-    fn test_no_conversion_needed() {
-        assert_eq!(convert_bre_to_pcre(r#"(foo)"#), "(foo)");
-        assert_eq!(convert_bre_to_pcre(r#"foo+"#), "foo+");
-        assert_eq!(convert_bre_to_pcre(r#"foo|bar"#), "foo|bar");
+    fn test_unescaped_bre_operators_are_literals() {
+        assert_eq!(convert_bre_to_pcre(r#"(foo)"#), r"\(foo\)");
+        assert_eq!(convert_bre_to_pcre(r#"foo+"#), r"foo\+");
+        assert_eq!(convert_bre_to_pcre(r#"foo|bar"#), r"foo\|bar");
     }
 
     #[test]
@@ -262,10 +301,9 @@ mod tests {
     }
 
     #[test]
-    fn test_pcre_pattern_unchanged() {
-        // PCRE patterns should pass through unchanged
-        assert_eq!(convert_bre_to_pcre(r#"(foo|bar)+"#), r#"(foo|bar)+"#);
-        assert_eq!(convert_bre_to_pcre(r#"foo{3,5}"#), r#"foo{3,5}"#);
+    fn test_mixed_unescaped_bre_operators() {
+        assert_eq!(convert_bre_to_pcre(r#"(foo|bar)+"#), r"\(foo\|bar\)\+");
+        assert_eq!(convert_bre_to_pcre(r#"foo{3,5}"#), r"foo\{3,5\}");
     }
 
     // Additional comprehensive tests
@@ -406,7 +444,7 @@ mod tests {
         // A literal backslash must stay escaped until regex compilation.
         assert_eq!(convert_bre_to_pcre(r#"\\"#), r#"\\"#);
         assert_eq!(convert_bre_to_pcre(r#"foo\\bar"#), r#"foo\\bar"#);
-        assert_eq!(convert_bre_to_pcre(r#"\\("#), r#"\\("#);
+        assert_eq!(convert_bre_to_pcre(r"\\("), r"\\\(");
 
         // Triple and quadruple backslash
         assert_eq!(convert_bre_to_pcre(r#"\\\"#), r#"\\\"#);

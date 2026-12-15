@@ -27,7 +27,13 @@ sedx -E 's/(foo)(bar)/\2\1/' < file.txt
 sedx 's/(foo)(bar)/$2$1/' < file.txt
 ```
 
-BRE uses escaped groups and alternation (`\(…\)`, `\|`). ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
+In BRE substitution patterns, bare `+`, `?`, `|`, `()`, and `{}` match literal characters. Use `\+` and `\?` for repetition, `\|` for alternation, `\(…\)` for capture groups, and `\{m,n\}` for intervals. Inside a bracket expression such as `[+?]`, these characters are class members.
+
+If one of these characters is also the substitution delimiter, a backslash quotes it as a literal. For example, `s/a+b/X/` and `s+a\+b+X+` both match `a+b` in BRE. Use a different delimiter to spell the operator, as in `s/a\+b/X/`. Delimiters can occur inside bracket expressions, as in `s/[a/]/X/`.
+
+When `-` is the delimiter, both `s-^[a-z]$-X-` and `s-^[a\-z]$-X-` match the same range. Put a literal hyphen first or last in the class, as in `[-az]` or `[az-]`.
+
+Older SedX releases could treat bare BRE punctuation as operators. Update affected substitutions to use escaped BRE operators or select `-E` for ERE syntax. ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
 
 ## Compatibility limits
 
