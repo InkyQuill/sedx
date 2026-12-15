@@ -97,7 +97,15 @@ fn convert_replacement(replacement: &str, dollar_refs: bool) -> String {
                     result.push(digit);
                     result.push('}');
                 }
-                Some('&') => result.push('&'),
+                Some('&') => {
+                    // Pair a trailing unescaped dollar so removing the backslash
+                    // cannot create a whole-match reference.
+                    let trailing_dollars = result.bytes().rev().take_while(|&b| b == b'$').count();
+                    if !trailing_dollars.is_multiple_of(2) {
+                        result.push('$');
+                    }
+                    result.push('&');
+                }
                 Some('$') => result.push_str("$$"),
                 Some(other) => {
                     // The engine decodes newline and backslash escapes once.
