@@ -418,7 +418,7 @@ fn streaming_preference_falls_back_for_branches_and_file_io() {
 }
 
 #[test]
-fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
+fn stepped_change_uses_the_last_match_before_the_endpoint_or_eof() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
     let input = "1\n2\n3\n4\n5\n6\n7\n";
@@ -445,6 +445,26 @@ fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
         ),
         (r"2~5,6c\X", &[(2, "modified")], "1\nX\n3\n4\n5\n6\n7\n"),
         (r"5~2,4c\X", &[], input),
+        (
+            r"1~2,10c\X",
+            &[
+                (1, "deleted"),
+                (3, "deleted"),
+                (5, "deleted"),
+                (7, "modified"),
+            ],
+            "2\n4\n6\nX\n",
+        ),
+        (
+            "{ { 2~2,10c\\X\n} }",
+            &[(2, "deleted"), (4, "deleted"), (6, "modified")],
+            "1\n3\n5\nX\n7\n",
+        ),
+        (
+            r"2~2,$c\X",
+            &[(2, "deleted"), (4, "deleted"), (6, "modified")],
+            "1\n3\n5\nX\n7\n",
+        ),
     ] {
         let file = write_file(dir, "input", input);
         let preview = sedx_isolated(dir)
@@ -477,6 +497,20 @@ fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
             .success();
         assert_eq!(read_file(&file), expected_output, "{script}");
     }
+}
+
+#[test]
+fn stepped_change_counts_an_unterminated_final_line_from_a_reader() {
+    let parser = Parser::new(RegexFlavor::PCRE);
+    let commands = parser.parse(r"1~2,10c\X").unwrap();
+    let mut processor = StreamProcessor::new(commands);
+    let mut output = Vec::new();
+
+    processor
+        .process_reader_to_writer(&b"1\n2\n3"[..], &mut output, "reader")
+        .unwrap();
+
+    assert_eq!(output, b"2\nX\n");
 }
 
 #[test]

@@ -66,6 +66,24 @@ fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, us
     }
 }
 
+fn stepped_change_limit(commands: &[Command]) -> Option<usize> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Change {
+                range: (Address::Step { .. }, Address::LineNumber(end)),
+                ..
+            } => Some(*end),
+            Command::Change {
+                range: (Address::Step { .. }, Address::LastLine),
+                ..
+            } => Some(usize::MAX),
+            Command::Group { commands, .. } => stepped_change_limit(commands),
+            _ => None,
+        })
+        .max()
+}
+
 /// Processor for streaming large files with constant memory usage
 pub struct StreamProcessor {
     commands: Vec<Command>,
@@ -208,7 +226,8 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(rewritten.as_file());
-        let diff = self.process_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        let diff =
+            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
         reader.rewind()?;
         let changed =
             compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
@@ -231,11 +250,14 @@ impl StreamProcessor {
             return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
         }
 
-        let diff = self.process_reader_to_writer(
-            BufReader::new(input_file),
-            BufWriter::new(temp_file.as_file()),
-            &file_path.to_string_lossy(),
-        )?;
+        let reader = BufReader::new(input_file);
+        let writer = BufWriter::new(temp_file.as_file());
+        let source_name = file_path.to_string_lossy();
+        let diff = if stepped_change_limit(&self.commands).is_some() {
+            self.process_seekable_stream(reader, writer, &source_name, self.collect_changes)
+        } else {
+            self.process_reader_to_writer(reader, writer, &source_name)
+        }?;
 
         if !self.dry_run {
             persist_rewrite(temp_file, file_path)?;
@@ -246,11 +268,52 @@ impl StreamProcessor {
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
         &mut self,
-        reader: R,
+        mut reader: R,
         writer: W,
         source_name: &str,
     ) -> Result<FileDiff> {
-        self.process_stream(reader, writer, source_name, self.collect_changes)
+        self.sub_engine.validate_patterns(&self.commands)?;
+        if stepped_change_limit(&self.commands).is_some() {
+            // A non-seekable reader needs a disk copy for the lookahead pass.
+            let mut input = tempfile::tempfile()?;
+            io::copy(&mut reader, &mut input)?;
+            input.rewind()?;
+            return self.process_seekable_stream(
+                BufReader::new(input),
+                writer,
+                source_name,
+                self.collect_changes,
+            );
+        }
+        self.process_stream(reader, writer, source_name, self.collect_changes, None)
+    }
+
+    fn process_seekable_stream(
+        &mut self,
+        mut reader: impl BufRead + Seek,
+        writer: impl Write,
+        source_name: &str,
+        collect_changes: bool,
+    ) -> Result<FileDiff> {
+        self.sub_engine.validate_patterns(&self.commands)?;
+        let mut available_lines = None;
+        if let Some(limit) = stepped_change_limit(&self.commands) {
+            // Find the effective endpoint without buffering the intervening
+            // lines, even for a large step or a bound beyond EOF.
+            let mut count = 0;
+            while count < limit && reader.skip_until(b'\n')? != 0 {
+                count += 1;
+            }
+            reader.rewind()?;
+            available_lines = Some(count);
+        }
+        self.process_stream(
+            reader,
+            writer,
+            source_name,
+            collect_changes,
+            available_lines,
+        )
     }
 
     fn process_stream<R: BufRead, W: Write>(
@@ -259,8 +322,8 @@ impl StreamProcessor {
         mut writer: W,
         source_name: &str,
         collect_changes: bool,
+        available_lines: Option<usize>,
     ) -> Result<FileDiff> {
-        self.sub_engine.validate_patterns(&self.commands)?;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
         let mut line_num = 0;
@@ -401,7 +464,12 @@ impl StreamProcessor {
                             range_key,
                         )?;
                         if should_apply {
-                            if self.range_ends_here(range, range_key, &processed_line) {
+                            if self.range_ends_here(
+                                range,
+                                range_key,
+                                &processed_line,
+                                available_lines,
+                            ) {
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
@@ -887,6 +955,7 @@ impl StreamProcessor {
                                                 range,
                                                 range_key,
                                                 &processed_line,
+                                                available_lines,
                                             ) {
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
@@ -1314,7 +1383,13 @@ impl StreamProcessor {
 
     // Called after selection. A regex may match the opening line too, so
     // testing the end address again would emit a change prematurely.
-    fn range_ends_here(&self, range: &(Address, Address), key: MixedRangeKey, line: &str) -> bool {
+    fn range_ends_here(
+        &self,
+        range: &(Address, Address),
+        key: MixedRangeKey,
+        line: &str,
+        available_lines: Option<usize>,
+    ) -> bool {
         use Address::*;
         match range {
             (LineNumber(start), LineNumber(end)) => self.current_line == *start.max(end),
@@ -1322,12 +1397,14 @@ impl StreamProcessor {
                 self.current_line == (*start).max(start.saturating_add_signed(*offset))
             }
             (_, Negated(_)) => true,
-            (_, LastLine) => self.current_is_last_line,
             (Step { step, .. }, LineNumber(end)) => {
-                // Selection guarantees current_line <= end. This is the last
-                // selected line if the next step would pass the numeric bound.
-                end - self.current_line < *step
+                let end = available_lines.map_or(*end, |count| count.min(*end));
+                end.saturating_sub(self.current_line) < *step
             }
+            (Step { step, .. }, LastLine) => {
+                available_lines.is_some_and(|count| count.saturating_sub(self.current_line) < *step)
+            }
+            (_, LastLine) => self.current_is_last_line,
             (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
             _ => {
                 !matches!(
