@@ -3,20 +3,18 @@ use crate::command::{Address, Command, SubstitutionFlags};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::fs;
 use std::path::Path;
 
-/// Preserve the destination file's mode across a write.
-/// Reads permissions BEFORE the write closure runs, then re-applies them after.
-/// Best-effort: silently ignores permission errors (e.g., when the file is new).
-/// Used for both in-memory `fs::write` and streaming `NamedTempFile::persist` — the
-/// rename-based atomic write loses the original mode on every filesystem, and
-/// `fs::write`'s in-place truncation only incidentally preserves it on local ext4.
+/// Preserve mode bits across a caller-supplied rewrite. The processors use their
+/// own open handles directly, so this remains for library callers.
+#[allow(dead_code)]
 pub fn preserve_perms_after<F: FnOnce() -> Result<()>>(path: &Path, write: F) -> Result<()> {
-    let perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let before = crate::path_policy::validate_operand(path)?;
     write()?;
-    if let Some(p) = perms {
-        let _ = fs::set_permissions(path, p);
+    if let Some(metadata) = before
+        && let Ok(file) = crate::path_policy::open_input(path)
+    {
+        let _ = file.set_permissions(metadata.permissions());
     }
     Ok(())
 }

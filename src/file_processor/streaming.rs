@@ -2,8 +2,9 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, matches_address, preserve_perms_after,
+    PatternRangeState, SubstitutionEngine, matches_address,
 };
+use crate::path_policy;
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +24,7 @@ impl PreparedRewrite {
         self.original.rewind()?;
         let mut original = BufReader::new(&self.original);
         let mut current = BufReader::new(
-            File::open(path)
+            path_policy::open_input(path)
                 .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
         );
         loop {
@@ -48,11 +49,12 @@ impl PreparedRewrite {
 }
 
 fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
-    preserve_perms_after(path, || {
-        file.persist(path)
-            .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
-        Ok(())
-    })
+    let metadata =
+        path_policy::validate_operand(path)?.context("Rewrite destination disappeared")?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.persist(path)
+        .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+    Ok(())
 }
 
 fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
@@ -218,9 +220,10 @@ impl StreamProcessor {
         path: &Path,
         mut on_change: impl FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
+        let mut input = path_policy::open_input(path)?;
         let parent = path.parent().unwrap_or(Path::new("."));
         let mut original = tempfile::tempfile_in(parent)?;
-        io::copy(&mut File::open(path)?, &mut original)?;
+        io::copy(&mut input, &mut original)?;
         original.rewind()?;
         let rewritten = NamedTempFile::new_in(parent)?;
         let (diff, changed) =
@@ -256,12 +259,11 @@ impl StreamProcessor {
         file_path: &Path,
         on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
+        let input_file = path_policy::open_input(file_path)?;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
 
-        let input_file = File::open(file_path)
-            .with_context(|| format!("Failed to open file: {}", file_path.display()))?;
 
         if let Some(on_change) = on_change {
             return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
@@ -355,6 +357,7 @@ impl StreamProcessor {
         collect_changes: bool,
         stepped_changes: &mut SteppedChanges,
     ) -> Result<FileDiff> {
+        path_policy::validate_script(&self.commands)?;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
         let mut line_num = 0;
@@ -1553,7 +1556,7 @@ mod tests {
     #[test]
     fn test_streaming_passthrough() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\nline 4\nline 5\n";
 
         {
@@ -1586,7 +1589,7 @@ mod tests {
     #[test]
     fn test_streaming_substitution() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo bar\nbaz foo\nfoo foo\n";
 
         {
@@ -1616,7 +1619,7 @@ mod tests {
     #[test]
     fn test_streaming_global_substitution() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo\nbar foo bar\n";
 
         {
@@ -1646,7 +1649,7 @@ mod tests {
     #[test]
     fn test_streaming_numbered_substitution() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "foo foo foo foo\n";
 
         {
@@ -1676,7 +1679,7 @@ mod tests {
     #[test]
     fn test_streaming_case_insensitive() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "FOO bar Foo baz\n";
 
         {
@@ -1706,7 +1709,7 @@ mod tests {
     #[test]
     fn test_streaming_delete() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
@@ -1733,7 +1736,7 @@ mod tests {
     #[test]
     fn test_streaming_print() {
         let dir = tempfile::tempdir().unwrap();
-        let test_file_path = &dir.path().join("input.txt");
+        let test_file_path = &dir.path().canonicalize().unwrap().join("input");
         let original_content = "line 1\nline 2\nline 3\n";
 
         {
