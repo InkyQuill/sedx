@@ -258,7 +258,7 @@ impl StreamProcessor {
             changes.push(change);
             Ok(())
         })?;
-        diff.changes = changes;
+        diff.changes.extend(changes);
         Ok((diff, changed))
     }
 
@@ -302,14 +302,30 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(rewritten.as_file());
-        let diff =
-            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        let mut diff = self.process_seekable_stream(
+            &mut reader,
+            writer,
+            &path.to_string_lossy(),
+            !self.no_default_output,
+        )?;
         if self.preserve_filename_only_input && rewritten.as_file().metadata()?.len() == 0 {
             return Ok((diff, false));
         }
+        // Keep the normal processor's line locations and context when it has a diff.
+        // Quiet mode needs a comparison of the selected output with the original.
+        let has_cycle_changes = diff
+            .changes
+            .iter()
+            .any(|change| change.change_type != ChangeType::Unchanged);
         reader.rewind()?;
-        let changed =
-            compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
+        let changed = compare_rewrite_lines(
+            reader,
+            BufReader::new(rewritten.reopen()?),
+            (!has_cycle_changes).then_some(on_change),
+        )?;
+        if !changed || !has_cycle_changes {
+            diff.changes.clear();
+        }
         Ok((diff, changed))
     }
 
@@ -1670,14 +1686,14 @@ impl StreamProcessor {
 fn compare_rewrite_lines(
     mut input: impl BufRead,
     mut output: impl BufRead,
-    on_change: &mut dyn FnMut(LineChange) -> Result<()>,
+    mut on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
 ) -> Result<bool> {
     let mut changed = false;
     let mut original = Vec::new();
     let mut rewritten = Vec::new();
 
     // Compare by line position so the preview needs no whole-file alignment.
-    // Keep endings in the comparison to detect newline-only rewrites.
+    // Ignore line-ending normalization when deciding whether to rewrite a file.
     for line_number in 1.. {
         original.clear();
         rewritten.clear();
@@ -1688,12 +1704,20 @@ fn compare_rewrite_lines(
             (true, true) => break,
             (true, false) => (ChangeType::Added, &rewritten, None),
             (false, true) => (ChangeType::Deleted, &original, None),
-            (false, false) if original == rewritten => continue,
+            (false, false)
+                if rewrite_line_content(&original) == rewrite_line_content(&rewritten)
+                    || rewritten.strip_suffix(b"\n") == Some(original.as_slice()) =>
+            {
+                continue;
+            }
             (false, false) => (
                 ChangeType::Modified,
                 &rewritten,
                 Some(rewrite_line_text(&original)),
             ),
+        };
+        let Some(on_change) = on_change.as_mut() else {
+            return Ok(true);
         };
         on_change(LineChange {
             line_number,
@@ -1707,11 +1731,13 @@ fn compare_rewrite_lines(
 }
 
 fn rewrite_line_text(line: &[u8]) -> String {
-    let content = line
-        .strip_suffix(b"\r\n")
+    String::from_utf8_lossy(rewrite_line_content(line)).into_owned()
+}
+
+fn rewrite_line_content(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r\n")
         .or_else(|| line.strip_suffix(b"\n"))
-        .unwrap_or(line);
-    String::from_utf8_lossy(content).into_owned()
+        .unwrap_or(line)
 }
 
 #[cfg(test)]

@@ -338,15 +338,9 @@ fn range_edits_and_quiet_prints_match_across_files_and_stdin() {
                 .arg(&file)
                 .assert()
                 .success();
-            // In-memory print-only scripts report selections without editing the input.
-            let saved = if !streaming && matches!(action, Print) {
-                input
-            } else {
-                expected
-            };
             assert_eq!(
                 std::fs::read(file).unwrap(),
-                saved.as_bytes(),
+                expected.as_bytes(),
                 "{mode} {script}"
             );
         }
