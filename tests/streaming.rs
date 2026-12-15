@@ -175,6 +175,59 @@ fn streaming_last_line_insert_append_and_change() {
 }
 
 #[test]
+fn change_range_opened_on_last_line_requires_a_reached_endpoint() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path().canonicalize().unwrap();
+    let input = "a\nb\nc\n";
+
+    for (script, change_type, expected) in [
+        (r"$,/never/c\X", "deleted", "a\nb\n"),
+        (r"$,/c/c\X", "deleted", "a\nb\n"),
+        ("{ { $,/c/c\\X\n} }", "deleted", "a\nb\n"),
+        (r"$,+2c\X", "deleted", "a\nb\n"),
+        (r"$,+0c\X", "modified", "a\nb\nX\n"),
+        (r"$,9c\X", "deleted", "a\nb\n"),
+        (r"$,1c\X", "modified", "a\nb\nX\n"),
+        (r"$,$c\X", "modified", "a\nb\nX\n"),
+    ] {
+        let file = write_file(&dir, "input", input);
+        let preview = sedx_isolated(&dir)
+            .args(["--streaming", "--dry-run", "--json", script])
+            .arg(&file)
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&preview.get_output().stdout).unwrap();
+        let report = &json["files"][0];
+        assert_eq!(report["is_streaming"], true);
+        let last_line = report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["line_number"] == 3)
+            .unwrap();
+        assert_eq!(last_line["change_type"], change_type, "{script}");
+        assert_eq!(read_file(&file), input);
+
+        for mode in ["--streaming", "--no-streaming"] {
+            std::fs::write(&file, input).unwrap();
+            sedx_isolated(&dir)
+                .args([mode, "--force", "--no-backup", script])
+                .arg(&file)
+                .assert()
+                .success();
+            assert_eq!(read_file(&file), expected, "{mode} {script}");
+        }
+
+        sedx_isolated(&dir)
+            .arg(script)
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
+    }
+}
+
+#[test]
 fn forced_streaming_accepts_pattern_address_insert_append_and_change() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

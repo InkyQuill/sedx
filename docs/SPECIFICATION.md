@@ -61,7 +61,7 @@ On stdin and in both file processing modes, a regex range includes its opening l
 
 SedX validates regex addresses before executing any command, even for empty input, nested groups, negated ranges and endpoints that would never be reached. An invalid regex address produces a diagnostic and a nonzero exit status. Input files remain unchanged.
 
-The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four.
+The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four. A range that opens at `$` and ends at a regex, a positive relative offset, or a line number beyond the input removes the final line without inserting replacement text, since its closing address requires a later line.
 
 In streaming mode, a stepping address followed by a line number selects only step matches up to that line or the end of the input, whichever comes first. An end address of `$` selects step matches through the end of the input. The final step match reached by the command is the closing line, taking into account the selection of any enclosing groups. For example, `1~2,4c\replacement` removes line one, replaces line three, and leaves all other lines intact.
 

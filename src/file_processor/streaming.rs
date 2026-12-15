@@ -264,7 +264,6 @@ impl StreamProcessor {
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
 
-
         if let Some(on_change) = on_change {
             return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
         }
@@ -1414,6 +1413,11 @@ impl StreamProcessor {
                 stepped_changes.ends_here(key, self.current_line)
             }
             (_, LastLine) => self.current_is_last_line,
+            (LastLine, LineNumber(end)) => self.current_line >= *end,
+            // A range that opens on the last line has no later input on
+            // which to match a closing regex or a positive relative offset.
+            (LastLine, Pattern(_) | RangeEndPattern(_)) => false,
+            (LastLine, Relative { offset, .. }) => *offset <= 0,
             (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
             _ => {
                 !matches!(
