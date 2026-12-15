@@ -401,7 +401,7 @@ impl StreamProcessor {
                             range_key,
                         )?;
                         if should_apply {
-                            if self.range_ends_here(range, range_key) {
+                            if self.range_ends_here(range, range_key, &processed_line) {
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
                                 change_replacement_emitted = true;
@@ -883,7 +883,11 @@ impl StreamProcessor {
                                             range_key,
                                         )?;
                                         if should_apply {
-                                            if self.range_ends_here(range, range_key) {
+                                            if self.range_ends_here(
+                                                range,
+                                                range_key,
+                                                &processed_line,
+                                            ) {
                                                 writeln!(writer, "{}", text).with_context(
                                                     || "Failed to write changed line",
                                                 )?;
@@ -1310,7 +1314,7 @@ impl StreamProcessor {
 
     // Called after selection. A regex may match the opening line too, so
     // testing the end address again would emit a change prematurely.
-    fn range_ends_here(&self, range: &(Address, Address), key: MixedRangeKey) -> bool {
+    fn range_ends_here(&self, range: &(Address, Address), key: MixedRangeKey, line: &str) -> bool {
         use Address::*;
         match range {
             (LineNumber(start), LineNumber(end)) => self.current_line == *start.max(end),
@@ -1319,6 +1323,7 @@ impl StreamProcessor {
             }
             (_, Negated(_)) => true,
             (_, LastLine) => self.current_is_last_line,
+            (Step { .. }, _) | (_, Step { .. }) => self.address_matches_current(&range.1, line),
             _ => {
                 !matches!(
                     self.pattern_range_states.get(&key),
@@ -1390,6 +1395,9 @@ impl StreamProcessor {
                 LastLine | LineNumber(_) | Pattern(_) | RangeEndPattern(_) | Relative { .. },
             ) => Ok(self.current_is_last_line),
             (LineNumber(start), LastLine) => Ok(self.current_line >= *start),
+            (Step { start, step }, LineNumber(end)) => {
+                Ok(self.current_line <= *end && self.check_stepping(*start, *step))
+            }
             (Step { start, step }, _) | (_, Step { start, step }) => {
                 Ok(self.check_stepping(*start, *step))
             }

@@ -55,6 +55,8 @@ SedX validates regex addresses before executing any command, even for empty inpu
 
 The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four.
 
+In streaming mode, a stepping address followed by a line number selects only step matches up to that line. For example, `1~2,5c\replacement` removes lines one and three, replaces line five, and leaves subsequent lines intact.
+
 Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
 Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.

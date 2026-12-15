@@ -418,6 +418,45 @@ fn streaming_preference_falls_back_for_branches_and_file_io() {
 }
 
 #[test]
+fn stepped_change_preserves_lines_after_the_numeric_endpoint() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = "1\n2\n3\n4\n5\n6\n7\n";
+    for script in [r"1~2,5c\X", "{ { 1~2,5c\\X\n} }"] {
+        let file = write_file(dir, "input", input);
+        let preview = sedx_isolated(dir)
+            .args(["--streaming", "--dry-run", "--json", script])
+            .arg(&file)
+            .assert()
+            .success();
+        let json: serde_json::Value = serde_json::from_slice(&preview.get_output().stdout).unwrap();
+        let report = &json["files"][0];
+        assert_eq!(report["is_streaming"], true);
+        let edited: Vec<_> = report["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|change| change["change_type"] != "unchanged")
+            .map(|change| {
+                (
+                    change["line_number"].as_u64().unwrap(),
+                    change["change_type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(edited, [(1, "deleted"), (3, "deleted"), (5, "modified")]);
+        assert_eq!(read_file(&file), input);
+
+        sedx_isolated(dir)
+            .args(["--streaming", "--force", "--no-backup", script])
+            .arg(&file)
+            .assert()
+            .success();
+        assert_eq!(read_file(&file), "2\n4\nX\n6\n7\n");
+    }
+}
+
+#[test]
 fn reused_stream_processor_starts_with_closed_ranges() {
     let parser = Parser::new(RegexFlavor::PCRE);
     let commands = parser.parse("/OPEN/,/END/s/x/y/; /OPEN/,3s/a/b/").unwrap();
