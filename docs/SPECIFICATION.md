@@ -85,6 +85,8 @@ Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a s
 - In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
 - In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
 
+Hex and Unicode escapes in replacement text insert literal characters. For example, `-E 's/(a)/\x24\1/'` replaces `a` with `$a`, and `\u0024` also inserts a literal dollar sign.
+
 The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
 
 

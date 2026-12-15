@@ -1,5 +1,5 @@
 use crate::command::{Command, SubstitutionFlags};
-use crate::file_processor::common::process_replacement_escapes;
+use crate::file_processor::common::{delimit_replacement_references, prepare_replacement};
 use crate::parser::address::{parse_optional_range, scan_address_prefix};
 use crate::parser::commands::{find_command_char, is_command_char};
 use anyhow::{Result, anyhow, bail};
@@ -179,7 +179,7 @@ pub(super) fn parse_substitution_at(
             replacement,
             delimiter,
             |part| {
-                let part = process_replacement_escapes(&parser.convert_replacement(part));
+                let part = prepare_replacement(&parser.convert_replacement(part));
                 // Preserve decoded backslashes through the engine's escape pass.
                 delimit_replacement_references(&part).replace('\\', r"\\")
             },
@@ -253,38 +253,4 @@ fn convert_field(
     }
     out.push_str(&convert(&field[start..]));
     Some(out)
-}
-
-// Make a replacement fragment safe to join with a literal delimiter. Capture
-// names must end within the fragment, and stray dollars must stay literal.
-fn delimit_replacement_references(mut fragment: &str) -> String {
-    let mut out = String::with_capacity(fragment.len());
-    while let Some((literal, suffix)) = fragment.split_once('$') {
-        out.push_str(literal);
-        if let Some(after_pair) = suffix.strip_prefix('$') {
-            out.push_str("$$");
-            fragment = after_pair;
-            continue;
-        }
-        if let Some((_, rest)) = suffix
-            .strip_prefix('{')
-            .and_then(|name| name.split_once('}'))
-        {
-            out.push('$');
-            out.push_str(&suffix[..suffix.len() - rest.len()]);
-            fragment = rest;
-            continue;
-        }
-        let rest = suffix.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
-        if rest.len() == suffix.len() {
-            out.push_str("$$");
-        } else {
-            out.push_str("${");
-            out.push_str(&suffix[..suffix.len() - rest.len()]);
-            out.push('}');
-        }
-        fragment = rest;
-    }
-    out.push_str(fragment);
-    out
 }

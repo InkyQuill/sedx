@@ -249,8 +249,7 @@ impl SubstitutionEngine {
         let case_insensitive = flags.case_insensitive;
         let nth_occurrence = flags.nth;
 
-        // Process escape sequences in replacement
-        let processed_replacement = self.process_replacement_escapes(replacement);
+        let processed_replacement = prepare_replacement(replacement);
 
         let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
 
@@ -281,14 +280,20 @@ impl SubstitutionEngine {
 
     /// Process escape sequences in replacement string
     /// Supports: \n, \t, \r, \\, \xHH, \uHHHH
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_replacement_escapes(&self, replacement: &str) -> String {
-        process_replacement_escapes(replacement)
+        decode_replacement_escapes(replacement, false)
     }
 }
 
-pub(crate) fn process_replacement_escapes(replacement: &str) -> String {
+pub(crate) fn prepare_replacement(replacement: &str) -> String {
+    decode_replacement_escapes(replacement, true)
+}
+
+fn decode_replacement_escapes(replacement: &str, for_expansion: bool) -> String {
     let mut result = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
+    let mut fragment_start = 0;
 
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -309,39 +314,35 @@ pub(crate) fn process_replacement_escapes(replacement: &str) -> String {
                     result.push('\\');
                     chars.next();
                 }
-                Some('x') => {
-                    // Hex escape: \xHH
-                    chars.next(); // consume 'x'
-                    let mut hex = String::new();
-                    for _ in 0..2 {
-                        if let Some(&c) = chars.peek()
-                            && c.is_ascii_hexdigit()
-                        {
-                            hex.push(c);
-                            chars.next();
-                        }
+                Some(&kind @ ('x' | 'u')) => {
+                    chars.next();
+                    let width = if kind == 'x' { 2 } else { 4 };
+                    let mut codepoint = 0;
+                    let mut digits = 0;
+                    for _ in 0..width {
+                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                            break;
+                        };
+                        chars.next();
+                        codepoint = codepoint * 16 + digit;
+                        digits += 1;
                     }
-                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                        result.push(byte as char);
+                    if for_expansion {
+                        // A decoded character is literal. Finish any preceding reference
+                        // before appending it so it cannot change the reference's name.
+                        let fragment = delimit_replacement_references(&result[fragment_start..]);
+                        result.truncate(fragment_start);
+                        result.push_str(&fragment);
                     }
-                }
-                Some('u') => {
-                    // Unicode escape: \uHHHH
-                    chars.next(); // consume 'u'
-                    let mut hex = String::new();
-                    for _ in 0..4 {
-                        if let Some(&c) = chars.peek()
-                            && c.is_ascii_hexdigit()
-                        {
-                            hex.push(c);
-                            chars.next();
-                        }
-                    }
-                    if let Ok(codepoint) = u32::from_str_radix(&hex, 16)
-                        && let Some(c) = char::from_u32(codepoint)
+                    if digits != 0
+                        && let Some(decoded) = char::from_u32(codepoint)
                     {
-                        result.push(c);
+                        if for_expansion && decoded == '$' {
+                            result.push('$');
+                        }
+                        result.push(decoded);
                     }
+                    fragment_start = result.len();
                 }
                 Some(&c) => {
                     // Unknown escape, keep as-is
@@ -371,4 +372,38 @@ pub(crate) fn process_replacement_escapes(replacement: &str) -> String {
     }
 
     result
+}
+
+// Make a replacement fragment safe to join with literal text. Capture
+// names must end within the fragment, and stray dollars must stay literal.
+pub(crate) fn delimit_replacement_references(mut fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    while let Some((literal, suffix)) = fragment.split_once('$') {
+        out.push_str(literal);
+        if let Some(after_pair) = suffix.strip_prefix('$') {
+            out.push_str("$$");
+            fragment = after_pair;
+            continue;
+        }
+        if let Some((_, rest)) = suffix
+            .strip_prefix('{')
+            .and_then(|name| name.split_once('}'))
+        {
+            out.push('$');
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            fragment = rest;
+            continue;
+        }
+        let rest = suffix.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+        if rest.len() == suffix.len() {
+            out.push_str("$$");
+        } else {
+            out.push_str("${");
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            out.push('}');
+        }
+        fragment = rest;
+    }
+    out.push_str(fragment);
+    out
 }
