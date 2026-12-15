@@ -749,11 +749,7 @@ impl FileProcessor {
                     let source = match read_sources.entry(filename.clone()) {
                         Entry::Occupied(source) => source.into_mut(),
                         Entry::Vacant(source) => {
-                            let path = Path::new(filename);
-                            let file = path_policy::validate_operand(path)?
-                                .map(|_| path_policy::open_input(path))
-                                .transpose()?;
-                            source.insert(file)
+                            source.insert(path_policy::open_read_line_source(Path::new(filename))?)
                         }
                     };
                     let reader = if let Some(file) = source {

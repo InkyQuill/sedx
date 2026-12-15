@@ -2227,6 +2227,76 @@ fn addressed_side_reads_keep_raw_bytes_and_defer_read_line() {
 }
 
 #[test]
+#[cfg(unix)]
+fn unreadable_r_source_preserves_edits_and_prior_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let side = dir.join("side");
+    fs::write(&side, b"A\n").unwrap();
+    fs::set_permissions(&side, fs::Permissions::from_mode(0o000)).unwrap();
+    if File::open(&side).is_ok() {
+        return; // A privileged runner can read a mode-000 file.
+    }
+
+    let input = b"1\n2\n3\n";
+    let expected = b"X\n2\n3\n";
+    let output_path = dir.join("out");
+    let input_path = dir.join("input");
+    let changes = json!([{
+        "line_number": 1, "change_type": "modified", "old_content": "1", "content": "X"
+    }]);
+    for dialect in ["-B", "-E"] {
+        for read in [
+            &["-e", "4R side"][..],
+            &["-e", "4,5R side"],
+            &["-e", "4{R side\n}"],
+            &["-e", "b end", "-e", "R side", "-e", ":end"],
+            &["-e", "1R side"],
+        ] {
+            let script = [&["-e", "s/1/X/", "-e", "1w out"][..], read].concat();
+            fs::write(&output_path, b"old\n").unwrap();
+            check_gnu_side_effect_script(dir, dialect, &script, input, expected);
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                assert_eq!(fs::read(&output_path).unwrap(), b"X\n");
+            }
+
+            let args = [&[dialect][..], &script].concat();
+            fs::write(&output_path, b"old\n").unwrap();
+            let result = contract_command_with_input(dir, &args, input);
+            assert_eq!(result.stdout, expected, "{args:?}");
+            assert_eq!(fs::read(&output_path).unwrap(), b"X\n", "{args:?}");
+
+            for mode in ["--streaming", "--no-streaming"] {
+                for preview in [true, false] {
+                    fs::write(&input_path, input).unwrap();
+                    fs::write(&output_path, b"old\n").unwrap();
+                    let mut args = args.clone();
+                    args.extend([mode, "--force", "--no-backup", "--json"]);
+                    args.extend(preview.then_some("--dry-run"));
+                    args.push("input");
+                    let result = contract_command(dir, &args);
+                    let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
+                    assert_eq!(doc["files"][0]["changes"], changes, "{args:?}");
+                    assert_eq!(doc["files"][0]["is_streaming"], false, "{args:?}");
+                    assert_eq!(
+                        fs::read(&input_path).unwrap(),
+                        if preview { input } else { expected },
+                        "{args:?}"
+                    );
+                    assert_eq!(
+                        fs::read(&output_path).unwrap(),
+                        if preview { &b"old\n"[..] } else { &b"X\n"[..] },
+                        "{args:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ranged_side_writes_prepare_once_even_when_no_line_is_selected() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

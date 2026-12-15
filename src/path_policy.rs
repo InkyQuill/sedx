@@ -84,8 +84,10 @@ pub(crate) fn validate_script(commands: &[crate::command::Command]) -> Result<()
     for command in commands {
         match command {
             Command::Group { commands, .. } => validate_script(commands)?,
+            Command::ReadLine { filename, .. } => {
+                read_line_source_or_absent(validate_operand(Path::new(filename)))?;
+            }
             Command::ReadFile { filename, .. }
-            | Command::ReadLine { filename, .. }
             | Command::WriteFile { filename, .. }
             | Command::WriteFirstLine { filename, .. } => {
                 validate_operand(Path::new(filename))?;
@@ -129,6 +131,31 @@ pub(crate) fn open_input(path: &Path) -> Result<File> {
         path.display()
     );
     open_checked(path, OpenOptions::new().read(true))
+}
+
+pub(crate) fn open_read_line_source(path: &Path) -> Result<Option<File>> {
+    if read_line_source_or_absent(validate_operand(path))?.is_none() {
+        return Ok(None);
+    }
+    read_line_source_or_absent(open_checked(path, OpenOptions::new().read(true)).map(Some))
+}
+
+fn read_line_source_or_absent<T>(result: Result<Option<T>>) -> Result<Option<T>> {
+    // GNU sed prepares R in script order and leaves an inaccessible source empty.
+    // Path-policy violations still fail validation.
+    match result {
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 // Resolve a file location without requiring the final component to exist.
