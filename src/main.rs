@@ -18,6 +18,7 @@ use cli::{Args, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
+use file_processor::ChangeType;
 use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
@@ -180,6 +181,8 @@ fn execute_command(
     path_policy::validate_script(&commands)?;
     let can_modify_files = commands_can_modify_files(&commands);
     let quiet_print = quiet && contains_explicit_print(&commands, false);
+    let quiet_cycle = quiet && contains_cycle_exit(&commands);
+    let quiet_rewrite = quiet_print || quiet_cycle && can_modify_files;
     let show_selection_diff =
         quiet_print && (dry_run || interactive) && !contains_explicit_print(&commands, true);
     let supports_streaming = can_use_streaming(&commands);
@@ -219,7 +222,7 @@ fn execute_command(
             && (streaming || config_streaming || metadata.len() >= max_mem_bytes);
 
         let diff = if use_streaming {
-            if !streaming_files.insert(file_path) && quiet_print {
+            if !streaming_files.insert(file_path) && quiet_rewrite {
                 continue;
             }
             let mut sp =
@@ -228,7 +231,7 @@ fn execute_command(
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(!json && (!can_modify_files || show_selection_diff))
                     .with_dry_run(true);
-            if quiet_print {
+            if quiet_rewrite {
                 let preview = if interactive && !dry_run {
                     (|| {
                         let mut json_changes = json.then(JsonChanges::new).transpose()?;
@@ -296,9 +299,13 @@ fn execute_command(
     }
 
     let has_changes = !streaming_rewrites.is_empty()
-        || diffs
-            .iter()
-            .any(|(diff, _)| !(diff.changes.is_empty() || quiet_print && diff.is_streaming));
+        || diffs.iter().any(|(diff, _)| {
+            !(quiet_rewrite && diff.is_streaming)
+                && diff
+                    .changes
+                    .iter()
+                    .any(|line| line.change_type != ChangeType::Unchanged)
+        });
 
     if dry_run || !has_changes || interactive {
         if json {
@@ -333,10 +340,10 @@ fn execute_command(
     let files_to_apply: Vec<_> = file_paths
         .iter()
         .filter(|path| {
-            if quiet_print && streaming_files.contains(path) {
+            if quiet_rewrite && streaming_files.contains(path) {
                 streaming_rewrites.remove(path)
             } else {
-                can_modify_files
+                can_modify_files || quiet_cycle && quiet_print
             }
         })
         .cloned()
@@ -354,7 +361,7 @@ fn execute_command(
         write!(
             prompt_output,
             "\nApply changes to {} file(s)? [y/N] ",
-            if quiet_print {
+            if quiet_rewrite {
                 files_to_apply.len()
             } else {
                 file_paths.len()
@@ -520,6 +527,18 @@ fn contains_explicit_print(commands: &[Command], substitutions_only: bool) -> bo
         Command::Print { .. } | Command::PrintFirstLine { .. } => !substitutions_only,
         Command::Substitution { flags, .. } => flags.print,
         Command::Group { commands, .. } => contains_explicit_print(commands, substitutions_only),
+        _ => false,
+    })
+}
+
+fn contains_cycle_exit(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Delete { .. }
+        | Command::Change { .. }
+        | Command::Quit { .. }
+        | Command::Next { .. }
+        | Command::NextAppend { .. } => true,
+        Command::Group { commands, .. } => contains_cycle_exit(commands),
         _ => false,
     })
 }

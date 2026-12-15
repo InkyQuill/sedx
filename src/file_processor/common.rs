@@ -181,6 +181,58 @@ pub struct LineChange {
     pub old_content: Option<String>,
 }
 
+pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
+    LineChange {
+        line_number,
+        change_type: ChangeType::Deleted,
+        content,
+        old_content: None,
+    }
+}
+
+/// A discarded pattern space can span multiple input lines after N.
+/// Preserve its input range even when the new text matches elsewhere.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PatternEdit {
+    pub input: std::ops::Range<usize>,
+    pub output: std::ops::Range<usize>,
+    pub replacement: Option<usize>,
+}
+
+impl PatternEdit {
+    pub fn changes(
+        &self,
+        old: impl IntoIterator<Item = String>,
+        new: impl IntoIterator<Item = String>,
+    ) -> impl Iterator<Item = LineChange> {
+        let mut old = old.into_iter();
+        let added_or_replaced = self
+            .output
+            .clone()
+            .zip(new)
+            .map(|(index, content)| {
+                let replaced = self.replacement == Some(index);
+                LineChange {
+                    line_number: index + 1,
+                    change_type: if replaced {
+                        ChangeType::Modified
+                    } else {
+                        ChangeType::Added
+                    },
+                    content,
+                    old_content: replaced.then(|| old.next()).flatten(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let first_deleted = self.input.start + usize::from(self.replacement.is_some());
+        added_or_replaced.into_iter().chain(
+            (first_deleted..)
+                .zip(old)
+                .map(|(index, line)| deleted_line(index + 1, line)),
+        )
+    }
+}
+
 pub(super) fn diff_line_changes(
     old_text: &str,
     new_text: &str,

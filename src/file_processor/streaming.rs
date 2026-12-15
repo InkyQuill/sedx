@@ -1,8 +1,8 @@
 use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState,
-    PatternRangeState, SubstitutionEngine, diff_line_changes, matches_address,
+    AddressContext, ChangeType, FileDiff, LineChange, MixedRangeKey, MixedRangeState, PatternEdit,
+    PatternRangeState, SubstitutionEngine, deleted_line, diff_line_changes, matches_address,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -61,6 +61,7 @@ fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
 struct OutputWriter<W> {
     inner: W,
     next_line: Option<usize>,
+    collect_changes: bool,
 }
 
 struct PatternPosition {
@@ -74,6 +75,12 @@ fn change_report_line(range: &(Address, Address), input_line: usize, output_line
         output_line
     } else {
         input_line
+    }
+}
+
+impl<W> OutputWriter<W> {
+    fn report_line(&self) -> Option<usize> {
+        self.next_line.filter(|_| self.collect_changes)
     }
 }
 
@@ -97,7 +104,7 @@ fn write_appended_lines(
     appended_after: &mut Vec<&str>,
 ) -> Result<()> {
     for text in appended_after.drain(..) {
-        let append_line = writer.next_line;
+        let append_line = writer.report_line();
         writeln!(writer, "{text}").context("Failed to write appended line")?;
         if let Some(line_number) = append_line {
             changes.push(LineChange {
@@ -111,14 +118,32 @@ fn write_appended_lines(
     Ok(())
 }
 
-fn flatten_group<'a>(commands: &'a [Command], entries: &mut Vec<(&'a Command, usize)>) {
-    for command in commands {
+fn flatten_commands<'a>(
+    commands: &'a [Command],
+    entries: &mut Vec<(&'a Command, MixedRangeKey, usize)>,
+    group: Option<(usize, usize)>,
+) {
+    for (command_index, command) in commands.iter().enumerate() {
         let index = entries.len();
-        entries.push((command, 0));
+        let key = match group {
+            Some((command_index, start)) => MixedRangeKey {
+                command_index,
+                group_command_index: Some(index - start),
+            },
+            None => MixedRangeKey {
+                command_index,
+                group_command_index: None,
+            },
+        };
+        entries.push((command, key, 0));
         if let Command::Group { commands, .. } = command {
-            flatten_group(commands, entries);
+            flatten_commands(
+                commands,
+                entries,
+                group.or(Some((command_index, index + 1))),
+            );
         }
-        entries[index].1 = entries.len();
+        entries[index].2 = entries.len();
     }
 }
 
@@ -181,6 +206,7 @@ pub struct StreamProcessor {
     print_line_to_stdout: bool,
     collect_changes: bool,
     preserve_filename_only_input: bool,
+    pattern_edits: Option<BufWriter<File>>,
 }
 
 impl StreamProcessor {
@@ -201,6 +227,7 @@ impl StreamProcessor {
             print_line_to_stdout: true,
             collect_changes: true,
             preserve_filename_only_input: false,
+            pattern_edits: None,
         }
     }
 
@@ -302,14 +329,29 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(rewritten.as_file());
-        let diff =
-            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false)?;
+        self.pattern_edits = Some(BufWriter::new(tempfile::tempfile_in(
+            path.parent().unwrap_or(Path::new(".")),
+        )?));
+        let result =
+            self.process_seekable_stream(&mut reader, writer, &path.to_string_lossy(), false);
+        let edits = self.pattern_edits.take();
+        let diff = result?;
         if self.preserve_filename_only_input && rewritten.as_file().metadata()?.len() == 0 {
             return Ok((diff, false));
         }
         reader.rewind()?;
-        let changed =
-            compare_rewrite_lines(reader, BufReader::new(rewritten.reopen()?), on_change)?;
+        let mut edits = edits
+            .expect("the preview owns its pattern edit spool")
+            .into_inner()?;
+        edits.rewind()?;
+        let edit_records =
+            serde_json::Deserializer::from_reader(BufReader::new(edits)).into_iter::<PatternEdit>();
+        let changed = compare_rewrite_lines(
+            reader,
+            BufReader::new(rewritten.reopen()?),
+            edit_records,
+            on_change,
+        )?;
         Ok((diff, changed))
     }
 
@@ -420,24 +462,18 @@ impl StreamProcessor {
         path_policy::validate_script(&self.commands)?;
         self.pattern_range_states.clear();
         self.mixed_range_states.clear();
+        let track_edits = self.pattern_edits.is_some() && !stepped_changes.finding_endpoints;
         let mut writer = OutputWriter {
             inner: writer,
-            next_line: collect_changes.then_some(1),
+            next_line: (collect_changes || track_edits).then_some(1),
+            collect_changes,
         };
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines = (!stepped_changes.finding_endpoints).then(Vec::new);
         let commands = self.commands.clone(); // Clone once per stream
-        let groups: Vec<_> = commands
-            .iter()
-            .map(|command| {
-                let mut entries = Vec::new();
-                if let Command::Group { commands, .. } = command {
-                    flatten_group(commands, &mut entries);
-                }
-                entries
-            })
-            .collect();
+        let mut entries = Vec::new();
+        flatten_commands(&commands, &mut entries, None);
 
         let mut lines = reader.lines().peekable();
         let mut reported_filename = false;
@@ -453,20 +489,19 @@ impl StreamProcessor {
 
             let mut processed_line = line.clone();
             let mut current_original_line = line.clone();
-            let mut line_changed = false;
+            let mut output_start = writer.next_line;
             let mut skip_line = false;
             let mut appended_after = Vec::new();
             let mut should_quit_after_line = false;
             let mut terminate_after_line = false;
             let mut suppress_default_output = false;
-            let mut change_replacement_emitted = false;
+            let mut change_replacement = None;
+            let mut replacement_position = None;
             let mut pattern_output_line = None;
 
-            'commands: for (command_index, cmd) in commands.iter().enumerate() {
-                let range_key = MixedRangeKey {
-                    command_index,
-                    group_command_index: None,
-                };
+            let mut next_index = 0;
+            while let Some(&(cmd, range_key, end_index)) = entries.get(next_index) {
+                next_index += 1;
                 match cmd {
                     Command::Substitution {
                         pattern,
@@ -492,7 +527,6 @@ impl StreamProcessor {
                                 flags,
                             )?;
                             let was_changed = processed_line != original_line;
-                            line_changed = line_changed || was_changed;
 
                             if was_changed && flags.print {
                                 self.emit_explicit_print(
@@ -515,9 +549,7 @@ impl StreamProcessor {
 
                         if should_delete {
                             skip_line = true;
-                            if self.no_default_output {
-                                break 'commands;
-                            }
+                            break;
                         }
                     }
                     Command::Print {
@@ -541,7 +573,7 @@ impl StreamProcessor {
                     Command::Insert { text, address }
                         if self.address_matches_current(address, &processed_line) =>
                     {
-                        let insertion_line = writer.next_line;
+                        let insertion_line = writer.report_line();
                         writeln!(writer, "{}", text)
                             .with_context(|| "Failed to write inserted line")?;
                         if let Some(line_number) = insertion_line {
@@ -571,27 +603,16 @@ impl StreamProcessor {
                                 &processed_line,
                                 stepped_changes,
                             ) {
-                                let replacement_line = writer.next_line;
+                                replacement_position = writer.next_line;
+                                let replacement_line = writer.report_line();
                                 writeln!(writer, "{}", text)
                                     .with_context(|| "Failed to write changed line")?;
-                                change_replacement_emitted = true;
-                                if let Some(output_line) = replacement_line {
-                                    changes.push(LineChange {
-                                        line_number: change_report_line(
-                                            range,
-                                            line_num,
-                                            output_line,
-                                        ),
-                                        change_type: ChangeType::Modified,
-                                        content: text.clone(),
-                                        old_content: Some(current_original_line.clone()),
-                                    });
-                                }
+                                change_replacement = replacement_line.map(|output_line| {
+                                    (change_report_line(range, line_num, output_line), text)
+                                });
                             }
                             skip_line = true;
-                            if self.no_default_output {
-                                break 'commands;
-                            }
+                            break;
                         }
                     }
                     Command::Quit { address }
@@ -600,9 +621,7 @@ impl StreamProcessor {
                         }) =>
                     {
                         should_quit_after_line = true;
-                        if self.no_default_output {
-                            break 'commands;
-                        }
+                        break;
                     }
                     Command::Next { range } => {
                         let should_apply = match &range {
@@ -633,7 +652,6 @@ impl StreamProcessor {
                                             },
                                             current_original_line,
                                             processed_line,
-                                            line_changed,
                                             false,
                                         );
                                     }
@@ -642,7 +660,6 @@ impl StreamProcessor {
                                     self.current_is_last_line = lines.peek().is_none();
                                     current_original_line = next_line.clone();
                                     processed_line = next_line;
-                                    line_changed = false;
                                     unchanged_cycles = false;
                                     write_appended_lines(
                                         &mut writer,
@@ -650,6 +667,7 @@ impl StreamProcessor {
                                         &mut appended_after,
                                     )?;
                                     pattern_output_line = None;
+                                    output_start = writer.next_line;
                                 }
                                 None => {
                                     suppress_default_output = true;
@@ -761,7 +779,6 @@ impl StreamProcessor {
                         };
                         if should_apply && !self.hold_space.is_empty() {
                             processed_line = self.hold_space.clone();
-                            line_changed = true;
                         }
                     }
                     Command::GetAppend { range } => {
@@ -776,7 +793,6 @@ impl StreamProcessor {
                         if should_apply && !self.hold_space.is_empty() {
                             processed_line.push('\n');
                             processed_line.push_str(&self.hold_space);
-                            line_changed = true;
                         }
                     }
                     Command::Exchange { range } => {
@@ -790,423 +806,21 @@ impl StreamProcessor {
                         };
                         if should_apply {
                             std::mem::swap(&mut processed_line, &mut self.hold_space);
-                            line_changed = true;
                         }
                     }
                     Command::ClearPatternSpace { range } => {
-                        line_changed |=
-                            self.clear_pattern_space(range.as_ref(), &mut processed_line);
+                        self.clear_pattern_space(range.as_ref(), &mut processed_line);
                     }
                     Command::Group { range, .. } => {
-                        let should_apply = match &range {
-                            None => true,
-                            Some((start, end)) => self.should_apply_command_with_range(
+                        if let Some(range) = range
+                            && !self.should_apply_command_with_range(
                                 &processed_line,
-                                &(start.clone(), end.clone()),
+                                range,
                                 range_key,
-                            )?,
-                        };
-
-                        if should_apply {
-                            let group_commands = &groups[command_index];
-                            let mut next_index = 0;
-                            while let Some(&(group_cmd, end_index)) = group_commands.get(next_index)
-                            {
-                                let range_key = MixedRangeKey {
-                                    command_index,
-                                    group_command_index: Some(next_index),
-                                };
-                                next_index += 1;
-                                match group_cmd {
-                                    Command::Group { range, .. } => {
-                                        if let Some(range) = range
-                                            && !self.should_apply_command_with_range(
-                                                &processed_line,
-                                                range,
-                                                range_key,
-                                            )?
-                                        {
-                                            // Descendants occupy consecutive slots.
-                                            next_index = end_index;
-                                        }
-                                    }
-                                    Command::Substitution {
-                                        pattern,
-                                        replacement,
-                                        flags,
-                                        range,
-                                    } => {
-                                        let should_apply_sub = match range {
-                                            None => true,
-                                            Some(r) => self.should_apply_command_with_range(
-                                                &processed_line,
-                                                r,
-                                                range_key,
-                                            )?,
-                                        };
-                                        if should_apply_sub {
-                                            let original = processed_line.clone();
-                                            processed_line = self.sub_engine.apply(
-                                                &processed_line,
-                                                pattern,
-                                                replacement,
-                                                flags,
-                                            )?;
-                                            let was_changed = processed_line != original;
-                                            line_changed = line_changed || was_changed;
-
-                                            if was_changed && flags.print {
-                                                self.emit_explicit_print(
-                                                    &mut writer,
-                                                    &mut printed_lines,
-                                                    &processed_line,
-                                                )?;
-                                            }
-                                        }
-                                    }
-                                    Command::Delete {
-                                        range: (start, end),
-                                    } => {
-                                        let range = (start.clone(), end.clone());
-                                        let should_delete = self.should_apply_command_with_range(
-                                            &processed_line,
-                                            &range,
-                                            range_key,
-                                        )?;
-                                        if should_delete {
-                                            skip_line = true;
-                                            if self.no_default_output {
-                                                break 'commands;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    Command::Quit { address }
-                                        if self.no_default_output
-                                            && address.as_ref().is_none_or(|address| {
-                                                self.address_matches_current(
-                                                    address,
-                                                    &processed_line,
-                                                )
-                                            }) =>
-                                    {
-                                        should_quit_after_line = true;
-                                        break 'commands;
-                                    }
-                                    Command::Print {
-                                        range: (start, end),
-                                    } => {
-                                        let range = (start.clone(), end.clone());
-                                        let should_print = self.should_apply_command_with_range(
-                                            &processed_line,
-                                            &range,
-                                            range_key,
-                                        )?;
-                                        if should_print {
-                                            self.emit_explicit_print(
-                                                &mut writer,
-                                                &mut printed_lines,
-                                                &processed_line,
-                                            )?;
-                                        }
-                                    }
-                                    Command::Next { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            if !self.no_default_output {
-                                                pattern_output_line = writer.next_line;
-                                                writeln!(writer, "{}", processed_line)
-                                                    .with_context(
-                                                        || "Failed to write next output line",
-                                                    )?;
-                                            }
-                                            match lines.next() {
-                                                Some(next_result) => {
-                                                    let next_line =
-                                                        next_result.with_context(|| {
-                                                            format!(
-                                                                "Failed to read line from {}",
-                                                                source_name
-                                                            )
-                                                        })?;
-                                                    if collect_changes && !self.no_default_output {
-                                                        self.record_line_change(
-                                                            &mut changes,
-                                                            PatternPosition {
-                                                                input_end: line_num,
-                                                                output_start: pattern_output_line,
-                                                            },
-                                                            current_original_line,
-                                                            processed_line,
-                                                            line_changed,
-                                                            false,
-                                                        );
-                                                    }
-                                                    line_num += 1;
-                                                    self.current_line = line_num;
-                                                    self.current_is_last_line =
-                                                        lines.peek().is_none();
-                                                    current_original_line = next_line.clone();
-                                                    processed_line = next_line;
-                                                    line_changed = false;
-                                                    unchanged_cycles = false;
-                                                    write_appended_lines(
-                                                        &mut writer,
-                                                        &mut changes,
-                                                        &mut appended_after,
-                                                    )?;
-                                                    pattern_output_line = None;
-                                                }
-                                                None => {
-                                                    suppress_default_output = true;
-                                                    terminate_after_line = true;
-                                                    if self.no_default_output {
-                                                        break 'commands;
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Command::NextAppend { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            match lines.next() {
-                                                Some(next_result) => {
-                                                    let next_line =
-                                                        next_result.with_context(|| {
-                                                            format!(
-                                                                "Failed to read line from {}",
-                                                                source_name
-                                                            )
-                                                        })?;
-                                                    line_num += 1;
-                                                    self.current_line = line_num;
-                                                    self.current_is_last_line =
-                                                        lines.peek().is_none();
-                                                    current_original_line.push('\n');
-                                                    current_original_line.push_str(&next_line);
-                                                    processed_line.push('\n');
-                                                    processed_line.push_str(&next_line);
-                                                }
-                                                None => {
-                                                    terminate_after_line = true;
-                                                    if self.no_default_output {
-                                                        break 'commands;
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Command::PrintFirstLine { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            let first_line =
-                                                processed_line.lines().next().unwrap_or("");
-                                            self.emit_explicit_print(
-                                                &mut writer,
-                                                &mut printed_lines,
-                                                first_line,
-                                            )?;
-                                        }
-                                    }
-                                    Command::PrintLineNumber { range } => {
-                                        let should_apply = range.as_ref().is_none_or(|address| {
-                                            self.address_matches_current(address, &processed_line)
-                                        });
-                                        if should_apply {
-                                            let line_number = self.current_line.to_string();
-                                            self.record_print(&mut printed_lines, &line_number);
-                                        }
-                                    }
-                                    Command::PrintFilename { range } => {
-                                        let should_apply = range.as_ref().is_none_or(|address| {
-                                            self.address_matches_current(address, &processed_line)
-                                        });
-                                        if should_apply {
-                                            reported_filename = true;
-                                            self.record_print(&mut printed_lines, source_name);
-                                        }
-                                    }
-                                    Command::Insert { text, address }
-                                        if self
-                                            .address_matches_current(address, &processed_line) =>
-                                    {
-                                        let insertion_line = writer.next_line;
-                                        writeln!(writer, "{}", text)
-                                            .with_context(|| "Failed to write inserted line")?;
-                                        if let Some(line_number) = insertion_line {
-                                            changes.push(LineChange {
-                                                line_number,
-                                                change_type: ChangeType::Added,
-                                                content: text.clone(),
-                                                old_content: None,
-                                            });
-                                        }
-                                    }
-                                    Command::Append { text, address }
-                                        if self
-                                            .address_matches_current(address, &processed_line) =>
-                                    {
-                                        appended_after.push(text.as_str());
-                                    }
-                                    Command::Change { text, range } => {
-                                        let should_apply = self.should_apply_command_with_range(
-                                            &processed_line,
-                                            &(range.0.clone(), range.1.clone()),
-                                            range_key,
-                                        )?;
-                                        if should_apply {
-                                            if self.range_ends_here(
-                                                range,
-                                                range_key,
-                                                &processed_line,
-                                                stepped_changes,
-                                            ) {
-                                                let replacement_line = writer.next_line;
-                                                writeln!(writer, "{}", text).with_context(
-                                                    || "Failed to write changed line",
-                                                )?;
-                                                change_replacement_emitted = true;
-                                                if let Some(output_line) = replacement_line {
-                                                    changes.push(LineChange {
-                                                        line_number: change_report_line(
-                                                            range,
-                                                            line_num,
-                                                            output_line,
-                                                        ),
-                                                        change_type: ChangeType::Modified,
-                                                        content: text.clone(),
-                                                        old_content: Some(
-                                                            current_original_line.clone(),
-                                                        ),
-                                                    });
-                                                }
-                                            }
-                                            skip_line = true;
-                                            if self.no_default_output {
-                                                break 'commands;
-                                            }
-                                        }
-                                    }
-                                    Command::Hold { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            self.hold_space = processed_line.clone();
-                                        }
-                                    }
-                                    Command::HoldAppend { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            if !self.hold_space.is_empty() {
-                                                self.hold_space.push('\n');
-                                            }
-                                            self.hold_space.push_str(&processed_line);
-                                        }
-                                    }
-                                    Command::Get { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply && !self.hold_space.is_empty() {
-                                            processed_line = self.hold_space.clone();
-                                            line_changed = true;
-                                        }
-                                    }
-                                    Command::GetAppend { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply && !self.hold_space.is_empty() {
-                                            processed_line.push('\n');
-                                            processed_line.push_str(&self.hold_space);
-                                            line_changed = true;
-                                        }
-                                    }
-                                    Command::Exchange { range } => {
-                                        let should_apply = match &range {
-                                            None => true,
-                                            Some((start, end)) => self
-                                                .should_apply_command_with_range(
-                                                    &processed_line,
-                                                    &(start.clone(), end.clone()),
-                                                    range_key,
-                                                )?,
-                                        };
-                                        if should_apply {
-                                            std::mem::swap(
-                                                &mut processed_line,
-                                                &mut self.hold_space,
-                                            );
-                                            line_changed = true;
-                                        }
-                                    }
-                                    Command::ClearPatternSpace { range } => {
-                                        line_changed |= self.clear_pattern_space(
-                                            range.as_ref(),
-                                            &mut processed_line,
-                                        );
-                                    }
-                                    _ => {
-                                        // Ignore other commands in streaming group for now
-                                    }
-                                }
-                            }
+                            )?
+                        {
+                            next_index = end_index;
                         }
-                        continue;
                     }
                     _ => {
                         // Ignore other commands in streaming for now
@@ -1219,13 +833,35 @@ impl StreamProcessor {
                 && !current_original_line.contains('\n')
                 && !suppress_default_output;
             if skip_line {
-                if collect_changes && !change_replacement_emitted {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Deleted,
-                        content: current_original_line.clone(),
-                        old_content: None,
-                    });
+                let input_start = line_num + 1 - current_original_line.split('\n').count();
+                if track_edits
+                    && let (Some(edits), Some(start), Some(end)) =
+                        (&mut self.pattern_edits, output_start, writer.next_line)
+                {
+                    serde_json::to_writer(
+                        edits,
+                        &PatternEdit {
+                            input: input_start - 1..line_num,
+                            output: start - 1..end - 1,
+                            replacement: replacement_position.map(|line| line - 1),
+                        },
+                    )?;
+                }
+                if collect_changes {
+                    self.flush_buffer_to_changes(&mut changes);
+                    for (offset, original) in current_original_line.split('\n').enumerate() {
+                        if let Some((line_number, replacement)) = change_replacement.take() {
+                            changes.push(LineChange {
+                                line_number,
+                                change_type: ChangeType::Modified,
+                                content: replacement.clone(),
+                                old_content: Some(original.to_owned()),
+                            });
+                        } else {
+                            changes.push(deleted_line(input_start + offset, original.to_owned()));
+                        }
+                    }
+                    self.context_lines_to_read = self.context_size;
                 }
             } else {
                 if !self.no_default_output && !suppress_default_output {
@@ -1234,7 +870,7 @@ impl StreamProcessor {
                         .with_context(|| "Failed to write to writer")?;
                 }
 
-                if collect_changes {
+                if collect_changes && !self.no_default_output {
                     self.record_line_change(
                         &mut changes,
                         PatternPosition {
@@ -1243,7 +879,6 @@ impl StreamProcessor {
                         },
                         current_original_line,
                         processed_line,
-                        line_changed,
                         !appended_after.is_empty(),
                     );
                 }
@@ -1252,12 +887,31 @@ impl StreamProcessor {
             write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
 
             if should_quit_after_line {
-                self.flush_buffer_to_changes(&mut changes);
+                if track_edits
+                    && let (Some(edits), Some(output)) = (&mut self.pattern_edits, writer.next_line)
+                {
+                    serde_json::to_writer(
+                        edits,
+                        &PatternEdit {
+                            input: line_num..line_num,
+                            output: output - 1..output - 1,
+                            replacement: None,
+                        },
+                    )?;
+                }
+                if collect_changes {
+                    self.flush_buffer_to_changes(&mut changes);
+                    for remaining in lines.by_ref() {
+                        let original = remaining
+                            .with_context(|| format!("Failed to read line from {}", source_name))?;
+                        line_num += 1;
+                        changes.push(deleted_line(line_num, original));
+                    }
+                }
                 break 'outer;
             }
 
             if terminate_after_line {
-                self.flush_buffer_to_changes(&mut changes);
                 break 'outer;
             }
         }
@@ -1284,12 +938,10 @@ impl StreamProcessor {
         position: PatternPosition,
         current_original_line: String,
         processed_line: String,
-        line_changed: bool,
         has_append: bool,
     ) {
-        if processed_line != current_original_line
-            && (processed_line.contains('\n') || current_original_line.contains('\n'))
-        {
+        let line_changed = processed_line != current_original_line;
+        if line_changed && (processed_line.contains('\n') || current_original_line.contains('\n')) {
             // N advances the input address to the last line of the pattern space.
             let input_start = position.input_end + 1 - current_original_line.split('\n').count();
             let output_start = position.output_start.unwrap_or(input_start);
@@ -1670,6 +1322,7 @@ impl StreamProcessor {
 fn compare_rewrite_lines(
     mut input: impl BufRead,
     mut output: impl BufRead,
+    mut edits: impl Iterator<Item = serde_json::Result<PatternEdit>>,
     on_change: &mut dyn FnMut(LineChange) -> Result<()>,
 ) -> Result<bool> {
     let mut changed = false;
@@ -1678,11 +1331,48 @@ fn compare_rewrite_lines(
 
     // Compare by line position so the preview needs no whole-file alignment.
     // Keep endings in the comparison to detect newline-only rewrites.
-    for line_number in 1.. {
+    let mut next_edit = edits.next().transpose()?;
+    let mut input_index = 0;
+    let mut output_index = 0;
+
+    loop {
+        if let Some(edit) = &next_edit
+            && input_index == edit.input.start
+            && output_index == edit.output.start
+        {
+            let old = read_rewrite_region(&mut input, edit.input.len())?;
+            let new = read_rewrite_region(&mut output, edit.output.len())?;
+            input_index = edit.input.end;
+            output_index = edit.output.end;
+            if old != new {
+                for change in edit.changes(
+                    old.iter().map(|line| rewrite_line_text(line)),
+                    new.iter().map(|line| rewrite_line_text(line)),
+                ) {
+                    on_change(change)?;
+                    changed = true;
+                }
+            }
+            next_edit = edits.next().transpose()?;
+            continue;
+        }
+
         original.clear();
         rewritten.clear();
-        input.read_until(b'\n', &mut original)?;
-        output.read_until(b'\n', &mut rewritten)?;
+        if next_edit
+            .as_ref()
+            .is_none_or(|edit| input_index < edit.input.start)
+        {
+            input.read_until(b'\n', &mut original)?;
+        }
+        if next_edit
+            .as_ref()
+            .is_none_or(|edit| output_index < edit.output.start)
+        {
+            output.read_until(b'\n', &mut rewritten)?;
+        }
+        input_index += usize::from(!original.is_empty());
+        output_index += usize::from(!rewritten.is_empty());
         let (change_type, content, old_content) = match (original.is_empty(), rewritten.is_empty())
         {
             (true, true) => break,
@@ -1696,7 +1386,11 @@ fn compare_rewrite_lines(
             ),
         };
         on_change(LineChange {
-            line_number,
+            line_number: if change_type == ChangeType::Deleted {
+                input_index
+            } else {
+                output_index
+            },
             change_type,
             content: rewrite_line_text(content),
             old_content,
@@ -1704,6 +1398,16 @@ fn compare_rewrite_lines(
         changed = true;
     }
     Ok(changed)
+}
+
+fn read_rewrite_region(reader: &mut impl BufRead, len: usize) -> Result<Vec<Vec<u8>>> {
+    (0..len)
+        .map(|_| {
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line)?;
+            Ok(line)
+        })
+        .collect()
 }
 
 fn rewrite_line_text(line: &[u8]) -> String {

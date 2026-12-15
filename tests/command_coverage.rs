@@ -1242,3 +1242,192 @@ fn adjacent_literal_dollars_do_not_turn_into_capture_references() {
         }
     }
 }
+
+#[test]
+fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
+    let home = TempDir::new().unwrap();
+    let snapshots = &["Xa"][..];
+    for (input, before, exit, after, normal, quiet, prints) in [
+        (
+            "aa\nbb\n", "s/a/X/p;", "1d", ";n", "bb\n", "Xa\n", snapshots,
+        ),
+        (
+            "aa\nbb\n", "s/a/X/p;", r"1c\Z", ";n", "Z\nbb\n", "Xa\nZ\n", snapshots,
+        ),
+        ("aa\nbb\n", "", "q", ";s/a/X/p", "aa\n", "", &[][..]),
+        (
+            "aa\nbb\n", "s/a/X/p;", "q", ";s/b/Y/p", "Xa\n", "Xa\n", snapshots,
+        ),
+        (
+            "aa\r\n",
+            "p;",
+            "n",
+            ";s/a/X/p",
+            "aa\r\n",
+            "aa\n",
+            &["aa"][..],
+        ),
+        ("aa", "p;", "N", ";s/a/X/p", "aa", "aa\n", &["aa"][..]),
+        (
+            "aa\nbb\n",
+            "s/a/X/p;",
+            "3{q}",
+            ";s/b/Y/p",
+            "Xa\nYb\n",
+            "Xa\nYb\n",
+            &["Xa", "Yb"][..],
+        ),
+        (
+            "aa\nbb\n",
+            "p;s/a/X/p;",
+            "q",
+            ";p",
+            "Xa\n",
+            "aa\nXa\n",
+            &["aa", "Xa"][..],
+        ),
+        ("aa\n", "", "N", ";s/a/X/p", "aa\n", "", &[][..]),
+        ("aa\n", "", "n", ";s/a/X/p", "aa\n", "", &[][..]),
+        ("aa\nbb\ncc\n", "s/a/X/;", "q", "", "Xa\n", "", &[][..]),
+        ("aa\nbb\n", "s/a/X/p;N;", "d", ";p", "", "Xa\n", snapshots),
+        (
+            "aa\nbb\n",
+            "s/a/X/p;N;",
+            r"2c\Z",
+            ";p",
+            "Z\n",
+            "Xa\nZ\n",
+            snapshots,
+        ),
+        (
+            "aa\nbb\naa\n",
+            "s/a/X/p;N;",
+            "1d",
+            ";p",
+            "Xa\nbb\nXa\n",
+            "Xa\nXa\nbb\nXa\n",
+            &["Xa", "Xa\nbb", "Xa"][..],
+        ),
+        (
+            "aa\nbb\n",
+            "s/a/X/p;",
+            "n",
+            ";s/b/Y/p",
+            "Xa\nYb\n",
+            "Xa\nYb\n",
+            &["Xa", "Yb"][..],
+        ),
+    ] {
+        for script in [
+            format!("{before}{exit}{after}"),
+            format!("{before}{{{exit}}}{after}"),
+            format!("{before}{{{{{exit}}}}}{after}"),
+        ] {
+            for (flags, output) in [(&[][..], normal), (&["-n"][..], quiet)] {
+                for mode in ["--streaming", "--no-streaming"] {
+                    let file = write_file(home.path(), "input", input);
+                    let mut previews = Vec::new();
+                    for dry_run in [true, false] {
+                        let result = sedx_isolated(home.path())
+                            .args([mode, "--json", "--force", "--no-backup"])
+                            .args(flags)
+                            .args(dry_run.then_some("--dry-run"))
+                            .arg(&script)
+                            .arg(&file)
+                            .assert()
+                            .success();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        let report = &json["files"][0];
+                        let case = format!("{mode} {flags:?} {script} dry_run={dry_run}");
+                        assert_eq!(report["is_streaming"], mode == "--streaming", "{case}");
+                        assert_eq!(report["printed_lines"], serde_json::json!(prints), "{case}");
+                        assert_eq!(
+                            std::fs::read(&file).unwrap(),
+                            if dry_run { input } else { output }.as_bytes(),
+                            "{case}"
+                        );
+                        if input == output {
+                            assert_eq!(report["summary"]["total"], 0, "{case}");
+                        }
+                        previews.push(report["changes"].clone());
+                    }
+                    assert_eq!(previews[0], previews[1], "{mode} {flags:?} {script}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
+    use serde_json::json;
+
+    let home = TempDir::new().unwrap();
+    let removed = |line_number, content| json!({"line_number": line_number, "change_type": "deleted", "content": content, "old_content": null});
+    let replaced = |line_number, old_content, content| json!({"line_number": line_number, "change_type": "modified", "content": content, "old_content": old_content});
+    let added =
+        json!({"line_number": 1, "change_type": "added", "content": "Xa", "old_content": null});
+    for (script, input, quiet, changes) in [
+        (
+            "s/a/X/;{q}",
+            "aa\nbb\nXa\n",
+            false,
+            vec![replaced(1, "aa", "Xa"), removed(2, "bb"), removed(3, "Xa")],
+        ),
+        (
+            "s/a/X/p;N;{{d}}",
+            "aa\nbb\n",
+            false,
+            vec![removed(1, "aa"), removed(2, "bb")],
+        ),
+        (
+            "s/a/X/p;N;{{d}}",
+            "aa\nbb\n",
+            true,
+            vec![added.clone(), removed(1, "aa"), removed(2, "bb")],
+        ),
+        (
+            r"s/a/X/p;N;{{2c\Z}}",
+            "aa\nbb\n",
+            false,
+            vec![replaced(1, "aa", "Z"), removed(2, "bb")],
+        ),
+        (
+            r"s/a/X/p;N;{{2c\Z}}",
+            "aa\nbb\n",
+            true,
+            vec![added, replaced(2, "aa", "Z"), removed(2, "bb")],
+        ),
+        (
+            r"n;N;2,3{3c\Z}",
+            "first\nsecond\nthird\n",
+            false,
+            vec![replaced(2, "second", "Z"), removed(3, "third")],
+        ),
+    ] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for dry_run in [true, false] {
+                let file = write_file(home.path(), "input", input);
+                let result = sedx_isolated(home.path())
+                    .args([mode, "--json", "--force", "--no-backup"])
+                    .args(quiet.then_some("-n"))
+                    .args(dry_run.then_some("--dry-run"))
+                    .arg(script)
+                    .arg(&file)
+                    .assert()
+                    .success();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let observed: Vec<_> = json["files"][0]["changes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|change| change["change_type"] != "unchanged")
+                    .cloned()
+                    .collect();
+                assert_eq!(observed, changes, "{mode} quiet={quiet} {script}");
+            }
+        }
+    }
+}
