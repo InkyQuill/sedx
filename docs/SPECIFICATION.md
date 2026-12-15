@@ -81,11 +81,11 @@ Without flags, only the first match on each line changes. Use `g` for all matche
 
 Use `i` or `I` to ignore case and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
 
-- In default mode, `$&` and `$0` refer to the full match. Write `$$&` for literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference.
+- In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Write `$$&` for literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference.
 - In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
 - In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
 
-The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal, so `s$foo$a\$1$` writes `a$1`. Semicolons and braces inside either field are data.
+The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
 
 
 ## Backup storage

@@ -282,89 +282,93 @@ impl SubstitutionEngine {
     /// Process escape sequences in replacement string
     /// Supports: \n, \t, \r, \\, \xHH, \uHHHH
     pub fn process_replacement_escapes(&self, replacement: &str) -> String {
-        let mut result = String::with_capacity(replacement.len());
-        let mut chars = replacement.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.peek() {
-                    Some('n') => {
-                        result.push('\n');
-                        chars.next();
-                    }
-                    Some('t') => {
-                        result.push('\t');
-                        chars.next();
-                    }
-                    Some('r') => {
-                        result.push('\r');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        result.push('\\');
-                        chars.next();
-                    }
-                    Some('x') => {
-                        // Hex escape: \xHH
-                        chars.next(); // consume 'x'
-                        let mut hex = String::new();
-                        for _ in 0..2 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                            result.push(byte as char);
-                        }
-                    }
-                    Some('u') => {
-                        // Unicode escape: \uHHHH
-                        chars.next(); // consume 'u'
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(codepoint) = u32::from_str_radix(&hex, 16)
-                            && let Some(c) = char::from_u32(codepoint)
-                        {
-                            result.push(c);
-                        }
-                    }
-                    Some(&c) => {
-                        // Unknown escape, keep as-is
-                        result.push('\\');
-                        result.push(c);
-                        chars.next();
-                    }
-                    None => {
-                        result.push('\\');
-                    }
-                }
-            } else if c == '$' {
-                match chars.peek() {
-                    Some('$') => {
-                        chars.next();
-                        result.push_str("$$");
-                    }
-                    Some('&' | '0') => {
-                        chars.next();
-                        result.push_str("${0}");
-                    }
-                    _ => result.push('$'),
-                }
-            } else {
-                result.push(c);
-            }
-        }
-
-        result
+        process_replacement_escapes(replacement)
     }
+}
+
+pub(crate) fn process_replacement_escapes(replacement: &str) -> String {
+    let mut result = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('n') => {
+                    result.push('\n');
+                    chars.next();
+                }
+                Some('t') => {
+                    result.push('\t');
+                    chars.next();
+                }
+                Some('r') => {
+                    result.push('\r');
+                    chars.next();
+                }
+                Some('\\') => {
+                    result.push('\\');
+                    chars.next();
+                }
+                Some('x') => {
+                    // Hex escape: \xHH
+                    chars.next(); // consume 'x'
+                    let mut hex = String::new();
+                    for _ in 0..2 {
+                        if let Some(&c) = chars.peek()
+                            && c.is_ascii_hexdigit()
+                        {
+                            hex.push(c);
+                            chars.next();
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        result.push(byte as char);
+                    }
+                }
+                Some('u') => {
+                    // Unicode escape: \uHHHH
+                    chars.next(); // consume 'u'
+                    let mut hex = String::new();
+                    for _ in 0..4 {
+                        if let Some(&c) = chars.peek()
+                            && c.is_ascii_hexdigit()
+                        {
+                            hex.push(c);
+                            chars.next();
+                        }
+                    }
+                    if let Ok(codepoint) = u32::from_str_radix(&hex, 16)
+                        && let Some(c) = char::from_u32(codepoint)
+                    {
+                        result.push(c);
+                    }
+                }
+                Some(&c) => {
+                    // Unknown escape, keep as-is
+                    result.push('\\');
+                    result.push(c);
+                    chars.next();
+                }
+                None => {
+                    result.push('\\');
+                }
+            }
+        } else if c == '$' {
+            match chars.peek() {
+                Some('$') => {
+                    chars.next();
+                    result.push_str("$$");
+                }
+                Some('&') => {
+                    chars.next();
+                    result.push_str("${0}");
+                }
+                _ => result.push('$'),
+            }
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
 }
