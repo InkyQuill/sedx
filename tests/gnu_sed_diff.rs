@@ -854,6 +854,102 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
 }
 
 #[test]
+#[cfg(unix)]
+fn read_only_quit_output_stays_ordered_with_a_low_descriptor_limit() {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let inputs: Vec<_> = (0..40)
+        .rev()
+        .map(|index| {
+            let path = dir.path().join(format!("{index:02}.txt"));
+            let prefix = if index % 2 == 0 { "print" } else { "record" };
+            let line = format!("{prefix}-{index:02}");
+            let bytes = format!("{line}\r\nnever read\n");
+            fs::write(&path, &bytes).unwrap();
+            let before = fs::metadata(&path).unwrap();
+            (path.canonicalize().unwrap(), line, bytes, before)
+        })
+        .collect();
+    let expected: Vec<_> = inputs.iter().map(|(_, line, _, _)| line.as_str()).collect();
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for dry_run in [false, true] {
+            for script in ["q", "1{q;}", "Q", "/^print/p;q"] {
+                for json in [false, true] {
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                    command
+                        .env("LC_ALL", "C")
+                        .env("NO_COLOR", "1")
+                        .env("SEDX_HOME", dir.path().join("state"))
+                        .args(["-B", mode, "--no-context"])
+                        .args(dry_run.then_some("--dry-run"))
+                        .args(json.then_some("--json"))
+                        .arg(script)
+                        .args(inputs.iter().map(|(path, _, _, _)| path));
+                    // SAFETY: The child hook only invokes setrlimit and reports its error.
+                    unsafe {
+                        command.pre_exec(|| {
+                            let limit = libc::rlimit {
+                                rlim_cur: 32,
+                                rlim_max: 32,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                                Ok(())
+                            } else {
+                                Err(std::io::Error::last_os_error())
+                            }
+                        });
+                    }
+                    let output = command.output().unwrap();
+                    assert!(output.status.success(), "{command:?}: {output:?}");
+                    assert!(output.stderr.is_empty(), "{output:?}");
+                    if json {
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        let files = report["files"].as_array().unwrap();
+                        assert_eq!(files.len(), inputs.len());
+                        for (file, (path, line, _, _)) in files.iter().zip(&inputs) {
+                            assert_eq!(file["path"], path.to_str().unwrap());
+                            assert_eq!(file["changes"], json!([]));
+                            let printed = if script == "/^print/p;q" && line.starts_with("print") {
+                                json!([format!("{line}\r")])
+                            } else {
+                                json!([])
+                            };
+                            assert_eq!(file["printed_lines"], printed);
+                        }
+                    } else {
+                        let text = String::from_utf8(output.stdout).unwrap();
+                        let lines: Vec<_> = text
+                            .lines()
+                            .filter(|line| {
+                                line.starts_with("record-") || line.starts_with("print-")
+                            })
+                            .collect();
+                        let expected = if script == "Q" { &[][..] } else { &expected };
+                        assert_eq!(lines, expected, "{command:?}");
+                        assert!(!text.contains("never read"), "{command:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    for (path, _, bytes, before) in inputs {
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes.as_bytes());
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    }
+    assert!(
+        contract_command(dir.path(), &["backup", "list"])
+            .stdout
+            .is_empty()
+    );
+}
+
+#[test]
 fn quit_reports_the_lf_when_the_script_rewrites_the_file() {
     for (input, content) in [("a", "a"), ("a\r", "a\r")] {
         for (script, quiet, replacement, printed) in [

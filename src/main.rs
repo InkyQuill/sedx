@@ -22,7 +22,7 @@ use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode};
 
@@ -203,6 +203,9 @@ fn execute_command(
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
     let mut read_only_output = HashMap::new();
+    // Keep the output until all inputs have been processed, using one
+    // descriptor even when the command reads many files.
+    let mut output_spool: Option<fs::File> = None;
 
     let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
     let config_streaming = config.processing.streaming.unwrap_or(false);
@@ -224,9 +227,15 @@ fn execute_command(
 
         let preview = if !report_changes {
             (|| {
-                let mut output = (!json && has_quit).then(tempfile::tempfile).transpose()?;
+                if !json && has_quit && output_spool.is_none() {
+                    output_spool = Some(tempfile::tempfile()?);
+                }
+                let start = output_spool
+                    .as_mut()
+                    .map(Seek::stream_position)
+                    .transpose()?;
                 let mut sink = io::sink();
-                let mut writer = BufWriter::new(match &mut output {
+                let mut writer = BufWriter::new(match &mut output_spool {
                     Some(file) => file as &mut dyn Write,
                     None => &mut sink,
                 });
@@ -249,11 +258,16 @@ fn execute_command(
                 };
                 writer.flush()?;
                 drop(writer);
-                if diff.printed_lines.is_empty()
-                    && let Some(mut output) = output
-                {
-                    output.rewind()?;
-                    read_only_output.insert(diff.file_path.clone(), output);
+                if let (Some(start), Some(output)) = (start, &mut output_spool) {
+                    if diff.printed_lines.is_empty() {
+                        let length = output.stream_position()? - start;
+                        if length > 0 {
+                            read_only_output.insert(diff.file_path.clone(), (start, length));
+                        }
+                    } else {
+                        output.set_len(start)?;
+                        output.seek(SeekFrom::Start(start))?;
+                    }
                 }
                 Ok((diff, false, None))
             })()
@@ -360,9 +374,11 @@ fn execute_command(
                 );
             }
             for (diff, _) in &diffs {
-                if let Some(output) = read_only_output.get_mut(&diff.file_path)
-                    && io::copy(output, &mut io::stdout().lock())? > 0
+                if let Some(&(start, length)) = read_only_output.get(&diff.file_path)
+                    && let Some(output) = &mut output_spool
                 {
+                    output.seek(SeekFrom::Start(start))?;
+                    io::copy(&mut output.take(length), &mut io::stdout().lock())?;
                     println!();
                 }
                 if (dry_run || interactive) && can_rewrite && !diff.changes.is_empty() {
