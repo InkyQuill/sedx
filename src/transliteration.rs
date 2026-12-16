@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::file_processor::common::locale_regex::{Locale, character_widths, multibyte_locale};
 use crate::file_processor::common::sed_regex::{TextKind, normalize};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -12,11 +14,18 @@ pub struct TranslationTable {
 
 impl TranslationTable {
     pub(crate) fn new(source: &str, destination: &str) -> Result<Self> {
-        let multibyte = multibyte_locale()?;
         let source = normalize(source, TextKind::Literal)?;
         let destination = normalize(destination, TextKind::Literal)?;
-        let source = characters(&source, multibyte);
-        let mut destination = characters(&destination, multibyte);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        return Locale::from_environment()?
+            .with_active(|| Self::compile(&source, &destination, multibyte_locale()))?;
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        Self::compile(&source, &destination, multibyte_locale())
+    }
+
+    fn compile(source: &[u8], destination: &[u8], multibyte: bool) -> Result<Self> {
+        let source = characters(source, multibyte);
+        let mut destination = characters(destination, multibyte);
         let mut pairs = BTreeMap::new();
         let length_error = "'y' command strings have different lengths";
         for from in source {
@@ -47,6 +56,12 @@ impl TranslationTable {
         self.pairs.is_empty()
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn is_multibyte(&self) -> bool {
+        self.multibyte
+    }
+
+    // On glibc, consume the iterator with the script's locale active.
     pub(crate) fn characters<'a>(&self, input: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
         characters(input, self.multibyte)
     }
@@ -59,42 +74,39 @@ impl TranslationTable {
 }
 
 fn characters(mut input: &[u8], multibyte: bool) -> impl Iterator<Item = &[u8]> {
+    let mut width = character_widths();
     std::iter::from_fn(move || {
-        let first = *input.first()?;
-        let width = match first {
-            0xc2..=0xdf if multibyte => 2,
-            0xe0..=0xef if multibyte => 3,
-            0xf0..=0xf4 if multibyte => 4,
-            _ => 1,
-        };
-        let width = if width > 1
-            && input
-                .get(..width)
-                .is_some_and(|s| std::str::from_utf8(s).is_ok())
-        {
-            width
-        } else {
-            1
-        };
-        let (character, rest) = input.split_at(width);
+        input.first()?;
+        let (character, rest) = input.split_at(if multibyte { width(input) } else { 1 });
         input = rest;
         Some(character)
     })
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn multibyte_locale() -> Result<bool> {
-    crate::file_processor::common::locale_regex::multibyte_locale()
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn character_widths() -> impl FnMut(&[u8]) -> usize {
+    |input| {
+        let width = match input[0] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => return 1,
+        };
+        input
+            .get(..width)
+            .filter(|s| std::str::from_utf8(s).is_ok())
+            .map_or(1, <[u8]>::len)
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn multibyte_locale() -> Result<bool> {
-    Ok(["LC_ALL", "LC_CTYPE", "LANG"]
+fn multibyte_locale() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.is_empty())
         .is_none_or(|value| {
             let value = value.to_ascii_lowercase();
             value.contains("utf-8") || value.contains("utf8")
-        }))
+        })
 }

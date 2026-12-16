@@ -18,7 +18,7 @@ const CORPUS: &str = include_str!("fixtures/gnu_sed/cases.json");
 const MODES: [Mode; 3] = [Mode::Stdin, Mode::Streaming, Mode::Memory];
 const INSERT_PRINT_NUMBER: &str = "insert-print-number";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mode {
     Stdin,
     Streaming,
@@ -2643,6 +2643,160 @@ fn rejects_malformed_transliteration_before_writing() {
                 );
                 assert_eq!(fs::read(file).unwrap(), input);
                 assert!(!home.join(".sedx/backups").exists());
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn transliteration_uses_libc_character_boundaries() {
+    let locales = tempdir().unwrap();
+    let euc_jp = "ja_JP.EUC-JP";
+    let generated = Command::new("localedef")
+        .args(["--no-archive", "-i", "ja_JP", "-f", "EUC-JP"])
+        .arg(locales.path().join(euc_jp))
+        .timeout(std::time::Duration::from_secs(5))
+        .output();
+    type LocaleCase = (
+        &'static str,
+        &'static str,
+        &'static [u8],
+        Option<&'static [u8]>,
+    );
+    let mut cases: Vec<LocaleCase> = vec![
+        ("C", "y/aa/12/", b"aa", Some(b"22")),
+        ("en_US.utf8", "y/aa/12/", b"aa", Some(b"11")),
+        (
+            "en_US.utf8",
+            r"y/\xC3\xA9/X/",
+            b"\xc3\xa9\xc3\n",
+            Some(b"XX\n"),
+        ),
+        ("en_US.utf8", r"y/\xE2\x82/AB/", b"\xe2\x82", Some(b"AB")),
+        (
+            "en_US.utf8",
+            r"y/\xF4\x90\x80\x80/X/",
+            b"\xf4\x90\x80\x80\n",
+            Some(b"X\n"),
+        ),
+        (
+            "en_US.utf8",
+            r"y/\xF8\x88\x80\x80\x80/X/",
+            b"\xf8\x88\x80\x80\x80\n",
+            Some(b"X\n"),
+        ),
+    ];
+    if generated
+        .as_ref()
+        .is_ok_and(|output| output.status.success())
+    {
+        cases.extend([
+            (
+                euc_jp,
+                r"y/\xA4\xA2/X/",
+                &b"\xa4\xa2\n"[..],
+                Some(&b"X\n"[..]),
+            ),
+            (euc_jp, r"y/\xA4\xA2/XY/", &b"\xa4\xa2\n"[..], None),
+            (
+                euc_jp,
+                r"y/X/\xA4\xA2/",
+                &b"X\n"[..],
+                Some(&b"\xa4\xa2\n"[..]),
+            ),
+            (
+                euc_jp,
+                r"y/\xA4/X/",
+                &b"\xa4\xa2\n"[..],
+                Some(&b"\xa4\xa2\n"[..]),
+            ),
+            (
+                euc_jp,
+                r"y/\x8F\xA2\xAF/X/",
+                &b"\x8f\xa2\xaf\n"[..],
+                Some(&b"X\n"[..]),
+            ),
+            (
+                euc_jp,
+                r"y/\xA4\xA2\xA4\xA2/XY/",
+                &b"\xa4\xa2\xa4\n"[..],
+                Some(&b"XX\n"[..]),
+            ),
+        ]);
+    } else {
+        eprintln!("Skipping EUC-JP transliteration cases: localedef unavailable: {generated:?}");
+    }
+
+    for (locale, script, input, expected) in cases {
+        let status = i32::from(expected.is_none());
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            let label = format!("{locale} {dialect:?} {script}");
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let mut reference = Command::new(program);
+                reference
+                    .args(dialect.gnu_flag())
+                    .args(["--sandbox", "-e", script]);
+                if locale == euc_jp {
+                    reference.env("LOCPATH", locales.path());
+                }
+                let output = run(&mut reference, locales.path(), locale, input).unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "GNU sed {label}: {output:?}"
+                );
+                assert_eq!(
+                    output.stdout,
+                    expected.unwrap_or_default(),
+                    "GNU sed {label}"
+                );
+            }
+            for mode in MODES {
+                let dir = tempdir().unwrap();
+                let file = dir.path().join("input");
+                let home = dir.path().join("state");
+                let mut command = common::sedx_isolated(&home);
+                command.args([dialect.sedx_flag(), "-e", script]);
+                if locale == euc_jp {
+                    command.env("LOCPATH", locales.path());
+                }
+                if let Some(flag) = mode.flag() {
+                    fs::write(&file, input).unwrap();
+                    command.args([flag, "--json", "input"]);
+                }
+                let output = run(&mut command, dir.path(), locale, input).unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{label} {mode:?}: {output:?}"
+                );
+                if let Some(flag) = mode.flag() {
+                    assert_eq!(
+                        fs::read(&file).unwrap(),
+                        expected.unwrap_or(input),
+                        "{label} {mode:?}"
+                    );
+                    if expected.is_some() {
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        assert_eq!(
+                            report["files"][0]["is_streaming"],
+                            flag == "--streaming",
+                            "{label}"
+                        );
+                    } else {
+                        assert!(!home.join(".sedx/backups").exists(), "{label}");
+                    }
+                } else {
+                    assert_eq!(output.stdout, expected.unwrap_or_default(), "{label}");
+                }
+                if expected.is_none() {
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains("different lengths"),
+                        "{label}: {output:?}"
+                    );
+                }
             }
         }
     }

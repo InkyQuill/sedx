@@ -64,3 +64,10 @@ int sedx_multibyte_locale(void)
 {
     return MB_CUR_MAX > 1;
 }
+
+size_t sedx_character_width(const char *input, size_t length, mbstate_t *state)
+{
+    size_t width = mbrtowc(NULL, input, length, state);
+    /* GNU sed consumes one byte for NUL, invalid and incomplete sequences. */
+    return width == 0 || width > length ? 1 : width;
+}
