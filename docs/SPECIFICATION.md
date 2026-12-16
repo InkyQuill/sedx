@@ -49,7 +49,7 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
 | Character translation | `y/source/destination/` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
-| Insert, append, change | `i\text`, `a\text`, `c\text` |
+| Insert, append, change | `i text`, `a text`, `c\text` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
 | Multiline pattern space | `n`, `N`, `P`, `D` |
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
@@ -96,9 +96,9 @@ The explicit prints from `p`, `P`, `=`, `F` and `s///p` appear in command order.
 
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
 
-For `a`, `i` and `c`, begin the text after the command's backslash, on the same line or on the next line. A backslash before a physical newline includes that newline in the text. A pair of backslashes writes one literal backslash. An unescaped newline ends the text, and semicolons and braces within the text are literal. Put a group's closing brace on a new line after the text.
+For `a` and `i`, write the text directly after the command, as in `1a text` or `1itext`. Spaces and tabs between the command and this inline text are skipped. All three commands `a`, `i` and `c` also accept a backslash introducing text on the same line or the next physical line. Use this form to preserve leading indentation. A backslash before a physical newline includes that newline in the text. A pair of backslashes writes one literal backslash. An unescaped newline ends the text, and semicolons and braces within the text are literal. Put a group's closing brace on a new line after the text.
 
-When the script ends immediately after the command's introducing backslash, `a` and `i` emit no text and `c` removes the addressed lines. When a physical newline follows that backslash and the script ends there, the command emits one empty line.
+For `a` and `i`, a physical newline immediately after the command and any spaces or tabs emits an empty line. Reaching the end of a script source at that point is an error. When the script ends immediately after the command's introducing backslash, `a` and `i` emit no text and `c` removes the addressed lines. When a physical newline follows that backslash and the script ends there, the command emits one empty line.
 
 An unfinished text command can continue into the next script source when using multiple `-e` arguments or `-f` followed by `-e`. A backslash that escapes the end of a source contributes a newline to the pending text. Escape decoding runs after the text is complete, so a series of backslashes at that boundary can produce different bytes from the same series before a physical newline.
 

@@ -338,12 +338,13 @@ fn parse_commands<'a>(
                 .and_then(|parser| parser.script_file_end_from_tail)
                 .is_some_and(|tail_len| input.len() > tail_len);
             let text_args = args.trim_start_matches([' ', '\t']);
-            if matches!(ch, 'a' | 'i' | 'c')
-                && (in_script_file
-                    || text_args.starts_with('\\')
-                    || comma.is_some() && matches!(ch, 'a' | 'i'))
-            {
-                if !in_script_file && (text_args.is_empty() || text_args.starts_with('\n')) {
+            let insertion = matches!(ch, 'a' | 'i');
+            if insertion || ch == 'c' && (in_script_file || text_args.starts_with('\\')) {
+                let boundaries =
+                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
+                // A physical LF supplies an empty argument, while the
+                // synthetic LF joining script sources stands for source EOF.
+                if insertion && (text_args.is_empty() || boundaries.contains(&text_args.len())) {
                     bail!("missing text for '{ch}' command");
                 }
                 let addr_part = &input[..pos];
@@ -371,8 +372,6 @@ fn parse_commands<'a>(
                     Some(text) => (text, text.chars().next().map_or(0, char::len_utf8)),
                     None => (text_args, 0),
                 };
-                let boundaries =
-                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
                 let (text_arg, rest) = scan_command_text(text, lead_len, boundaries);
                 let command = match ch {
                     'c' => Command::Change {

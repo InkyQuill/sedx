@@ -1881,5 +1881,55 @@
       "stderr": ""
     },
     "file": "X\nj"
+  },
+  {
+    "id": "gnu-append-inline",
+    "source": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1a text",
+    "gnu": {"status": 0, "stdout": "aa\ntext\nbb\n", "stderr": ""},
+    "file": "aa\ntext\nbb\n"
+  },
+  {
+    "id": "gnu-insert-inline",
+    "source": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1itext",
+    "gnu": {"status": 0, "stdout": "text\naa\nbb\n", "stderr": ""},
+    "file": "text\naa\nbb\n"
+  },
+  {
+    "id": "gnu-append-multiline",
+    "source": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1a\\\nM\\\nW",
+    "gnu": {"status": 0, "stdout": "aa\nM\nW\nbb\n", "stderr": ""},
+    "file": "aa\nM\nW\nbb\n"
+  },
+  {
+    "id": "gnu-insert-multiline",
+    "source": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1i\\\nM\\\nW",
+    "gnu": {"status": 0, "stdout": "M\nW\naa\nbb\n", "stderr": ""},
+    "file": "M\nW\naa\nbb\n"
+  },
+  {
+    "id": "gnu-insert-append-group",
+    "source": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aa\nbb\n",
+    "gnu_script": "1{\ni\\\nM\na\\\nW\n}",
+    "gnu": {"status": 0, "stdout": "M\naa\nW\nbb\n", "stderr": ""},
+    "file": "M\naa\nW\nbb\n"
   }
 ]
