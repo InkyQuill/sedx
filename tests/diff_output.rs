@@ -535,6 +535,66 @@ fn streaming_quiet_print_preview_reports_the_file_rewrite() {
 }
 
 #[test]
+fn streaming_quiet_print_preview_keeps_source_line_numbers() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+
+    // GNU sed 4.10 under C.utf8: sed -n '/bz/p' prints exactly b"bz\n"
+    // for both inputs. The preview should report only the unselected rows.
+    for (original, deleted) in [
+        ("éz\nbz\n", &[(1, "éz")][..]),
+        ("éz\nbz\ncz\n", &[(1, "éz"), (3, "cz")][..]),
+    ] {
+        let file = write_file(dir, "input.txt", original);
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--dry-run", "/bz/p"])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+        let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        let rows: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with('L'))
+            .collect();
+        let expected_rows: Vec<_> = deleted
+            .iter()
+            .map(|(line_number, content)| format!("L{line_number}: - {content}"))
+            .collect();
+        let count = deleted.len();
+        assert_eq!(rows, expected_rows, "{original:?}");
+        assert!(
+            output.lines().any(|line| line
+                == format!("Total: {count} changes (0 modified, 0 added, {count} deleted)"))
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+
+        let result = sedx_isolated(dir)
+            .args(["--streaming", "-n", "--dry-run", "--json", "/bz/p"])
+            .arg(&file)
+            .assert()
+            .success()
+            .stderr("");
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let report = &json["files"][0];
+        assert_eq!(report["is_streaming"], true);
+        assert_eq!(report["printed_lines"], serde_json::json!(["bz"]));
+        assert_eq!(
+            report["summary"],
+            serde_json::json!({"total": count, "modified": 0, "added": 0, "deleted": count})
+        );
+        let changes = report["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), count);
+        for (change, &(line_number, content)) in changes.iter().zip(deleted) {
+            assert_eq!(change["change_type"], "deleted");
+            assert_eq!(change["line_number"], line_number);
+            assert_eq!(change["content"], content);
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+    }
+}
+
+#[test]
 fn streaming_quiet_print_applies_once_for_aliases_of_the_same_path() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
