@@ -1,5 +1,7 @@
 use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
-use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile};
+use crate::batch_resources::{
+    ApplySpace, ClosedScratch, RewriteDirectory, ScratchBudget, ScratchFile,
+};
 use crate::cli::RegexFlavor;
 use crate::command::Command;
 use crate::file_processor::common::{
@@ -28,7 +30,7 @@ pub struct PreparedRewrite {
     input_identity: path_policy::FileIdentity,
     destination: RewriteDestination,
     // Keep the private directory alive until both paths have been removed.
-    _directory: std::sync::Arc<tempfile::TempDir>,
+    _directory: std::sync::Arc<RewriteDirectory>,
 }
 
 impl PreparedRewrite {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tempfile::{NamedTempFile, TempDir, TempPath};
 
 /// The scratch reservation is shared by active work and completed results.
@@ -12,14 +12,18 @@ use tempfile::{NamedTempFile, TempDir, TempPath};
 pub(crate) struct ScratchBudget(Arc<Mutex<HashMap<PathBuf, Volume>>>);
 
 impl ScratchBudget {
-    pub(crate) fn rewrite_directory(&self, parent: &Path) -> Result<Arc<TempDir>> {
-        let key = volume_key(parent)?;
+    pub(crate) fn rewrite_directory(&self, parent: &Path) -> Result<Arc<RewriteDirectory>> {
+        // A temporary replacement must inherit the destination parent's group
+        // and creation policy, even when other parents share its filesystem.
+        let parent = parent.canonicalize()?;
+        let key = volume_key(&parent)?;
         let mut volumes = self.0.lock().expect("scratch budget lock");
-        let volume = volume(&mut volumes, key, parent)?;
-        let location = rewrite_location(parent)?;
-        if let Some(directory) = volume.rewrites.get(&location) {
-            return Ok(directory.clone());
+        let volume = volume(&mut volumes, key.clone(), &parent)?;
+        if let Some(directory) = volume.rewrites.get(&parent).and_then(Weak::upgrade) {
+            return Ok(directory);
         }
+        let block = volume.block;
+        volume.reserve(block, &parent)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".sedx-rewrite-");
         #[cfg(unix)]
@@ -27,9 +31,37 @@ impl ScratchBudget {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = Arc::new(builder.tempdir_in(parent)?);
-        volume.rewrites.insert(location, directory.clone());
+        let directory = match builder.tempdir_in(&parent) {
+            Ok(directory) => directory,
+            Err(error) => {
+                volume.used -= block;
+                return Err(error).with_context(|| {
+                    format!("Cannot create temporary directory in {}", parent.display())
+                });
+            }
+        };
+        let directory = Arc::new(RewriteDirectory {
+            directory,
+            _reservation: Reservation {
+                budget: self.clone(),
+                key,
+                path: parent.clone(),
+                bytes: block,
+            },
+        });
+        volume.rewrites.insert(parent, Arc::downgrade(&directory));
         Ok(directory)
+    }
+}
+
+pub(crate) struct RewriteDirectory {
+    directory: TempDir,
+    _reservation: Reservation,
+}
+
+impl RewriteDirectory {
+    pub(crate) fn path(&self) -> &Path {
+        self.directory.path()
     }
 }
 
@@ -37,7 +69,21 @@ struct Volume {
     limit: u64,
     used: u64,
     block: u64,
-    rewrites: HashMap<PathBuf, Arc<TempDir>>,
+    rewrites: HashMap<PathBuf, Weak<RewriteDirectory>>,
+}
+
+impl Volume {
+    fn reserve(&mut self, amount: u64, path: &Path) -> io::Result<()> {
+        let available = self.limit - self.used;
+        if amount > available {
+            return Err(io::Error::other(format!(
+                "Insufficient temporary space at {}: need {amount} bytes, {available} bytes available in the scratch budget. Free space and retry.",
+                path.display()
+            )));
+        }
+        self.used += amount;
+        Ok(())
+    }
 }
 
 fn volume<'a>(
@@ -112,26 +158,6 @@ pub(crate) fn check_descriptors(_commands: &[crate::command::Command]) -> Result
     Ok(())
 }
 
-fn rewrite_location(parent: &Path) -> io::Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        // A bind mount can share a device number yet reject cross-mount rename.
-        if let Ok(directory) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(parent)
-            && let Ok(info) =
-                std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))
-            && let Some(mount) = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))
-        {
-            return Ok(PathBuf::from(mount.trim()));
-        }
-    }
-    parent.canonicalize()
-}
-
 /// Verify enough space for the sum of in-place rewrites on each volume. The
 /// check runs again with the staged backup already occupying disk space.
 #[derive(Default)]
@@ -189,14 +215,7 @@ impl Reservation {
         let volume = volumes
             .get_mut(&self.key)
             .expect("registered scratch volume");
-        let available = volume.limit - volume.used;
-        if amount > available {
-            return Err(io::Error::other(format!(
-                "Insufficient temporary space at {}: need {amount} bytes, {available} bytes available in the scratch budget. Free space and retry.",
-                self.path.display()
-            )));
-        }
-        volume.used += amount;
+        volume.reserve(amount, &self.path)?;
         self.bytes += amount;
         Ok(())
     }
@@ -386,6 +405,38 @@ fn hash_file(file: &mut File) -> io::Result<blake3::Hash> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn rewrite_directories_reuse_a_parent_and_share_the_volume_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let other_parent = root.path().join("other");
+        fs::create_dir(&other_parent).unwrap();
+        let budget = ScratchBudget::default();
+        let first = budget.rewrite_directory(root.path()).unwrap();
+        let key = volume_key(root.path()).unwrap();
+        {
+            let mut volumes = budget.0.lock().unwrap();
+            let volume = volumes.get_mut(&key).unwrap();
+            assert_eq!(volume.used, volume.block);
+            volume.limit = volume.block;
+        }
+
+        let same = budget.rewrite_directory(root.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let error = budget.rewrite_directory(&other_parent).err().unwrap();
+        assert!(error.to_string().contains("0 bytes available"));
+        let first_path = first.path().to_owned();
+        drop(first);
+        assert!(first_path.exists());
+        drop(same);
+        assert!(!first_path.exists());
+
+        let other = budget.rewrite_directory(&other_parent).unwrap();
+        assert_eq!(
+            other.path().parent().unwrap(),
+            other_parent.canonicalize().unwrap()
+        );
+    }
 
     #[test]
     fn scratch_budget_charges_completed_files_and_releases_capacity() {

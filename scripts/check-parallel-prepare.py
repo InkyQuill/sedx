@@ -15,6 +15,64 @@ BEFORE = [b"old_name old_name\n", b"keep\nold_name"]
 AFTER = [b"new_name new_name\n", b"keep\nnew_name"]
 
 
+def check_setgid_parents(root, cli, run, published_backups):
+    first_group = os.getegid()
+    second_group = next((gid for gid in os.getgroups() if gid != first_group), None)
+    if second_group is None and os.geteuid() == 0:
+        second_group = 1 if first_group == 0 else 0
+    if second_group is None:
+        print("SKIP setgid regression: account needs two groups")
+        return
+
+    groups = [first_group, second_group]
+    files = []
+    for name, group in zip(("group-a", "group-b"), groups, strict=True):
+        parent = root / name
+        parent.mkdir()
+        os.chown(parent, -1, group)
+        parent.chmod(0o2770)
+        files.append(parent / "input")
+
+    def fresh_inputs():
+        for path in files:
+            path.unlink(missing_ok=True)
+            path.write_bytes(b"x\n")
+            path.chmod(0o640)
+        expect(b"x\n")
+
+    def expect(data):
+        for path, group in zip(files, groups, strict=True):
+            metadata = path.stat()
+            assert (path.read_bytes(), metadata.st_mode & 0o7777, metadata.st_gid) == (
+                data, 0o640, group,
+            ), (path, metadata)
+
+    for order in (files, files[::-1]):
+        fresh_inputs()
+        script = "s/x/y/"
+        gnu = run("sed", "-i", script, *order)
+        assert (gnu.returncode, gnu.stdout, gnu.stderr) == (0, b"", b"")
+        expect(b"y\n")
+
+        for processor in ("--streaming", "--no-streaming"):
+            for options, reply in ((["-i"], b"y\n"), (["--no-backup", "--force"], None)):
+                fresh_inputs()
+                old_backups = published_backups()
+                result = run(cli, "-B", processor, "--json", *options, script, *order, reply=reply)
+                assert result.returncode == 0, result.stderr
+                assert [entry["path"] for entry in json.loads(result.stdout)["files"]] == list(map(str, order))
+                expect(b"y\n")
+                if reply is not None:
+                    manifest, = published_backups() - old_backups
+                    restored = run(cli, "rollback", manifest.parent.name)
+                    assert restored.returncode == 0, restored.stderr
+                    expect(b"x\n")
+                else:
+                    assert published_backups() == old_backups
+                assert not list(root.rglob(".sedx-rewrite-*"))
+    print(f"setgid parents ({first_group}/{second_group}): GNU sed, both processors/orders, backup/no backup and rollback")
+
+
 def check(target):
     with tempfile.TemporaryDirectory(prefix="sedx-parallel-check-") as directory:
         root = Path(directory).resolve()
@@ -75,6 +133,8 @@ def check(target):
                     result.communicate()
 
         assert b"GNU sed) 4.10" in run("sed", "--version").stdout
+
+        check_setgid_parents(root, cli, run, published_backups)
 
         for original, expected in zip(BEFORE, AFTER, strict=True):
             for dialect in ([], ["-E"]):
@@ -269,6 +329,9 @@ def check(target):
                 assert last.read_bytes() == BEFORE[0]
             finally:
                 path.chmod(original_mode)
+            # Revoking write access to the parent can leave an empty scratch directory.
+            for scratch in path.glob(".sedx-rewrite-*"):
+                scratch.rmdir()
             manifest, = published_backups() - previous_backups
             assert os.fsencode(manifest.parent.name) in err
             assert run(cli, "rollback", manifest.parent.name).returncode == 0
@@ -299,7 +362,10 @@ def check(target):
             return lower
 
         for count in (40, 1000):
-            many = [root / f"many-{i}" for i in range(count)]
+            directories = [root / f"batch-{count}-{i}" for i in range(40)]
+            for directory in directories:
+                directory.mkdir()
+            many = [directories[i % len(directories)] / f"many-{i}" for i in range(count)]
             data = [b"old_name old_name\n" if count == 40 or i % 10 else b"old_name keep\n" * 2048
                     for i in range(count)]
             data[-1] = BEFORE[1]
@@ -317,7 +383,7 @@ def check(target):
             for processor in ("--streaming", "--no-streaming"):
                 common = (cli, "-B", processor, "--json")
                 limit = dict(preexec_fn=fd_limit(64))
-                operands = [*many, f"{root}/./{many[0].name}"]
+                operands = [*many, f"{many[0].parent}/./{many[0].name}"]
                 preview = run(*common, "--dry-run", SCRIPT, *operands, **limit)
                 assert preview.returncode == 0 and not preview.stderr
                 assert paths(preview.stdout) == list(map(str, many))
@@ -351,9 +417,10 @@ def check_low_space(target):
     with tempfile.TemporaryDirectory(prefix="sedx-batch-space-") as directory:
         root = Path(directory)
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
-        inputs = [root / f"source-{i}" for i in range(3)]
+        inputs = [root / f"parent-{i}" / "input" for i in range(3)]
         data = b"old_name" * 6144 + b"\n"
         for path in inputs:
+            path.parent.mkdir()
             path.write_bytes(data)
         for processor in ("--streaming", "--no-streaming"):
             common = [target / "sedx", "-B", processor, "--json"]

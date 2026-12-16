@@ -25,13 +25,16 @@ for confirmation once without holding an open descriptor per input.
   threshold for automatic processor selection.
 - **Temporary disk.** The first scratch allocation on a filesystem sets the
   batch allowance for that filesystem to half its then-available space. Each
+  private rewrite directory is charged one allocation block. Each scratch
   file is charged one allocation block for overhead plus its logical extent
   rounded up to allocation blocks. A write reserves the additional blocks
   before extending the file. Truncation and removal release the corresponding
   charges. The volume key is the device on Unix and the volume serial number
   on Windows. The ordered report uses the system temporary directory
-  (`TMPDIR` on Unix). Rewrites stay on the destination mount so the streaming
-  processor can rename them into place. Other transient streaming spools
+  (`TMPDIR` on Unix). Each destination parent has a private directory shared
+  by its retained rewrites. The streaming processor can rename them into
+  place with the group inherited from that parent. All parents on the same
+  filesystem share the scratch allowance. Other transient streaming spools
   use the input filesystem.
 - **Backup and apply.** The staged compressed payloads and manifest share the
   configured backup byte limit. Each is also limited by the free space on the
@@ -97,4 +100,6 @@ changed files in both processors. The updated command completed in both
 processors, with sampled peaks of 8 and 7 descriptors and 0.50 MiB of
 temporary and backup blocks in each run. The acceptance script also checks
 preview, application, duplicate paths, unchanged inputs and byte-for-byte
-rollback under that limit on 40 and 1,000 inputs.
+rollback under that limit on 40 and 1,000 inputs across 40 parent directories.
+It also compares group inheritance with GNU sed using two setgid directories
+with distinct groups, in both operand orders, with and without a backup.
