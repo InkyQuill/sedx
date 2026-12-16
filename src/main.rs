@@ -220,8 +220,6 @@ fn execute_command(
     let mut independent = jobs.is_some() && commands.iter().all(|command| {
         matches!(command, Command::Substitution { pattern, range: None, .. } if !pattern.is_empty())
     });
-    let has_external_writes =
-        !dry_run && file_processor::common::contains_external_write(&commands);
     let can_rewrite = file_processor::common::can_rewrite_files(&commands, quiet);
     let has_quit = contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
@@ -250,12 +248,11 @@ fn execute_command(
         let (path, metadata) = if jobs.is_some() {
             match path_policy::resolve_readable_operand(&operand) {
                 Ok((path, metadata)) => (path, Some(metadata)),
-                Err(error) if !has_external_writes => {
+                Err(error) => {
                     // Finish the earlier operands before reporting a later invalid path.
                     input_error = Some((operand, error));
                     break;
                 }
-                Err(error) => return report_processing_error(&operand, &error, expression, json),
             }
         } else {
             path_policy::validate_operand(&operand)?;
@@ -325,8 +322,12 @@ fn execute_command(
 
     let previous_regex = PreviousRegex::default();
     let mut input_status = ExitCode::SUCCESS;
-    let write_outputs = if dry_run {
-        file_processor::in_memory::WriteOutputs::default()
+    // This batch already has to fail. Prepare the prefix for its diagnostics
+    // and snapshots, but keep script output destinations untouched.
+    let skip_external_writes = dry_run
+        || (input_error.is_some() && file_processor::common::contains_external_write(&commands));
+    let write_outputs = if skip_external_writes {
+        WriteOutputs::default()
     } else {
         match file_processor::in_memory::WriteOutputs::for_files(&commands, &file_paths) {
             Ok(outputs) => outputs,
@@ -338,6 +339,7 @@ fn execute_command(
         regex_flavor,
         quiet,
         dry_run,
+        skip_external_writes,
         context,
         json,
         report_changes,
@@ -590,6 +592,7 @@ struct Preparation<'a> {
     regex_flavor: RegexFlavor,
     quiet: bool,
     dry_run: bool,
+    skip_external_writes: bool,
     context: usize,
     json: bool,
     report_changes: bool,
@@ -614,6 +617,7 @@ impl Preparation<'_> {
             regex_flavor,
             quiet,
             dry_run,
+            skip_external_writes,
             context,
             json,
             report_changes,
@@ -657,7 +661,7 @@ impl Preparation<'_> {
                     fp.set_previous_regex(previous_regex.clone());
                     fp.set_write_outputs(write_outputs.clone());
                     fp.set_no_default_output(quiet);
-                    fp.set_dry_run(dry_run);
+                    fp.set_dry_run(skip_external_writes);
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
                 };
@@ -727,7 +731,7 @@ impl Preparation<'_> {
             fp.set_previous_regex(previous_regex.clone());
             fp.set_write_outputs(write_outputs.clone());
             fp.set_no_default_output(quiet);
-            fp.set_dry_run(dry_run);
+            fp.set_dry_run(skip_external_writes);
             fp.preview_file_rewrite(file_path, None, preview_selection)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);

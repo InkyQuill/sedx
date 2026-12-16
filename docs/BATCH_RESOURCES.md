@@ -65,10 +65,9 @@ The window budget controls concurrency. A single file's actual memory use
 still depends on the processor and line lengths. The scratch and metadata
 limits apply across the whole batch.
 
-When a later operand fails validation, preparation without external writes
-can still diagnose an earlier failure on either route. Scripts that can
-write separate files validate input operands before executing commands in
-apply mode, so an invalid operand leaves those outputs untouched.
+When an operand fails validation, SedX prepares the preceding inputs to
+report the first failure in operand order. It suppresses commands that write
+separate files during this preparation, leaving their destinations untouched.
 
 ## Verification and cleanup
 

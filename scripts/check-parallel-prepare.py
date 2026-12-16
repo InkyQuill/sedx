@@ -564,6 +564,9 @@ def check_preparation_errors(target):
         folder.mkdir()
         link = root / "symlink"
         link.symlink_to(valid)
+        side = root / "side"
+        sentinel = b"keep\n"
+        side.write_bytes(sentinel)
 
         def fail(*args, dialect=("-B",)):
             result = subprocess.run([cli, *dialect, "--json", *args], env=env,
@@ -571,6 +574,7 @@ def check_preparation_errors(target):
             assert result.returncode == 1, (args, result.stderr)
             assert json.loads(result.stdout)["files"] == [], (args, result.stdout)
             assert valid.read_bytes() == b"x\n"
+            assert side.read_bytes() == sentinel
             assert not list(root.rglob(".sedx-rewrite-*"))
             assert not list(root.rglob("operation.json"))
             return result.stderr
@@ -593,20 +597,54 @@ def check_preparation_errors(target):
             first = protected / "first"
             first.write_bytes(b"x\n")
             protected.chmod(0o555)
+            scripts = (
+                "s/x/y/", "1s/x/y/", "s/x/y/;p",
+                f"s/x/y/\nw {side}", f"s/x/y/\nW {side}",
+                f"s/x/y/\n1{{\nW {side}\n}}",
+            )
             try:
                 for dialect in (("-B",), ("-E",)):
                     for jobs in (1, 2, 4, 8):
                         for mode in processors:
-                            for script in ("s/x/y/", "1s/x/y/", "s/x/y/;p"):
-                                options = ("--jobs", str(jobs), *mode, script)
+                            for script in scripts:
+                                options = ("--jobs", str(jobs), *mode, "--no-backup", "--force", script)
                                 for bad in (missing, folder, link):
                                     for pair in ((first, bad), (bad, first)):
-                                        error = fail(*options, *pair, valid, dialect=dialect)
+                                        # A writable prefix would actually execute the write.
+                                        error = fail(*options, valid, *pair, dialect=dialect)
                                         assert os.fsencode(pair[0]) in error, (pair, error)
                                         assert os.fsencode(pair[1]) not in error, (pair, error)
                 assert first.read_bytes() == b"x\n"
             finally:
                 protected.chmod(0o755)
+
+        first = root / "write-first"
+        for sed_flags, dialect in (((), "-B"), (("-E",), "-E")):
+            for command in (f"w {side}", f"W {side}", f"1{{\nW {side}\n}}"):
+                expression = f"s/x/y/\n{command}"
+                first.write_bytes(b"x first\n")
+                valid.write_bytes(b"x\n")
+                reference = subprocess.run(
+                    ["sed", *sed_flags, "-s", expression, first, valid],
+                    env=env, capture_output=True, check=True, timeout=15,
+                )
+                assert reference.stdout == side.read_bytes() == b"y first\ny\n"
+                for mode in processors:
+                    for jobs in (1, 2, 4, 8):
+                        first.write_bytes(b"x first\n")
+                        valid.write_bytes(b"x\n")
+                        side.write_bytes(sentinel)
+                        result = subprocess.run(
+                            [cli, dialect, "--jobs", str(jobs), *mode, "--json",
+                             "--no-backup", "--force", expression, first, valid],
+                            env=env, capture_output=True, timeout=15,
+                        )
+                        assert result.returncode == 0 and not result.stderr, result.stderr
+                        assert len(json.loads(result.stdout)["files"]) == 2
+                        assert first.read_bytes() + valid.read_bytes() == reference.stdout
+                        assert side.read_bytes() == reference.stdout
+        valid.write_bytes(b"x\n")
+        side.write_bytes(sentinel)
 
         script = root / "script.sed"
         for jobs in (1, 8):
