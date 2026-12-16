@@ -800,6 +800,11 @@ fn compatibility_matrix() {
         .flat_map(|(family, count)| (1..=count).map(move |number| format!("{family}-{number:02}")));
     let control_ids = [
         INSERT_PRINT_NUMBER,
+        "gnu-append-inline",
+        "gnu-insert-inline",
+        "gnu-append-multiline",
+        "gnu-insert-multiline",
+        "gnu-insert-append-group",
         "bre-address-alternatives",
         "bre-address-class-delimiter",
         "bre-address-range-alternatives",
@@ -2757,6 +2762,150 @@ fn script_file_text_stops_before_the_next_command() {
             .stdout,
         b"X\n2\nY\nZ\n3\n4\n5\n6\n"
     );
+}
+
+#[test]
+fn append_and_insert_text_match_gnu_sed_and_report_output_positions() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"aa\nbb\n";
+    for (script, expected, additions) in [
+        ("1a text", "aa\ntext\nbb\n", &[(2, "text")][..]),
+        ("1i text", "text\naa\nbb\n", &[(1, "text")][..]),
+        ("1a\\M;d", "aa\nM;d\nbb\n", &[(2, "M;d")][..]),
+        (
+            "1i\\ leading ",
+            " leading \naa\nbb\n",
+            &[(1, " leading ")][..],
+        ),
+        ("1a\\\nM\\\nW", "aa\nM\nW\nbb\n", &[(2, "M"), (3, "W")][..]),
+        ("1i\\\nM\\\nW", "M\nW\naa\nbb\n", &[(1, "M"), (2, "W")][..]),
+        (
+            "1{\ni\\\nM\na\\\nW\n}",
+            "M\naa\nW\nbb\n",
+            &[(1, "M"), (3, "W")][..],
+        ),
+        (
+            "1{\ni\tM;} \naW\n}",
+            "M;} \naa\nW\nbb\n",
+            &[(1, "M;} "), (3, "W")][..],
+        ),
+        ("1a\n", "aa\n\nbb\n", &[(2, "")][..]),
+        ("1i\\\n", "\naa\nbb\n", &[(1, "")][..]),
+        (
+            "1aM\\\n\\\nW",
+            "aa\nM\n\nW\nbb\n",
+            &[(2, "M"), (3, ""), (4, "W")][..],
+        ),
+        ("1iM\\\\W", "M\\W\naa\nbb\n", &[(1, "M\\W")][..]),
+        ("aX", "aa\nX\nbb\nX\n", &[(2, "X"), (4, "X")][..]),
+        ("1,2iX", "X\naa\nX\nbb\n", &[(1, "X"), (3, "X")][..]),
+    ] {
+        fs::write(dir.join("text.sed"), script).unwrap();
+        for source in [&[script][..], &["-e", script], &["-f", "text.sed"]] {
+            for dialect in ["-B", "-E"] {
+                check_gnu_side_effect_script(dir, dialect, source, input, expected.as_bytes());
+                let args = [&[dialect], source].concat();
+                assert_eq!(
+                    contract_command_with_input(dir, &args, input).stdout,
+                    expected.as_bytes(),
+                    "{args:?}"
+                );
+                for mode in ["--streaming", "--no-streaming"] {
+                    let path = dir.join("input");
+                    fs::write(&path, input).unwrap();
+                    let args =
+                        [args.as_slice(), &[mode, "--force", "--no-backup", "--json"]].concat();
+                    for preview in [true, false] {
+                        let mut invocation = args.clone();
+                        invocation.extend(preview.then_some("--dry-run"));
+                        invocation.push("input");
+                        let output = contract_command(dir, &invocation);
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        let file = &report["files"][0];
+                        assert_eq!(
+                            file["is_streaming"],
+                            mode == "--streaming",
+                            "{invocation:?}"
+                        );
+                        assert_eq!(file["printed_lines"], json!([]), "{invocation:?}");
+                        assert_eq!(
+                            file["summary"],
+                            json!({"total": additions.len(), "modified": 0, "added": additions.len(), "deleted": 0}),
+                            "{invocation:?}"
+                        );
+                        let changes: Vec<_> = file["changes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|change| change["change_type"] != "unchanged")
+                            .collect();
+                        assert_eq!(changes.len(), additions.len(), "{invocation:?}");
+                        for (change, &(line, content)) in changes.iter().zip(additions) {
+                            assert_eq!(change["change_type"], "added", "{invocation:?}");
+                            assert_eq!(change["line_number"], line, "{invocation:?}");
+                            assert_eq!(change["content"], content, "{invocation:?}");
+                        }
+                        assert_eq!(
+                            fs::read(&path).unwrap(),
+                            if preview { input } else { expected.as_bytes() },
+                            "{invocation:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn append_and_insert_reject_missing_text_at_source_eof() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"aa\nbb\n";
+    for script in ["1a", "1a \t", "1i", "1i \t"] {
+        fs::write(dir.join("text.sed"), script).unwrap();
+        for source in [
+            &[script][..],
+            &["-e", script],
+            &["-e", script, "-e", "2d"],
+            &["-f", "text.sed"],
+            &["-f", "text.sed", "-e", "2d"],
+        ] {
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                    let reference = run(
+                        Command::new(program).args(dialect.gnu_flag()).args(source),
+                        dir,
+                        "C",
+                        input,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        reference.status.code(),
+                        Some(1),
+                        "{source:?}: {reference:?}"
+                    );
+                    assert!(reference.stdout.is_empty(), "{source:?}: {reference:?}");
+                }
+                for mode in MODES {
+                    let file = dir.join("input");
+                    fs::write(&file, input).unwrap();
+                    let mut command = common::sedx_isolated(&dir.join("state"));
+                    command.arg(dialect.sedx_flag()).args(source);
+                    if let Some(flag) = mode.flag() {
+                        command.args([flag, "--force", "--no-backup", "input"]);
+                    }
+                    let output = run(&mut command, dir, "C", input).unwrap();
+                    assert_eq!(output.status.code(), Some(1), "{command:?}: {output:?}");
+                    assert!(output.stdout.is_empty(), "{command:?}: {output:?}");
+                    assert!(String::from_utf8_lossy(&output.stderr).contains("missing text"));
+                    assert_eq!(fs::read(&file).unwrap(), input, "{command:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
