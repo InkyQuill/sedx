@@ -139,6 +139,97 @@ fn script_write_errors_identify_the_destination() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn script_output_flush_failure_reports_empty_result() {
+    assert_script_output_size_failure(2048, "Cannot finish script output box/side");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn script_output_write_failure_reports_empty_result() {
+    assert_script_output_size_failure(16384, "Cannot write to script output box/side");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_script_output_size_failure(line_len: usize, diagnostic: &str) {
+    use std::{fs, io, os::unix::process::CommandExt, process::Command};
+
+    const LIMIT: libc::rlim_t = 1024;
+    let original = format!("{}\n", "x".repeat(line_len));
+    for command in ["w", "W"] {
+        let expression = format!("{command} box/side");
+        for mode in ["--streaming", "--no-streaming"] {
+            for json in [true, false] {
+                let temp = TempDir::new().unwrap();
+                let dir = temp.path();
+                let home = dir.join("home");
+                fs::create_dir_all(home.join(".sedx")).unwrap();
+                fs::write(home.join(".sedx/config.toml"), b"").unwrap();
+                fs::create_dir(dir.join("box")).unwrap();
+                let input = write_file(dir, "first", &original);
+
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                cmd.current_dir(dir)
+                    .env("LC_ALL", "C")
+                    .env("NO_COLOR", "1")
+                    .env("SEDX_HOME", &home)
+                    .args(["-B", mode, "--force", "--no-backup"]);
+                if json {
+                    cmd.arg("--json");
+                }
+                cmd.args([&expression, "first"]);
+                // SAFETY: The child hook only invokes async-signal-safe operations.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let limit = libc::rlimit {
+                            rlim_cur: LIMIT,
+                            rlim_max: LIMIT,
+                        };
+                        if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                            || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let result = assert_cmd::Command::from_std(cmd)
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains(diagnostic))
+                    .stderr(predicate::str::contains("File too large"));
+                let stdout = &result.get_output().stdout;
+                let case = format!("{expression} {mode}, json={json}, line_len={line_len}");
+                if json {
+                    let report: serde_json::Value = serde_json::from_slice(stdout)
+                        .unwrap_or_else(|error| panic!("{case}: {error}, stdout={stdout:?}"));
+                    assert_eq!(
+                        report,
+                        serde_json::json!({"expression": expression, "files": []}),
+                        "{case}"
+                    );
+                } else {
+                    assert!(stdout.is_empty(), "{case}: stdout={stdout:?}");
+                }
+                assert_eq!(fs::read(input).unwrap(), original.as_bytes(), "{case}");
+                assert_eq!(
+                    fs::read(dir.join("box/side")).unwrap(),
+                    "x".repeat(LIMIT as usize).as_bytes(),
+                    "{case}"
+                );
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 3, "{case}");
+                assert_eq!(fs::read_dir(dir.join("box")).unwrap().count(), 1, "{case}");
+                assert_eq!(
+                    fs::read_dir(home.join(".sedx")).unwrap().count(),
+                    1,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn missing_input_reports_partial_result_and_exits_two() {
     // LC_ALL=C sed -s 's/old_name/new_name/g' a.rs missing b.rs
