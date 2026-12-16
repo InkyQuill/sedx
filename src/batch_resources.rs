@@ -1,0 +1,428 @@
+use crate::path_policy::{self, FileIdentity};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tempfile::{NamedTempFile, TempDir, TempPath};
+
+/// The scratch reservation is shared by active work and completed results.
+#[derive(Clone, Default)]
+pub(crate) struct ScratchBudget(Arc<Mutex<HashMap<PathBuf, Volume>>>);
+
+impl ScratchBudget {
+    pub(crate) fn rewrite_directory(&self, parent: &Path) -> Result<Arc<TempDir>> {
+        let key = volume_key(parent)?;
+        let mut volumes = self.0.lock().expect("scratch budget lock");
+        let volume = volume(&mut volumes, key, parent)?;
+        let location = rewrite_location(parent)?;
+        if let Some(directory) = volume.rewrites.get(&location) {
+            return Ok(directory.clone());
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".sedx-rewrite-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = Arc::new(builder.tempdir_in(parent)?);
+        volume.rewrites.insert(location, directory.clone());
+        Ok(directory)
+    }
+}
+
+struct Volume {
+    limit: u64,
+    used: u64,
+    block: u64,
+    rewrites: HashMap<PathBuf, Arc<TempDir>>,
+}
+
+fn volume<'a>(
+    volumes: &'a mut HashMap<PathBuf, Volume>,
+    key: PathBuf,
+    path: &Path,
+) -> io::Result<&'a mut Volume> {
+    Ok(match volumes.entry(key) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let stats = fs2::statvfs(path)?;
+            entry.insert(Volume {
+                limit: stats.available_space() / 2,
+                used: 0,
+                block: stats.allocation_granularity().max(1),
+                rewrites: HashMap::new(),
+            })
+        }
+    })
+}
+
+// The sequential coordinator keeps one report, at most one active processor,
+// and one backup source open. Reserve room for their transient handles,
+// directory walks and backup verification in addition to script streams.
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn check_descriptors(commands: &[crate::command::Command]) -> Result<()> {
+    use crate::command::Command;
+    use std::collections::HashSet;
+    fn collect<'a>(
+        commands: &'a [Command],
+        reads: &mut HashSet<&'a str>,
+        writes: &mut HashSet<&'a str>,
+    ) {
+        for command in commands {
+            match command {
+                Command::Group { commands, .. } => collect(commands, reads, writes),
+                Command::ReadLine { filename, .. } => {
+                    reads.insert(filename);
+                }
+                Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+                    writes.insert(filename);
+                }
+                _ => {}
+            }
+        }
+    }
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return Ok(());
+    };
+    let inherited = fds.count().saturating_sub(1);
+    let mut limit = std::mem::MaybeUninit::uninit();
+    // getrlimit initializes the structure on success.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("Cannot read the open-file limit");
+    }
+    let limit = unsafe { limit.assume_init() }.rlim_cur;
+    let mut reads = HashSet::new();
+    let mut writes = HashSet::new();
+    collect(commands, &mut reads, &mut writes);
+    let needed = inherited + reads.len() + writes.len() + 12;
+    ensure!(
+        needed as u128 <= u128::from(limit),
+        "Batch needs room for {needed} open descriptors, but the process limit is {limit}. Raise the open-file limit or simplify the script."
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn check_descriptors(_commands: &[crate::command::Command]) -> Result<()> {
+    Ok(())
+}
+
+fn rewrite_location(parent: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A bind mount can share a device number yet reject cross-mount rename.
+        if let Ok(directory) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(parent)
+            && let Ok(info) =
+                std::fs::read_to_string(format!("/proc/self/fdinfo/{}", directory.as_raw_fd()))
+            && let Some(mount) = info.lines().find_map(|line| line.strip_prefix("mnt_id:"))
+        {
+            return Ok(PathBuf::from(mount.trim()));
+        }
+    }
+    parent.canonicalize()
+}
+
+/// Verify enough space for the sum of in-place rewrites on each volume. The
+/// check runs again with the staged backup already occupying disk space.
+#[derive(Default)]
+pub(crate) struct ApplySpace(HashMap<PathBuf, u64>);
+
+impl ApplySpace {
+    pub(crate) fn check(&mut self, parent: &Path, path: &Path, bytes: u64) -> Result<()> {
+        let volume = volume_key(parent)?;
+        let space = fs2::statvfs(parent)?;
+        let block = space.allocation_granularity().max(1);
+        let needed = bytes.div_ceil(block).saturating_mul(block);
+        let reserved = self.0.entry(volume).or_default();
+        let available = space.available_space().saturating_sub(*reserved);
+        ensure!(
+            needed <= available,
+            "Not enough temporary space to safely rewrite {}: need {needed} bytes, {available} bytes available. Free space and retry.",
+            path.display()
+        );
+        *reserved += needed;
+        Ok(())
+    }
+}
+
+fn volume_key(path: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(PathBuf::from(path.metadata()?.dev().to_string()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let directory = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)?;
+        FileIdentity::of(&directory)
+            .map(|id| PathBuf::from(id.volume().to_string()))
+            .map_err(io::Error::other)
+    }
+}
+
+struct Reservation {
+    budget: ScratchBudget,
+    key: PathBuf,
+    path: PathBuf,
+    bytes: u64,
+}
+
+impl Reservation {
+    fn grow(&mut self, amount: u64) -> io::Result<()> {
+        let mut volumes = self.budget.0.lock().expect("scratch budget lock");
+        let volume = volumes
+            .get_mut(&self.key)
+            .expect("registered scratch volume");
+        let available = volume.limit - volume.used;
+        if amount > available {
+            return Err(io::Error::other(format!(
+                "Insufficient temporary space at {}: need {amount} bytes, {available} bytes available in the scratch budget. Free space and retry.",
+                self.path.display()
+            )));
+        }
+        volume.used += amount;
+        self.bytes += amount;
+        Ok(())
+    }
+
+    fn release(&mut self, amount: u64) {
+        let mut volumes = self.budget.0.lock().expect("scratch budget lock");
+        volumes
+            .get_mut(&self.key)
+            .expect("registered scratch volume")
+            .used -= amount;
+        self.bytes -= amount;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.release(self.bytes);
+    }
+}
+
+pub(crate) struct ScratchFile {
+    file: NamedTempFile,
+    reservation: Reservation,
+    block: u64,
+    length: u64,
+}
+
+impl ScratchFile {
+    pub(crate) fn new(parent: &Path, budget: &ScratchBudget) -> Result<Self> {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let key = volume_key(parent)?;
+        let block = {
+            let mut volumes = budget.0.lock().expect("scratch budget lock");
+            volume(&mut volumes, key.clone(), parent)?.block
+        };
+        let mut reservation = Reservation {
+            budget: budget.clone(),
+            key,
+            path: parent.into(),
+            bytes: 0,
+        };
+        reservation.grow(block)?;
+        Ok(Self {
+            file: NamedTempFile::new_in(parent)
+                .with_context(|| format!("Cannot create temporary file in {}", parent.display()))?,
+            reservation,
+            block,
+            length: 0,
+        })
+    }
+
+    fn allocation(&self, bytes: u64) -> u64 {
+        bytes.div_ceil(self.block).saturating_mul(self.block)
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn set_len(&mut self, length: u64) -> io::Result<()> {
+        let old = self.allocation(self.length);
+        let new = self.allocation(length);
+        self.reservation.grow(new.saturating_sub(old))?;
+        if let Err(error) = self.file.as_file().set_len(length) {
+            self.reservation.release(new.saturating_sub(old));
+            return Err(error);
+        }
+        self.reservation.release(old.saturating_sub(new));
+        self.length = length;
+        Ok(())
+    }
+
+    pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
+        let identity = FileIdentity::of(self.file.as_file())?;
+        let hash = hash_file(self.file.as_file_mut())?;
+        Ok(ClosedScratch {
+            path: self.file.into_temp_path(),
+            identity,
+            hash,
+            _reservation: self.reservation,
+            length: self.length,
+        })
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<File> {
+        self.file.reopen()
+    }
+}
+
+impl Read for ScratchFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.file.read(bytes)
+    }
+}
+
+impl Seek for ScratchFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+impl Write for ScratchFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let position = self.file.stream_position()?;
+        let old = self.allocation(self.length);
+        let planned = self.allocation(self.length.max(position.saturating_add(bytes.len() as u64)));
+        self.reservation.grow(planned - old)?;
+        let result = self.file.write(bytes);
+        if let Ok(written) = result
+            && written > 0
+        {
+            self.length = self.length.max(position.saturating_add(written as u64));
+        }
+        self.reservation
+            .release(planned - self.allocation(self.length));
+        result.map_err(|error| {
+            if error.kind() == io::ErrorKind::StorageFull {
+                let available = fs2::available_space(&self.reservation.path).unwrap_or_default();
+                io::Error::new(error.kind(), format!(
+                    "Cannot write temporary file in {}: need {} bytes, {available} bytes available: {error}",
+                    self.reservation.path.display(), bytes.len()
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(crate) struct ClosedScratch {
+    path: TempPath,
+    identity: FileIdentity,
+    hash: blake3::Hash,
+    _reservation: Reservation,
+    length: u64,
+}
+
+impl ClosedScratch {
+    pub(crate) fn open(&self) -> Result<File> {
+        let verify = || -> Result<File> {
+            let mut file = path_policy::open_input(&self.path)?;
+            ensure!(
+                FileIdentity::of(&file)? == self.identity,
+                "Temporary file was replaced"
+            );
+            ensure!(
+                hash_file(&mut file)? == self.hash,
+                "Temporary file content changed"
+            );
+            file.rewind()?;
+            Ok(file)
+        };
+        verify().with_context(|| format!("Cannot reopen prepared data at {}", self.path.display()))
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.length
+    }
+
+    pub(crate) fn persist(self, permissions: std::fs::Permissions, path: &Path) -> Result<()> {
+        self.open()?.set_permissions(permissions)?;
+        self.path
+            .persist(path)
+            .with_context(|| format!("Failed to persist temp file to {}", path.display()))
+    }
+}
+
+fn hash_file(file: &mut File) -> io::Result<blake3::Hash> {
+    file.rewind()?;
+    let mut hash = blake3::Hasher::new();
+    io::copy(file, &mut hash)?;
+    Ok(hash.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn scratch_budget_charges_completed_files_and_releases_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ScratchBudget::default();
+        let mut first = ScratchFile::new(dir.path(), &budget).unwrap();
+        let block = first.block;
+        let key = volume_key(dir.path()).unwrap();
+        budget.0.lock().unwrap().get_mut(&key).unwrap().limit = 3 * block;
+
+        first.write_all(&[1]).unwrap();
+        let first = first.seal().unwrap();
+        let mut second = ScratchFile::new(dir.path(), &budget).unwrap();
+        let error = second.write_all(&[2]).unwrap_err();
+        assert!(error.to_string().contains("0 bytes available"));
+        assert_eq!(fs::read(&first.path).unwrap(), [1]);
+
+        drop(first);
+        second.write_all(&vec![2; 2 * block as usize]).unwrap();
+        assert!(second.write_all(&[3]).is_err());
+    }
+
+    #[test]
+    fn reopen_rejects_missing_replaced_and_modified_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ScratchBudget::default();
+        let seal = || {
+            let mut file = ScratchFile::new(dir.path(), &budget).unwrap();
+            file.write_all(b"kept").unwrap();
+            file.seal().unwrap()
+        };
+        let modified = seal();
+        fs::write(&modified.path, b"edit").unwrap();
+        assert!(format!("{:#}", modified.open().unwrap_err()).contains("content changed"));
+        let missing = seal();
+        fs::remove_file(&missing.path).unwrap();
+        assert!(missing.open().is_err());
+
+        let replaced = seal();
+        // Keep the original inode allocated to rule out accidental inode reuse.
+        let moved = dir.path().join("moved");
+        fs::rename(&replaced.path, &moved).unwrap();
+        fs::write(&replaced.path, b"kept").unwrap();
+        assert!(format!("{:#}", replaced.open().unwrap_err()).contains("was replaced"));
+    }
+}

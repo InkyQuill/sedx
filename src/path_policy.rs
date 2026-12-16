@@ -209,6 +209,11 @@ pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
 pub(crate) struct FileIdentity(u64, u64);
 
 impl FileIdentity {
+    #[cfg(windows)]
+    pub(crate) fn volume(self) -> u64 {
+        self.0
+    }
+
     #[cfg(unix)]
     pub(crate) fn of(file: &File) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;

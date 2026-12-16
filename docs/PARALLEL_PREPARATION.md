@@ -255,8 +255,10 @@ reference for interpreting scripts.
   are restored. A symlink operand is rejected before preview. Two hard-link names for one inode appear as two
   preview entries, confirming that canonical path deduplication alone is
   insufficient for identifying independent tasks.
-- With `RLIMIT_NOFILE=64`, the current CLI runs out of descriptors on 40 tiny
+- With `RLIMIT_NOFILE=64`, the CLI at the time of this study ran out of descriptors on 40 tiny
   changed files before writing any file, in both processors. This makes a
   whole-operation resource budget a prerequisite even for the opt-in path.
+  See [resource limits for file batches](BATCH_RESOURCES.md) for the later
+  implementation and fresh measurements.
 
 No current CLI compatibility gaps were changed in this study.

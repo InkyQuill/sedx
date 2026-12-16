@@ -4,6 +4,7 @@
 //! The main binary is at src/main.rs.
 
 pub mod backup_manager;
+mod batch_resources;
 pub mod bre_converter;
 pub mod cli;
 pub mod command;
