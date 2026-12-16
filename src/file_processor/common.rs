@@ -877,11 +877,17 @@ impl SubstitutionEngine {
                         flags.multiline,
                         Some(replacement),
                     ) {
-                        if !pattern.is_empty()
-                            // The generic Rust parser can mistake a literal BRE
-                            // '[' for an unclosed nested class and hide the range error.
-                            && !(self.regex_flavor == RegexFlavor::BRE
-                                && error.to_string() == "Invalid range end")
+                        // The generic Rust parser can mistake a literal BRE
+                        // '[' for an unclosed nested class and hide the BRE error.
+                        let bre_class_error = self.regex_flavor == RegexFlavor::BRE
+                            && matches!(
+                                error.to_string().as_str(),
+                                "Invalid range end"
+                                    | "Invalid character class name"
+                                    | "Invalid collation character"
+                                    | "Locale-dependent BRE bracket element is unsupported by the Rust regex backend"
+                            );
+                        if !(pattern.is_empty() || bre_class_error)
                             && let Err(diagnostic) = compile_regex_with_context(
                                 pattern,
                                 self.regex_flavor,

@@ -512,7 +512,74 @@ fn push_bre_class_literal(output: &mut String, ch: char) {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn push_bre_class(output: &mut String, mut members: &str) -> Result<()> {
+enum BreClassMember<'a> {
+    Literal(char),
+    Named(&'a str),
+    Equivalent(char),
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn take_bre_class_member<'a>(
+    members: &mut &'a str,
+    member: char,
+    c_locale: bool,
+) -> Result<BreClassMember<'a>> {
+    use BreClassMember::*;
+
+    *members = &members[member.len_utf8()..];
+    if member != '[' {
+        return Ok(Literal(member));
+    }
+    let Some(width) = crate::bre_converter::posix_element_tail_len(members) else {
+        return Ok(Literal(member));
+    };
+    let (element, tail) = members.split_at(width);
+    *members = tail;
+    let marker = element.as_bytes()[0];
+    if marker == b':' {
+        let name = &element[1..element.len() - 2];
+        ensure!(
+            matches!(
+                name,
+                "alnum"
+                    | "alpha"
+                    | "blank"
+                    | "cntrl"
+                    | "digit"
+                    | "graph"
+                    | "lower"
+                    | "print"
+                    | "punct"
+                    | "space"
+                    | "upper"
+                    | "xdigit"
+            ),
+            "Invalid character class name"
+        );
+        return Ok(Named(element));
+    }
+
+    // Rust regex has no locale collation tables. In the C locale only,
+    // a one-byte collating symbol or equivalence class denotes that byte.
+    ensure!(
+        c_locale,
+        "Locale-dependent BRE bracket element is unsupported by the Rust regex backend"
+    );
+    let symbol = match element.as_bytes() {
+        [_, byte, _, b']'] if byte.is_ascii() => char::from(*byte),
+        _ => anyhow::bail!("Invalid collation character"),
+    };
+    Ok(if marker == b'.' {
+        Literal(symbol)
+    } else {
+        Equivalent(symbol)
+    })
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn push_bre_class(output: &mut String, mut members: &str, c_locale: bool) -> Result<()> {
+    use BreClassMember::*;
+
     output.push('[');
     if let Some(tail) = members.strip_prefix('^') {
         output.push('^');
@@ -521,41 +588,36 @@ fn push_bre_class(output: &mut String, mut members: &str) -> Result<()> {
 
     let mut first = true;
     while let Some(member) = members.chars().next() {
-        members = &members[member.len_utf8()..];
         // A standalone hyphen is literal at either edge. A range consumes
         // both endpoints, so a following hyphen cannot start another range.
         ensure!(
-            member != '-' || first || members.is_empty(),
+            member != '-' || first || members == "-",
             "Invalid range end"
         );
         first = false;
-        if member == '['
-            && let Some(width) = crate::bre_converter::posix_element_tail_len(members)
-        {
-            output.push('[');
-            output.push_str(&members[..width].replace('\\', r"\\"));
-            members = &members[width..];
-            ensure!(
-                !members.starts_with('-') || members == "-",
-                "Invalid range end"
-            );
-            continue;
-        }
+        let start = take_bre_class_member(&mut members, member, c_locale)?;
 
-        // Quote literal members before they can form Rust set operators.
-        push_bre_class_literal(output, member);
         if let Some(tail) = members.strip_prefix('-')
             && let Some(end) = tail.chars().next()
         {
-            members = &tail[end.len_utf8()..];
-            ensure!(
-                member <= end
-                    && (end != '['
-                        || crate::bre_converter::posix_element_tail_len(members).is_none()),
-                "Invalid range end"
-            );
+            members = tail;
+            let end = take_bre_class_member(&mut members, end, c_locale)?;
+            let (Literal(start), Literal(end)) = (start, end) else {
+                anyhow::bail!("Invalid range end");
+            };
+            ensure!(start <= end, "Invalid range end");
+            push_bre_class_literal(output, start);
             output.push('-');
             push_bre_class_literal(output, end);
+        } else {
+            match start {
+                // Quote literal members before they can form Rust set operators.
+                Literal(ch) | Equivalent(ch) => push_bre_class_literal(output, ch),
+                Named(element) => {
+                    output.push('[');
+                    output.push_str(element);
+                }
+            }
         }
     }
     output.push(']');
@@ -566,6 +628,14 @@ fn push_bre_class(output: &mut String, mut members: &str) -> Result<()> {
 impl Backend {
     fn new(pattern: &[u8], extended: bool, insensitive: bool, multiline: bool) -> Result<Self> {
         let source = std::str::from_utf8(pattern)?;
+        let locale = |category| {
+            ["LC_ALL", category, "LANG"]
+                .into_iter()
+                .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        };
+        let ctype = locale("LC_CTYPE");
+        let is_c = |locale: Option<&str>| matches!(locale, None | Some("C" | "POSIX"));
+        let c_locale = is_c(ctype.as_deref()) && is_c(locale("LC_COLLATE").as_deref());
         let pattern = if extended {
             source.to_owned()
         } else {
@@ -580,7 +650,7 @@ impl Backend {
                 if extended {
                     converted.push_str(&rest[..width].replace('\\', r"\\"));
                 } else {
-                    push_bre_class(&mut converted, &rest[1..width - 1])?;
+                    push_bre_class(&mut converted, &rest[1..width - 1], c_locale)?;
                 }
                 rest = &rest[width..];
                 continue;
@@ -594,11 +664,8 @@ impl Backend {
                 rest = &rest[next.len_utf8()..];
             }
         }
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .into_iter()
-            .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()));
         let regex = regex::bytes::RegexBuilder::new(&converted)
-            .unicode(locale.is_some_and(|s| s.to_ascii_lowercase().contains("utf")))
+            .unicode(ctype.is_some_and(|s| s.to_ascii_lowercase().contains("utf")))
             .case_insensitive(insensitive)
             .multi_line(multiline)
             .dot_matches_new_line(!multiline)

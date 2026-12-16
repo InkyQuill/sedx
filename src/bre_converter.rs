@@ -100,7 +100,11 @@ pub(crate) fn posix_element_tail_len(tail: &str) -> Option<usize> {
         b'=' => "=]",
         _ => return None,
     };
-    tail.find(terminator).map(|end| end + terminator.len())
+    // The opening marker cannot also begin the terminator. For example,
+    // the first ']' in "[.].]" is the collating symbol itself.
+    tail[1..]
+        .find(terminator)
+        .map(|end| 1 + end + terminator.len())
 }
 
 /// Convert sed-style backreferences in replacement string to Rust regex style

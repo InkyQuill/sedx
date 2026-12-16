@@ -663,13 +663,53 @@ fn bre_literal_opening_bracket_preserves_adjacent_members_and_ranges() {
 }
 
 #[test]
-fn bre_invalid_ranges_with_literal_opening_bracket_do_not_rewrite_files() {
+fn bre_literal_opening_bracket_preserves_posix_elements() {
+    // GNU sed 4.10, LC_ALL=C: collating symbols can delimit ranges.
+    // An equivalence class matches its member without matching its markers.
+    for (members, input, expected) in [
+        ("[[[.a.]/]", "[\n/\na\n.\nz\n", "X\nX\nX\n.\nz\n"),
+        ("[[[=a=]/]", "[\n/\na\n=\nz\n", "X\nX\nX\n=\nz\n"),
+        (
+            "[[[.a.]-c/]",
+            "[\n/\na\nb\nc\n.\nz\n",
+            "X\nX\nX\nX\nX\n.\nz\n",
+        ),
+        (
+            "[[a-[.c.]/]",
+            "[\n/\na\nb\nc\n.\nz\n",
+            "X\nX\nX\nX\nX\n.\nz\n",
+        ),
+        (
+            "[^[[[.].][=a=]/]",
+            "[\n/\n]\na\n.\n=\nz\n",
+            "[\n/\n]\na\nX\nX\nX\n",
+        ),
+    ] {
+        let hash = format!("s#{members}#X#");
+        let slash = format!("s/{members}/X/");
+        assert_bre_substitution([&hash, &slash], input, expected);
+    }
+}
+
+#[test]
+fn bre_invalid_classes_with_literal_opening_bracket_do_not_rewrite_files() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("sedx-home");
     let input = "[\n/\nz\n";
     // GNU sed 4.10, LC_ALL=C: '[' to '-' is reversed, and a completed
     // range cannot supply the start of another range.
-    for members in ["[[--/]", "[[a-c--/]"] {
+    for (members, diagnostic) in [
+        ("[[--/]", "Invalid range end"),
+        ("[[a-c--/]", "Invalid range end"),
+        ("[[/[:word:]]", "Invalid character class name"),
+        ("[[/[::]]", "Invalid character class name"),
+        ("[[[.ab.]/]", "Invalid collation character"),
+        ("[[[=ab=]/]", "Invalid collation character"),
+        ("[[[=a=]-c/]", "Invalid range end"),
+        ("[[a-[=c=]/]", "Invalid range end"),
+        ("[[[:digit:]-/]", "Invalid range end"),
+        ("[[a-[:digit:]/]", "Invalid range end"),
+    ] {
         for script in [format!("s#{members}#X#"), format!("s/{members}/X/")] {
             common::sedx_isolated(&home)
                 .env("LC_ALL", "C")
@@ -678,7 +718,7 @@ fn bre_invalid_ranges_with_literal_opening_bracket_do_not_rewrite_files() {
                 .assert()
                 .code(1)
                 .stdout("")
-                .stderr(predicate::str::contains("Invalid range end"));
+                .stderr(predicate::str::contains(diagnostic));
 
             for mode in ["--no-streaming", "--streaming"] {
                 let file = common::write_file(dir.path(), "input.txt", input);
@@ -696,7 +736,7 @@ fn bre_invalid_ranges_with_literal_opening_bracket_do_not_rewrite_files() {
                     .arg(&file)
                     .assert()
                     .code(1)
-                    .stderr(predicate::str::contains("Invalid range end"));
+                    .stderr(predicate::str::contains(diagnostic));
                 let report: serde_json::Value =
                     serde_json::from_slice(&result.get_output().stdout).unwrap();
                 assert_eq!(report["files"], serde_json::json!([]));
