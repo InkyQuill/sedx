@@ -3,8 +3,8 @@ use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
     RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
-    diff_line_changes, flatten_commands, original_line_text, output_line_text,
-    reports_replacement_source, source_line_content, write_record,
+    diff_line_changes, flatten_commands, original_line_text, output_line_text, source_line_content,
+    write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -192,7 +192,7 @@ enum CycleOutput {
     Default(bool, usize, usize),
     Insert,
     RawInsert,
-    Change { report_source: bool },
+    Change,
     Print(bool),
     LineNumber,
     Filename,
@@ -234,7 +234,6 @@ fn record_selected_patterns(
         let output_start = output;
         let mut prefixes = Vec::new();
         let mut replacement = None;
-        let mut report_replacement_source = false;
         for (index, (line, kind)) in lines[event_start..event_end]
             .iter()
             .zip(&kinds[event_start..event_end])
@@ -252,9 +251,8 @@ fn record_selected_patterns(
                         .cloned()
                         .unwrap_or_default(),
                 });
-            } else if let CycleOutput::Change { report_source } = *kind {
+            } else if let CycleOutput::Change = *kind {
                 replacement = Some(output);
-                report_replacement_source = report_source;
             }
             output += count;
         }
@@ -262,7 +260,6 @@ fn record_selected_patterns(
             input: input_start..input_end,
             output: output_start..output,
             replacement,
-            report_replacement_source,
             selection: Some(prefixes),
         });
         // A successful n finishes the pattern before releasing its queue.
@@ -297,7 +294,6 @@ fn diff_around_pattern_edits(
         input: original.len()..original.len(),
         output: rewritten.len()..rewritten.len(),
         replacement: None,
-        report_replacement_source: false,
         selection: None,
     };
     for edit in edits.iter().chain(std::iter::once(&end)) {
@@ -504,7 +500,7 @@ fn output_line_count(text: &str, kind: CycleOutput) -> usize {
     }
 }
 
-type RewriteBytes = (Vec<u8>, Vec<u8>);
+pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::FileIdentity);
 
 fn branch_to(
     label: Option<&str>,
@@ -637,8 +633,15 @@ impl FileProcessor {
             .map(|line| (line.line_number, line.content, line.change_type))
             .collect();
 
-        let rewrite = (!preserve_input && !preview_selection && content != new_text)
-            .then(|| (self.output_bytes(content), self.output_bytes(new_text)));
+        let rewrite = if !preserve_input && !preview_selection && content != new_text {
+            Some((
+                self.output_bytes(content),
+                self.output_bytes(new_text),
+                path_policy::FileIdentity::of(&input)?,
+            ))
+        } else {
+            None
+        };
         Ok((report, rewrite))
     }
 
@@ -965,13 +968,7 @@ impl FileProcessor {
                 false
             };
 
-            let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change { .. }));
-            let report_replacement_source = matches!(
-                output_kinds.last(),
-                Some(CycleOutput::Change {
-                    report_source: true
-                })
-            );
+            let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change));
             let prefix_lines = state.output_lines[..ranges.output_start]
                 .iter()
                 .zip(&output_kinds)
@@ -1000,7 +997,6 @@ impl FileProcessor {
                             input: start..end,
                             output: output..output + count,
                             replacement: None,
-                            report_replacement_source: false,
                             selection: Some(vec![SelectedPrefix {
                                 output_start: output,
                                 sources: state.output_sources.remove(&index).unwrap_or_default(),
@@ -1068,7 +1064,6 @@ impl FileProcessor {
                         input: start..start,
                         output: output..output,
                         replacement: None,
-                        report_replacement_source: false,
                         selection: None,
                     });
                 }
@@ -1084,7 +1079,6 @@ impl FileProcessor {
                         input: ranges.pattern_start..state.line_num,
                         output: end - count..end,
                         replacement: None,
-                        report_replacement_source: false,
                         selection: Some(vec![SelectedPrefix {
                             output_start: end - count,
                             sources,
@@ -1097,7 +1091,6 @@ impl FileProcessor {
                         output: output_count + prefix_lines..pattern_output_end,
                         replacement: replaces_pattern
                             .then(|| pattern_output_end - replacement_lines),
-                        report_replacement_source,
                         selection: None,
                     });
                 }
@@ -1117,7 +1110,6 @@ impl FileProcessor {
                         input: state.line_num..state.line_num,
                         output: output_count..output_count,
                         replacement: None,
-                        report_replacement_source: false,
                         selection: None,
                     });
                 }
@@ -1181,7 +1173,7 @@ impl FileProcessor {
             CycleOutput::Default(..)
                 | CycleOutput::Insert
                 | CycleOutput::RawInsert
-                | CycleOutput::Change { .. }
+                | CycleOutput::Change
         ) || stdin
             || matches!(kind, CycleOutput::Print(..)) && self.no_default_output
     }
@@ -1201,7 +1193,7 @@ impl FileProcessor {
             };
             match kind {
                 CycleOutput::RawInsert => full_output.push(Emission::Raw(text)),
-                CycleOutput::Default(..) | CycleOutput::Insert | CycleOutput::Change { .. } => {
+                CycleOutput::Default(..) | CycleOutput::Insert | CycleOutput::Change => {
                     full_output.push(Emission::Line(Record { text, terminated }))
                 }
                 _ => {
@@ -1272,9 +1264,7 @@ impl FileProcessor {
             Command::Change { text, .. } => {
                 ranges.discards_pattern = true;
                 if selection == RangeMatch::End {
-                    output_kinds.push(CycleOutput::Change {
-                        report_source: reports_replacement_source(cmd),
-                    });
+                    output_kinds.push(CycleOutput::Change);
                     state.output_lines.push(text.clone());
                 }
                 Ok(CycleResult::DeleteLine)
@@ -1328,7 +1318,8 @@ impl FileProcessor {
                 state.appended_after.clear();
                 Ok(CycleResult::Quit(0))
             }
-            Command::Label { .. }
+            Command::EmptyInsertion { .. }
+            | Command::Label { .. }
             | Command::Group { .. }
             | Command::Branch { .. }
             | Command::Test { .. }

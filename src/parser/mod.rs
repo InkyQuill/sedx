@@ -15,7 +15,7 @@ pub use errors::format_parse_error;
 pub struct Parser {
     regex_flavor: RegexFlavor,
     script_file_end_from_tail: Option<usize>,
-    synthetic_lf_after_cr_from_tail: Vec<usize>,
+    script_boundaries_from_tail: Vec<usize>,
 }
 
 impl Parser {
@@ -25,7 +25,7 @@ impl Parser {
         Self {
             regex_flavor,
             script_file_end_from_tail: None,
-            synthetic_lf_after_cr_from_tail: Vec::new(),
+            script_boundaries_from_tail: Vec::new(),
         }
     }
 
@@ -38,7 +38,7 @@ impl Parser {
     }
 
     #[allow(dead_code, reason = "used by CLI script-fragment parsing")]
-    pub(crate) fn with_synthetic_lf_after_cr(
+    pub(crate) fn with_script_boundaries(
         mut self,
         expression: &str,
         mut offsets: Vec<usize>,
@@ -47,7 +47,7 @@ impl Parser {
         for offset in &mut offsets {
             *offset = expression.len() - *offset;
         }
-        self.synthetic_lf_after_cr_from_tail = offsets;
+        self.script_boundaries_from_tail = offsets;
         self
     }
 
@@ -90,21 +90,76 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
     None
 }
 
-fn decode_script_file_text_line_endings(text: &str) -> String {
+fn decode_command_text(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let prefix = body.trim_end_matches('\\');
-        result.push_str(prefix);
-        // Backslash pairs end in a literal backslash. An odd backslash
-        // consumes the line ending, which is already represented by LF.
-        let backslashes = &body[prefix.len()..];
-        result.push_str(&backslashes[..backslashes.len() / 2]);
-        if line.ends_with('\n') {
-            result.push('\n');
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                // Named and numeric escapes require separate decoding.
+                Some(escape @ ('a' | 'c' | 'd' | 'f' | 'n' | 'o' | 'r' | 't' | 'v' | 'x')) => {
+                    result.push(ch);
+                    result.push(escape);
+                }
+                Some(quoted) => result.push(quoted),
+                None => {}
+            }
+        } else {
+            result.push(ch);
         }
     }
     result
+}
+
+fn scan_text_fragment(text: &str, lead_len: usize) -> (usize, bool) {
+    let mut chars = text[lead_len..].char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        let end = lead_len + pos;
+        match ch {
+            '\n' => return (end, false),
+            '\\' if chars.next().is_none() => return (end, true),
+            _ => {}
+        }
+    }
+    (text.len(), false)
+}
+
+fn scan_command_text<'a>(
+    mut text: &'a str,
+    mut lead_len: usize,
+    boundaries: &[usize],
+) -> (String, &'a str) {
+    let mut pending = String::new();
+    let first = boundaries.partition_point(|&offset| offset > text.len());
+    let mut boundaries = boundaries[first..].iter().copied();
+    loop {
+        let boundary = boundaries.next();
+        let fragment_end = boundary.map_or(text.len(), |offset| text.len() - offset);
+        let (end, escaped_eof) = scan_text_fragment(&text[..fragment_end], lead_len);
+        if escaped_eof && boundary.is_some() {
+            // GNU sed drops the escape at source EOF, adds LF to the pending
+            // text, and resumes scanning at the next source's first byte.
+            pending.push_str(&text[..end]);
+            pending.push('\n');
+            text = &text[fragment_end + 1..];
+            lead_len = 0;
+        } else {
+            let rest = if escaped_eof { "" } else { &text[end..] };
+            if pending.is_empty() && !escaped_eof {
+                return (decode_command_text(&text[..end]), rest);
+            }
+            pending.push_str(&text[..end]);
+            // At final escaped EOF GNU sed emits the pending bytes verbatim.
+            return (
+                if escaped_eof {
+                    pending
+                } else {
+                    decode_command_text(&pending)
+                },
+                rest,
+            );
+        }
+    }
 }
 
 // Scan the original sed field before numeric and control escapes expand.
@@ -282,32 +337,43 @@ fn parse_commands<'a>(
             let in_script_file = parser
                 .and_then(|parser| parser.script_file_end_from_tail)
                 .is_some_and(|tail_len| input.len() > tail_len);
-            if in_script_file && matches!(ch, 'a' | 'i' | 'c')
-                || comma.is_some() && matches!(ch, 'a' | 'i')
+            let text_args = args.trim_start_matches([' ', '\t']);
+            if matches!(ch, 'a' | 'i' | 'c')
+                && (in_script_file
+                    || text_args.starts_with('\\')
+                    || comma.is_some() && matches!(ch, 'a' | 'i'))
             {
-                let args = args.trim_start_matches([' ', '\t']);
-                if !in_script_file && (args.is_empty() || args.starts_with('\n')) {
+                if !in_script_file && (text_args.is_empty() || text_args.starts_with('\n')) {
                     bail!("missing text for '{ch}' command");
                 }
-                let (text, lead_len) = match args.strip_prefix('\\') {
+                let addr_part = &input[..pos];
+                if text_args == "\\" {
+                    // The introducer reached EOF before any text was supplied.
+                    // Keep the address evaluation even when no bytes are emitted.
+                    let command = if ch == 'c' {
+                        Command::Delete {
+                            range: address::parse_range(addr_part, sed)?
+                                .unwrap_or((Address::Any, Address::Any)),
+                        }
+                    } else {
+                        Command::EmptyInsertion {
+                            address: address::parse_address_field(addr_part, sed, false)?
+                                .unwrap_or(Address::Any),
+                        }
+                    };
+                    commands.push(command);
+                    input = "";
+                    continue;
+                }
+                let (text, lead_len) = match text_args.strip_prefix('\\') {
                     Some(text) if text.starts_with('\n') => (&text[1..], 0),
                     // GNU sed consumes the inline lead-in before scanning escapes.
-                    // An initial backslash here cannot continue the physical line.
-                    Some(text) if in_script_file => {
-                        (text, text.chars().next().map_or(0, char::len_utf8))
-                    }
-                    Some(text) => (text, 0),
-                    None => (args, 0),
+                    Some(text) => (text, text.chars().next().map_or(0, char::len_utf8)),
+                    None => (text_args, 0),
                 };
-                let end = lead_len
-                    + find_unescaped(&text[lead_len..], |ch| ch == '\n')
-                        .unwrap_or(text.len() - lead_len);
-                let text_arg = if in_script_file {
-                    decode_script_file_text_line_endings(&text[..end])
-                } else {
-                    text[..end].replace("\\\n", "\n")
-                };
-                let addr_part = &input[..pos];
+                let boundaries =
+                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
+                let (text_arg, rest) = scan_command_text(text, lead_len, boundaries);
                 let command = match ch {
                     'c' => Command::Change {
                         text: text_arg,
@@ -326,7 +392,7 @@ fn parse_commands<'a>(
                     },
                 };
                 commands.push(command);
-                input = &text[end..];
+                input = rest;
                 continue;
             }
             if comma.is_some() && matches!(ch, 'r' | 'R' | 'w' | 'W') {
@@ -353,14 +419,9 @@ fn parse_commands<'a>(
                     )?;
                     tail
                 }
-                'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };
-            let has_literal_braces = matches!(
-                ch,
-                'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
-            );
-            let command_char = ch;
+            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
@@ -369,7 +430,7 @@ fn parse_commands<'a>(
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
                     ';' => return argument_depth == 0,
-                    '\n' if !matches!(command_char, 'i' | 'a' | 'c') => return true,
+                    '\n' => return true,
                     _ => {}
                 }
                 false
@@ -379,7 +440,7 @@ fn parse_commands<'a>(
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
                 && rest.starts_with('\n')
-                && !parser.is_some_and(|p| p.synthetic_lf_after_cr_from_tail.contains(&rest.len()));
+                && !parser.is_some_and(|p| p.script_boundaries_from_tail.contains(&rest.len()));
             let command_end = end + usize::from(has_substitution_crlf);
             commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
             input = rest;

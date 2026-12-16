@@ -920,7 +920,7 @@ fn check_file_contract(mode: &str) {
         result
     };
 
-    for script in [r"1i\aa;1d;4=", r"1a\bb;2d;4="] {
+    for script in ["1i\\aa\n1d;4=", "1a\\bb\n2d;4="] {
         let preview = run_edit(script, true, "input");
         check_untouched();
         let applied = run_edit(script, false, "input");
@@ -1024,7 +1024,7 @@ fn record_provenance_matches_in_both_file_reports() {
             ]),
         ),
         (
-            r"1i\Z;1D;2a\W",
+            "1i\\Z\n1D;2a\\W",
             false,
             "aa\r\nbb\n",
             json!([
@@ -1070,7 +1070,7 @@ fn partial_cancellation_keeps_added_and_deleted_records() {
                "content": content, "old_content": old_content})
     };
     check_record_reports(
-        r"1i\aa;1d;2s/bb/BB/",
+        "1i\\aa\n1d;2s/bb/BB/",
         false,
         "aa\nbb\n",
         "aa\nBB\n",
@@ -1079,7 +1079,7 @@ fn partial_cancellation_keeps_added_and_deleted_records() {
         "L1: + aa\nL1: - aa\nL2: ~ BB\n",
     );
     check_record_reports(
-        "1a\\dup\ndup;1i\\aa;1d;2d;4s/end/END/",
+        "1a\\dup\\\ndup\n1i\\aa\n1d;2d;4s/end/END/",
         false,
         "aa\ndup\ndup\nend",
         "aa\ndup\ndup\ndup\nEND",
@@ -1095,7 +1095,7 @@ fn partial_cancellation_keeps_added_and_deleted_records() {
         "L1: + aa\nL1: - aa\nL2: + dup\nL3: + dup\nL2: - dup\nL5: ~ END\n",
     );
     check_record_reports(
-        r"1a\aa;1n;2d;3p",
+        "1a\\aa\n1n;2d;3p",
         true,
         "aa\naa\naa\n",
         "aa\naa\n",
@@ -1156,7 +1156,7 @@ fn queued_append_reports_the_separator_written_before_it() {
         changes.push(json!({"line_number": 2, "change_type": "added",
                             "content": "M", "old_content": null}));
         text.push_str("L2: + M\n");
-        for script in [r"1a\M", r"1a\M;n", r"1a\M;N", r"1a\M;N;q", r"1a\M;1q"] {
+        for script in [r"1a\M", "1a\\M\nn", "1a\\M\nN", "1a\\M\nN;q", "1a\\M\n1q"] {
             check_record_reports(
                 script,
                 false,
@@ -1168,7 +1168,7 @@ fn queued_append_reports_the_separator_written_before_it() {
             );
         }
         check_record_reports(
-            r"1a\M;p",
+            "1a\\M\np",
             true,
             input,
             rewritten,
@@ -1178,7 +1178,7 @@ fn queued_append_reports_the_separator_written_before_it() {
         );
     }
     check_record_reports(
-        r"1i\M;N",
+        "1i\\M\nN",
         false,
         "a\r",
         "M\na\r",
@@ -1206,8 +1206,8 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                     ("s/a/A/;s/A/a/;q", vec![], false),
                     ("h;q", vec![], false),
                     ("Q;d", vec![], false),
-                    (r"1a\M;1Q", vec![], false),
-                    (r"1{1a\M;Q;}", vec![], false),
+                    ("1a\\M\n1Q", vec![], false),
+                    ("1{1a\\M\nQ;}", vec![], false),
                     ("1{q;};1d", vec![], false),
                     (
                         "=;p;q;1d",
@@ -1290,47 +1290,46 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
 
 #[test]
 fn deferred_append_reports_physical_output_in_emission_order() {
-    // GNU sed 4.10, LC_ALL=C: pass the append and the remaining commands
-    // as separate -e arguments so the latter are not part of the text.
+    // GNU sed 4.10, LC_ALL=C: LF ends the append text before the next command.
     let input = "a\r\nb\nc";
     for (script, output, rows) in [
         (
-            r"1a\M;1n;2Q",
+            "1a\\M\n1n;2Q",
             "a\r\nM\n",
             &["L1: = a\r", "L2: + M", "L2: - b", "L3: - c"][..],
         ),
         (
-            r"1a\M;1n;2q",
+            "1a\\M\n1n;2q",
             "a\r\nM\nb\n",
             &["L1: = a\r", "L2: + M", "L3: = b", "L3: - c"],
         ),
         (
-            r"1a\M;1N;2Q",
+            "1a\\M\n1N;2Q",
             "M\n",
             &["L1: + M", "L1: - a\r", "L2: - b", "L3: - c"],
         ),
         (
-            r"1a\M;1N;2q",
+            "1a\\M\n1N;2q",
             "M\na\r\nb\n",
             &["L1: + M", "L2: = a\r", "L3: = b", "L3: - c"],
         ),
         (
-            r"1a\M;1n",
+            "1a\\M\n1n",
             "a\r\nM\nb\nc",
             &["L1: = a\r", "L2: + M", "L3: = b", "L4: = c"],
         ),
         (
-            r"1a\M;1N",
+            "1a\\M\n1N",
             "M\na\r\nb\nc",
             &["L1: + M", "L2: = a\r", "L3: = b"],
         ),
         (
-            r"1a\M;1n;2s/b/B/",
+            "1a\\M\n1n;2s/b/B/",
             "a\r\nM\nB\nc",
             &["L1: = a\r", "L2: + M", "L3: ~ B", "L4: = c"],
         ),
         (
-            r"1a\M;1N;2s/a/A/",
+            "1a\\M\n1N;2s/a/A/",
             "M\nA\r\nb\nc",
             &["L1: + M", "L2: ~ A\r", "L3: = b", "L4: = c"],
         ),
@@ -1800,7 +1799,152 @@ fn rejects_malformed_addresses_before_writing() {
 }
 
 #[test]
-fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
+fn equivalent_range_changes_use_the_same_report_coordinates() {
+    let row = |line_number, change_type, content, old_content: Option<&str>| {
+        json!({"line_number": line_number, "change_type": change_type,
+               "content": content, "old_content": old_content})
+    };
+    let deleted = |number, text| row(number, "deleted", text, None);
+    let modified = |number, old, text| row(number, "modified", text, Some(old));
+    let four = "1\n2\n3\n4\n";
+    for (scripts, input, rewritten, expected, diff) in [
+        (
+            &[r"1,3c\X", r"1~9,3c\X", "1~9,3{\n1,3c\\X\n}"][..],
+            four,
+            "X\n4\n",
+            vec![deleted(1, "1"), deleted(2, "2"), modified(1, "3", "X")],
+            &["L1: - 1", "L2: - 2", "L1: ~ X"][..],
+        ),
+        (
+            &[r"/^[135]$/,3c\X", r"1~2,3c\X"],
+            "1\n2\n3\n4\n5\n6\n",
+            "X\n4\nX\n6\n",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "2"),
+                modified(1, "3", "X"),
+                modified(3, "5", "X"),
+            ],
+            &["L1: - 1", "L2: - 2", "L1: ~ X", "L3: ~ X"],
+        ),
+        (
+            &["1d\n2,4c\\\nX\\\nY\n", "1d\n2~9,4c\\\nX\\\nY\n"],
+            "1\ndup\ndup\ndup\n5\n",
+            "X\nY\n5\n",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "dup"),
+                deleted(3, "dup"),
+                modified(1, "dup", "X"),
+                row(2, "added", "Y", None),
+            ],
+            &["L1: - 1", "L2: - dup", "L3: - dup", "L1: ~ X", "L2: + Y"],
+        ),
+        (
+            &[r"1,9c\X", r"1~9,9c\X"],
+            four,
+            "",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "2"),
+                deleted(3, "3"),
+                deleted(4, "4"),
+            ],
+            &["L1: - 1", "L2: - 2", "L3: - 3", "L4: - 4"],
+        ),
+        (&[r"1c\1", r"1,1c\1", r"1~9,1c\1"], four, four, vec![], &[]),
+    ] {
+        for &script in scripts {
+            let scratch = tempdir().unwrap();
+            let dir = scratch.path();
+            fs::write(dir.join("script.sed"), script).unwrap();
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                    let gnu = run(
+                        Command::new(program)
+                            .args(dialect.gnu_flag())
+                            .args(["-f", "script.sed"]),
+                        dir,
+                        "C",
+                        input.as_bytes(),
+                    )
+                    .unwrap();
+                    assert!(
+                        gnu.status.success() && gnu.stderr.is_empty(),
+                        "{script:?}: {gnu:?}"
+                    );
+                    assert_eq!(gnu.stdout, rewritten.as_bytes(), "{script:?}");
+                }
+                for mode in ["--streaming", "--no-streaming"] {
+                    for context in ["--no-context", "--context=1"] {
+                        let file = dir.join("input");
+                        for (format, preview, answer) in [
+                            ("--json", true, &b""[..]),
+                            ("--json", false, &b""[..]),
+                            ("--interactive", true, &b""[..]),
+                            ("--interactive", false, &b"y\n"[..]),
+                        ] {
+                            fs::write(&file, input).unwrap();
+                            let mut args =
+                                vec![dialect.sedx_flag(), mode, context, "-f", "script.sed"];
+                            if preview {
+                                args.push("--dry-run");
+                            } else if format == "--json" {
+                                args.extend(["--force", "--no-backup"]);
+                            }
+                            if format == "--json" || !preview {
+                                args.push(format);
+                            }
+                            args.push("input");
+                            let report = contract_command_with_input(dir, &args, answer);
+                            let label = (script, &args);
+                            if format == "--json" {
+                                let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+                                let file = &report["files"][0];
+                                assert_eq!(
+                                    file["is_streaming"],
+                                    mode == "--streaming",
+                                    "{label:?}"
+                                );
+                                let changes: Vec<_> = file["changes"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|change| change["change_type"] != "unchanged")
+                                    .collect();
+                                assert_eq!(
+                                    changes,
+                                    expected.iter().collect::<Vec<_>>(),
+                                    "{label:?}"
+                                );
+                            } else {
+                                let text = String::from_utf8(report.stdout).unwrap();
+                                let changes: Vec<_> = text
+                                    .lines()
+                                    .filter(|line| {
+                                        line.split_once(": ").is_some_and(|(number, content)| {
+                                            number
+                                                .strip_prefix('L')
+                                                .is_some_and(|n| n.parse::<usize>().is_ok())
+                                                && content.starts_with(['-', '+', '~'])
+                                        })
+                                    })
+                                    .collect();
+                                assert_eq!(changes, diff, "{label:?}");
+                            }
+                            let bytes = if preview { input } else { rewritten };
+                            assert_eq!(fs::read(&file).unwrap(), bytes.as_bytes(), "{label:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stepped_change_reports_output_positions_and_closing_source_content() {
     let cases: Vec<Case> = serde_json::from_str(CORPUS).unwrap();
     for mode in ["--streaming", "--no-streaming"] {
         for (case_id, changed_lines) in [
@@ -1837,11 +1981,13 @@ fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
             assert_eq!(report["printed_lines"], json!([]));
             let changes = report["changes"].as_array().unwrap();
             assert_eq!(changes.len(), 6);
+            let mut output_number = 0;
             for (index, change) in changes.iter().enumerate() {
                 let number = index + 1;
                 let original = number.to_string();
                 let expected = if changed_lines.contains(&original.as_str()) {
-                    json!({"line_number": number, "change_type": "modified", "content": "X", "old_content": original})
+                    output_number += 1;
+                    json!({"line_number": output_number, "change_type": "modified", "content": "X", "old_content": original})
                 } else {
                     json!({"line_number": number, "change_type": "deleted", "content": original, "old_content": null})
                 };
@@ -2607,10 +2753,194 @@ fn script_file_text_stops_before_the_next_command() {
 
     fs::write(dir.join("script.sed"), "1c\\X\n").unwrap();
     assert_eq!(
-        contract_command_with_input(dir, &["-B", "-f", "script.sed", "-e", "2a\\Y\nZ"], input)
+        contract_command_with_input(dir, &["-B", "-f", "script.sed", "-e", "2a\\Y\\\nZ"], input)
             .stdout,
         b"X\n2\nY\nZ\n3\n4\n5\n6\n"
     );
+}
+
+#[test]
+fn text_continuations_match_gnu_sed() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+
+    // Each command addresses line 1. a appends after it, i inserts before
+    // it, and c replaces it. The optional command 2d deletes line 2.
+    for command in ['a', 'i', 'c'] {
+        for (encoded, decoded, delete_second) in [
+            ("X", "X", false),
+            ("X\\\nY", "X\nY", false),
+            ("  X\\\n\\\nY\t\\\nZ ", "  X\n\nY\t\nZ ", false),
+            ("X\\\\\n2d", "X\\", true),
+            ("X\\\\\\\nY\n2d", "X\\\nY", true),
+            ("X\\\\Y;}", "X\\Y;}", false),
+            ("\\\\X\\\nY", "\\X\nY", false),
+            ("\\\\\\X\\\nY", "\\X\nY", false),
+            ("X\\\n", "X\n", false),
+        ] {
+            let selected = match command {
+                'a' => format!("1\n{decoded}\n"),
+                'i' => format!("{decoded}\n1\n"),
+                _ => format!("{decoded}\n"),
+            };
+            let expected = if delete_second {
+                selected
+            } else {
+                selected + "2\n"
+            };
+            for lead in ["\\", "\\\n"] {
+                let script = format!("1{command}{lead}{encoded}");
+                // Use a separate physical line for the group's closing brace.
+                let grouped = if let Some(text) = encoded.strip_suffix("\n2d") {
+                    format!("1{{\n{command}{lead}{text}\n}}\n2d")
+                } else {
+                    format!("1{{\n{command}{lead}{encoded}\n}}")
+                };
+                for script in [grouped, script] {
+                    check_text_sources(dir, &script, &expected, Some(decoded));
+                }
+            }
+        }
+        // Inline text consumes one lead byte before looking for a continuation.
+        // These different run lengths both end the text and leave 2d as a command.
+        for (lead, count) in [("\\", 3), ("\\\n", 2)] {
+            let script = format!("1{command}{lead}{}\n2d", "\\".repeat(count));
+            let expected = match command {
+                'a' => "1\n\\\n",
+                'i' => "\\\n1\n",
+                _ => "\\\n",
+            };
+            check_text_sources(dir, &script, expected, Some("\\"));
+        }
+        for (lead, count, decoded) in [("\\", 4, "\\\\\nY"), ("\\\n", 3, "\\\nY")] {
+            let script = format!("1{{\n{command}{lead}{}\nY\n}}", "\\".repeat(count));
+            let expected = match command {
+                'a' => format!("1\n{decoded}\n2\n"),
+                'i' => format!("{decoded}\n1\n2\n"),
+                _ => format!("{decoded}\n2\n"),
+            };
+            check_text_sources(dir, &script, &expected, Some(decoded));
+        }
+    }
+}
+
+#[test]
+fn text_continuations_distinguish_source_boundaries_from_physical_newlines() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    for command in ['a', 'i', 'c'] {
+        for (slashes, boundary_text, physical_text, deletes_second) in [
+            (2, "", "", true),
+            (3, "\n2d", "\\\n2d", false),
+            (4, "\\", "\\", true),
+            (5, "\\\n2d", "\\\\\n2d", false),
+        ] {
+            for group in [false, true] {
+                let mut first = format!("1{command}{}", "\\".repeat(slashes));
+                let second = if group { "2d\n}" } else { "2d" };
+                if group {
+                    first.insert_str(0, "{\n");
+                }
+                let expected = |text| {
+                    let mut output = match command {
+                        'a' => format!("1\n{text}\n"),
+                        'i' => format!("{text}\n1\n"),
+                        _ => format!("{text}\n"),
+                    };
+                    if !deletes_second {
+                        output.push_str("2\n");
+                    }
+                    output
+                };
+                fs::write(dir.join("first.sed"), &first).unwrap();
+                for source in [
+                    ["-e", first.as_str(), "-e", second],
+                    ["-f", "first.sed", "-e", second],
+                ] {
+                    check_text_continuation(
+                        dir,
+                        &source,
+                        &expected(boundary_text),
+                        Some(boundary_text),
+                    );
+                }
+                check_text_sources(
+                    dir,
+                    &format!("{first}\n{second}"),
+                    &expected(physical_text),
+                    Some(physical_text),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn text_commands_distinguish_script_end_from_empty_line() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    for (command, no_text, empty_line, trailing_slashes, continued) in [
+        ('a', "1\n2\n", "1\n\n2\n", "1\nX\\\\\n2\n", "1\nX\n2\n"),
+        ('i', "1\n2\n", "\n1\n2\n", "X\\\\\n1\n2\n", "X\n1\n2\n"),
+        ('c', "2\n", "\n2\n", "X\\\\\n2\n", "X\n2\n"),
+    ] {
+        let script = format!("1{command}\\");
+        check_text_sources(dir, &script, no_text, None);
+        check_text_continuation(dir, &["-n", "-e", &script], "", None);
+        check_text_sources(dir, &format!("{script}\n"), empty_line, Some(""));
+        for separator in ["", "\n"] {
+            let script = format!("{script}{separator}X{}", "\\".repeat(3));
+            check_text_sources(dir, &script, trailing_slashes, Some("X\\\\"));
+        }
+
+        check_text_continuation(dir, &["-e", &script, "-e", "X"], continued, Some("X"));
+    }
+}
+
+fn check_text_sources(dir: &Path, script: &str, expected: &str, text: Option<&str>) {
+    fs::write(dir.join("text.sed"), script).unwrap();
+    for source in [["-e", script], ["-f", "text.sed"]] {
+        check_text_continuation(dir, &source, expected, text);
+    }
+}
+
+fn check_text_continuation(dir: &Path, source: &[&str], expected: &str, text: Option<&str>) {
+    let input = b"1\n2\n";
+    for dialect in ["-B", "-E"] {
+        check_gnu_side_effect_script(dir, dialect, source, input, expected.as_bytes());
+        let args = [&[dialect], source].concat();
+        assert_eq!(
+            contract_command_with_input(dir, &args, input).stdout,
+            expected.as_bytes(),
+            "{args:?}",
+        );
+        for mode in ["--streaming", "--no-streaming"] {
+            let path = dir.join("input");
+            fs::write(&path, input).unwrap();
+            let args = [args.as_slice(), &[mode, "--force", "--no-backup", "--json"]].concat();
+            let preview =
+                contract_command(dir, &[args.as_slice(), &["--dry-run", "input"]].concat());
+            let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+            let file = &preview["files"][0];
+            assert_eq!(file["is_streaming"], mode == "--streaming", "{args:?}");
+            let changes: Vec<_> = file["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|change| {
+                    matches!(change["change_type"].as_str(), Some("added" | "modified"))
+                })
+                .map(|change| change["content"].as_str().unwrap())
+                .collect();
+            let expected_changes: Vec<_> =
+                text.into_iter().flat_map(|text| text.split('\n')).collect();
+            assert_eq!(changes, expected_changes, "{args:?}");
+            assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
+
+            contract_command(dir, &[args.as_slice(), &["input"]].concat());
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes(), "{args:?}");
+        }
+    }
 }
 
 #[test]

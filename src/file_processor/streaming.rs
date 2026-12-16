@@ -1,11 +1,14 @@
 use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
+use crate::batch_resources::{
+    ApplySpace, ClosedScratch, RewriteDirectory, ScratchBudget, ScratchFile,
+};
 use crate::cli::RegexFlavor;
 use crate::command::Command;
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
     RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
-    deleted_line, flatten_commands, original_line_text, output_line_text,
-    reports_replacement_source, source_line_content, write_record,
+    deleted_line, flatten_commands, original_line_text, output_line_text, source_line_content,
+    write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -22,74 +25,112 @@ enum RewriteDestination {
 
 /// A preview's source snapshot and the exact bytes selected for the rewrite.
 pub struct PreparedRewrite {
-    original: File,
-    rewritten: NamedTempFile,
+    original: ClosedScratch,
+    rewritten: ClosedScratch,
+    input_identity: path_policy::FileIdentity,
     destination: RewriteDestination,
+    // Keep the private directory alive until both paths have been removed.
+    _directory: std::sync::Arc<RewriteDirectory>,
 }
 
 impl PreparedRewrite {
+    #[allow(dead_code, reason = "library entry point")]
     pub fn from_bytes(path: &Path, before: &[u8], after: &[u8]) -> Result<Self> {
-        let parent = path.parent().unwrap_or(Path::new("."));
-        let mut original = tempfile::tempfile_in(parent)?;
+        let input = path_policy::open_input(path)?;
+        Self::from_snapshot(
+            path,
+            before,
+            after,
+            path_policy::FileIdentity::of(&input)?,
+            &ScratchBudget::default(),
+        )
+    }
+
+    pub(crate) fn from_snapshot(
+        path: &Path,
+        before: &[u8],
+        after: &[u8],
+        input_identity: path_policy::FileIdentity,
+        budget: &ScratchBudget,
+    ) -> Result<Self> {
+        let directory = budget.rewrite_directory(rewrite_parent(path))?;
+        let mut original = ScratchFile::new(directory.path(), budget)?;
         original.write_all(before)?;
-        let mut rewritten = NamedTempFile::new_in(parent)?;
+        let mut rewritten = ScratchFile::new(directory.path(), budget)?;
         rewritten.write_all(after)?;
         Ok(Self {
-            original,
-            rewritten,
+            original: original.seal()?,
+            rewritten: rewritten.seal()?,
+            input_identity,
             destination: RewriteDestination::InPlace,
+            _directory: directory,
         })
     }
 
     pub fn original_for_backup(&self) -> Result<File> {
-        let mut original = self.original.try_clone()?;
-        original.rewind()?;
-        Ok(original)
+        self.original.open()
     }
 
-    pub fn verify(&mut self, path: &Path) -> Result<()> {
-        self.original.rewind()?;
-        let mut original = BufReader::new(&self.original);
-        let mut current = BufReader::new(
-            path_policy::open_edit_target(path)
-                .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
+    fn verified_target(&self, path: &Path) -> Result<File> {
+        let mut original = BufReader::new(self.original.open()?);
+        let target = path_policy::open_edit_target(path)
+            .with_context(|| format!("Cannot recheck {} after preview", path.display()))?;
+        let mut current = BufReader::new(target);
+        anyhow::ensure!(
+            path_policy::FileIdentity::of(current.get_ref())? == self.input_identity
+                && same_bytes(&mut original, &mut current)?,
+            "{} changed after preview. Run sedx again.",
+            path.display()
         );
-        if !same_bytes(&mut original, &mut current)? {
-            anyhow::bail!("{} changed after preview. Run sedx again.", path.display());
-        }
+        let mut target = current.into_inner();
+        target.rewind()?;
+        Ok(target)
+    }
+
+    pub fn verify(&self, path: &Path) -> Result<()> {
+        self.verified_target(path)?;
+        self.rewritten.open()?;
         Ok(())
     }
 
-    pub fn verify_for_backup_commit(&mut self, path: &Path) -> Result<()> {
+    #[allow(dead_code, reason = "library entry point")]
+    pub fn verify_for_backup_commit(&self, path: &Path) -> Result<()> {
+        self.verify_batch_target(path, &mut ApplySpace::default())
+    }
+
+    pub(crate) fn verify_batch_target(&self, path: &Path, space: &mut ApplySpace) -> Result<()> {
         self.verify(path)?;
         if matches!(self.destination, RewriteDestination::InPlace) {
-            let parent = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let bytes = self.rewritten.as_file().metadata()?.len();
-            anyhow::ensure!(
-                fs2::available_space(parent)? >= bytes,
-                "Not enough temporary space to safely rewrite {} ({bytes} bytes). Free space and retry.",
-                path.display(),
-            );
+            space.check(rewrite_parent(path), path, self.rewritten.len())?;
         }
         Ok(())
     }
 
-    pub fn apply(mut self, path: &Path) -> Result<()> {
-        self.verify(path)?;
+    pub fn apply(self, path: &Path) -> Result<()> {
+        let mut target = self.verified_target(path)?;
         match self.destination {
-            RewriteDestination::Replace => persist_rewrite(self.rewritten, path),
+            RewriteDestination::Replace => {
+                let permissions = target.metadata()?.permissions();
+                // MoveFileEx cannot replace an open destination.
+                #[cfg(windows)]
+                drop(target);
+                self.rewritten.persist(permissions, path)
+            }
             RewriteDestination::InPlace => {
-                let mut rewritten = self.rewritten.reopen()?;
-                let mut destination = path_policy::open_output(path, false)?;
-                io::copy(&mut rewritten, &mut destination)
+                let mut rewritten = self.rewritten.open()?;
+                path_policy::truncate_output(&target, path)?;
+                io::copy(&mut rewritten, &mut target)
                     .with_context(|| format!("Failed to write file: {}", path.display()))?;
                 Ok(())
             }
         }
     }
+}
+
+fn rewrite_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 fn same_bytes(left: &mut impl BufRead, right: &mut impl BufRead) -> io::Result<bool> {
@@ -199,12 +240,11 @@ impl<W: Write> OutputWriter<W> {
 }
 
 fn record_selected_pattern(
-    spool: &mut Option<BufWriter<File>>,
+    spool: &mut Option<BufWriter<ScratchFile>>,
     writer: &mut OutputWriter<impl Write>,
     input: std::ops::Range<usize>,
     output_start: Option<usize>,
     replacement: Option<usize>,
-    report_replacement_source: bool,
 ) -> Result<()> {
     if let (Some(spool), Some(start), Some(end), Some(prefixes)) = (
         spool,
@@ -218,7 +258,6 @@ fn record_selected_pattern(
                 input,
                 output: start - 1..end - 1,
                 replacement: replacement.map(|line| line - 1),
-                report_replacement_source,
                 selection: Some(std::mem::take(prefixes)),
             },
         )?;
@@ -249,8 +288,9 @@ pub struct StreamProcessor {
     preserve_filename_only_input: bool,
     effects: FileEffects,
     preview_selection: bool,
-    pattern_edits: Option<BufWriter<File>>,
-    change_records: Option<BufWriter<File>>,
+    scratch: ScratchBudget,
+    pattern_edits: Option<BufWriter<ScratchFile>>,
+    change_records: Option<BufWriter<ScratchFile>>,
 }
 
 impl StreamProcessor {
@@ -273,6 +313,7 @@ impl StreamProcessor {
             preserve_filename_only_input: false,
             effects: FileEffects::default(),
             preview_selection: false,
+            scratch: ScratchBudget::default(),
             pattern_edits: None,
             change_records: None,
         }
@@ -388,21 +429,33 @@ impl StreamProcessor {
         mut on_change: impl FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
         let mut input = path_policy::open_input(path)?;
-        let parent = path.parent().unwrap_or(Path::new("."));
-        let mut original = tempfile::tempfile_in(parent)?;
+        let input_identity = path_policy::FileIdentity::of(&input)?;
+        let directory = self.scratch.rewrite_directory(rewrite_parent(path))?;
+        let mut original = ScratchFile::new(directory.path(), &self.scratch)?;
         io::copy(&mut input, &mut original)?;
+        drop(input);
         original.rewind()?;
-        let rewritten = NamedTempFile::new_in(parent)?;
+        let mut rewritten = ScratchFile::new(directory.path(), &self.scratch)?;
         let (diff, changed) =
-            self.compare_file_rewrite(path, &original, &rewritten, &mut on_change)?;
-        Ok((
-            diff,
-            changed.then_some(PreparedRewrite {
-                original,
-                rewritten,
+            self.compare_file_rewrite(path, &mut original, &mut rewritten, &mut on_change)?;
+        let prepared = if changed {
+            Some(PreparedRewrite {
+                original: original.seal()?,
+                rewritten: rewritten.seal()?,
+                input_identity,
                 destination: RewriteDestination::Replace,
-            }),
-        ))
+                _directory: directory,
+            })
+        } else {
+            None
+        };
+        Ok((diff, prepared))
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn with_scratch_budget(mut self, budget: ScratchBudget) -> Self {
+        self.scratch = budget;
+        self
     }
 
     #[allow(dead_code, reason = "only the CLI reports read-only selections")]
@@ -415,15 +468,15 @@ impl StreamProcessor {
         &mut self,
         path: &Path,
         input: impl io::Read + Seek,
-        rewritten: &NamedTempFile,
+        rewritten: &mut ScratchFile,
         on_change: &mut dyn FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
-        let writer = BufWriter::new(rewritten.as_file());
+        let writer = BufWriter::new(&mut *rewritten);
         let parent = path.parent().unwrap_or(Path::new("."));
-        let edits = BufWriter::new(tempfile::tempfile_in(parent)?);
+        let edits = BufWriter::new(ScratchFile::new(parent, &self.scratch)?);
         if !self.no_default_output {
-            self.change_records = Some(BufWriter::new(tempfile::tempfile_in(parent)?));
+            self.change_records = Some(BufWriter::new(ScratchFile::new(parent, &self.scratch)?));
         }
         self.pattern_edits = Some(edits);
         let result = self.process_stream(
@@ -439,7 +492,7 @@ impl StreamProcessor {
         if preserve_input && !self.effects.reports_selection(self.preview_selection)
             || self.preserve_filename_only_input
                 && !contains_input_read(&self.commands)
-                && rewritten.as_file().metadata()?.len() == 0
+                && rewritten.stream_position()? == 0
         {
             diff.changes.clear();
             return Ok((diff, false));
@@ -454,14 +507,15 @@ impl StreamProcessor {
         output.rewind()?;
         let mut edits = edits
             .expect("the preview owns its pattern edit spool")
-            .into_inner()?;
+            .into_inner()
+            .map_err(|error| error.into_error())?;
         edits.rewind()?;
         let edit_records =
             serde_json::Deserializer::from_reader(BufReader::new(edits)).into_iter::<PatternEdit>();
         // A byte-identical result can include arbitrarily many cancelling
         // edits. Only load change records after the comparison finds a write.
         if let Some(changes) = changes {
-            let mut change_file = changes.into_inner()?;
+            let mut change_file = changes.into_inner().map_err(|error| error.into_error())?;
             change_file.rewind()?;
             diff.changes = serde_json::Deserializer::from_reader(BufReader::new(change_file))
                 .into_iter::<LineChange>()
@@ -485,13 +539,12 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, bool)> {
         let input_file = path_policy::open_input(file_path)?;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
+        if let Some(on_change) = on_change {
+            let mut scratch = ScratchFile::new(parent_dir, &self.scratch)?;
+            return self.compare_file_rewrite(file_path, input_file, &mut scratch, on_change);
+        }
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
-
-        if let Some(on_change) = on_change {
-            return self.compare_file_rewrite(file_path, input_file, &temp_file, on_change);
-        }
-
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(temp_file.as_file());
         let source_name = file_path.to_string_lossy();
@@ -620,7 +673,6 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement = None;
             let mut replacement_position = None;
-            let mut report_replacement_source = false;
             let mut pattern_output_line = None;
 
             let mut next_index = 0;
@@ -699,13 +751,11 @@ impl StreamProcessor {
                     Command::Change { text, .. } => {
                         if selection == RangeMatch::End {
                             replacement_position = writer.next_line;
-                            report_replacement_source = reports_replacement_source(cmd);
                             let replacement_line = writer.report_line();
                             writer
                                 .emit(text, true)
                                 .context("Failed to write changed line")?;
-                            change_replacement = replacement_line
-                                .map(|line| (line, text, report_replacement_source));
+                            change_replacement = replacement_line.map(|line| (line, text));
                         }
                         skip_line = true;
                         break;
@@ -765,7 +815,6 @@ impl StreamProcessor {
                                     input_start..line_num,
                                     output_start,
                                     None,
-                                    false,
                                 )?;
                                 input_start = line_num;
                                 line_num += 1;
@@ -882,7 +931,7 @@ impl StreamProcessor {
                     Command::ClearPatternSpace { .. } => {
                         processed_line.clear();
                     }
-                    Command::Group { .. } => {}
+                    Command::Group { .. } | Command::EmptyInsertion { .. } => {}
                     _ => {
                         // Ignore other commands in streaming for now
                     }
@@ -916,7 +965,6 @@ impl StreamProcessor {
                             input: input_start - 1..line_num,
                             output: start - 1..end - 1,
                             replacement: replacement_position.map(|line| line - 1),
-                            report_replacement_source,
                             selection: None,
                         },
                     )?;
@@ -924,14 +972,13 @@ impl StreamProcessor {
                 if collect_changes {
                     self.flush_buffer_to_changes(&mut changes);
                     let originals = current_original_line.split('\n');
-                    if let Some((output_line, replacement, stepped)) = change_replacement {
+                    if let Some((output_line, replacement)) = change_replacement {
                         let new = replacement.split('\n');
                         if originals.clone().ne(new.clone()) || !original_bytes.ends_with('\n') {
                             let edit = PatternEdit {
                                 input: input_start - 1..line_num,
                                 output: output_line - 1..output_line - 1 + new.clone().count(),
                                 replacement: Some(output_line - 1),
-                                report_replacement_source: stepped,
                                 selection: None,
                             };
                             changes.extend(
@@ -988,7 +1035,6 @@ impl StreamProcessor {
                     input_start..line_num,
                     output_start,
                     replacement_position,
-                    report_replacement_source,
                 )?;
             }
             self.write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
@@ -1008,7 +1054,6 @@ impl StreamProcessor {
                             input: line_num..line_num,
                             output: output - 1..output - 1,
                             replacement: None,
-                            report_replacement_source: false,
                             selection: None,
                         },
                     )?;
@@ -1090,7 +1135,6 @@ impl StreamProcessor {
                 input: input_start..position.input_end,
                 output: output_start..output_start + new.len(),
                 replacement: None,
-                report_replacement_source: false,
                 selection: Some(vec![SelectedPrefix {
                     output_start,
                     sources,

@@ -672,7 +672,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4h;4g",
-    "sedx_script": "1i\\aa;1d;4h;4g",
+    "sedx_script": "1i\\aa\n1d;4h;4g",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -683,7 +683,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4h;4G;4s/\\n.*//",
-    "sedx_script": "1i\\aa;1d;4h;4G;4s/\\n.*//",
+    "sedx_script": "1i\\aa\n1d;4h;4G;4s/\\n.*//",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -694,7 +694,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4q",
-    "sedx_script": "1i\\aa;1d;4q",
+    "sedx_script": "1i\\aa\n1d;4q",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -705,7 +705,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4h;4x",
-    "sedx_script": "1i\\aa;1d;4h;4x",
+    "sedx_script": "1i\\aa\n1d;4h;4x",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -716,7 +716,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4s/Z/Y/",
-    "sedx_script": "1i\\aa;1d;4s/Z/Y/",
+    "sedx_script": "1i\\aa\n1d;4s/Z/Y/",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -727,7 +727,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4h;4H;4g;4s/\\n.*//",
-    "sedx_script": "1i\\aa;1d;4h;4H;4g;4s/\\n.*//",
+    "sedx_script": "1i\\aa\n1d;4h;4H;4g;4s/\\n.*//",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n"
   },
@@ -738,15 +738,10 @@
     "dialect": "BRE",
     "input": "aa\nbb\ncc\ndd\r\n",
     "gnu_script": "1i\\\naa\n1d\n4=",
-    "sedx_script": "1i\\aa;1d;4=",
+    "sedx_script": "1i\\aa\n1d;4=",
     "gnu": {"status": 0, "stdout": "aa\nbb\ncc\n4\ndd\r\n", "stderr": ""},
     "file": "aa\nbb\ncc\ndd\r\n",
-    "printed": ["4"],
-    "known": {
-      "stdin-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "stderr": ""},
-      "--streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "printed": []},
-      "--no-streaming-original": {"task": "8ed1c1a2-8f67-4c2a-af0e-51fd6a5a8f39", "status": 0, "stdout": "", "stderr": "", "file": "aa\n1d\n4=\naa\nbb\ncc\ndd\r\n", "printed": []}
-    }
+    "printed": ["4"]
   },
   {
     "id": "bre-parentheses",
@@ -976,7 +971,7 @@
     "dialect": "BRE",
     "input": "a\r\nb",
     "gnu_script": "1a\\\ninserted\n1N",
-    "sedx_script": "1a\\inserted;1N",
+    "sedx_script": "1a\\inserted\n1N",
     "gnu": {
       "status": 0,
       "stdout": "inserted\na\r\nb",
@@ -1019,7 +1014,7 @@
     "dialect": "BRE",
     "input": "a\r\nb",
     "gnu_script": "1a\\\ninserted\nQ",
-    "sedx_script": "1a\\inserted;Q",
+    "sedx_script": "1a\\inserted\nQ",
     "gnu": {
       "status": 0,
       "stdout": "",
@@ -1035,7 +1030,7 @@
     "dialect": "BRE",
     "input": "aa\nbb\n",
     "gnu_script": "1i\\\naa\n1d;2s/bb/BB/",
-    "sedx_script": "1i\\aa;1d;2s/bb/BB/",
+    "sedx_script": "1i\\aa\n1d;2s/bb/BB/",
     "gnu": {
       "status": 0,
       "stdout": "aa\nBB\n",
@@ -1050,7 +1045,7 @@
     "dialect": "ERE",
     "input": "aa\ndup\ndup\nend",
     "gnu_script": "1a\\\ndup\\\ndup\n1i\\\naa\n1d;2d;4s/end/END/",
-    "sedx_script": "1a\\dup\ndup;1i\\aa;1d;2d;4s/end/END/",
+    "sedx_script": "1a\\dup\\\ndup\n1i\\aa\n1d;2d;4s/end/END/",
     "gnu": {
       "status": 0,
       "stdout": "aa\ndup\ndup\ndup\nEND",
@@ -1065,7 +1060,7 @@
     "dialect": "BRE",
     "input": "aa\naa\naa\n",
     "gnu_script": "1a\\\naa\n1n;2d;3p",
-    "sedx_script": "1a\\aa;1n;2d;3p",
+    "sedx_script": "1a\\aa\n1n;2d;3p",
     "quiet": true,
     "gnu": {
       "status": 0,

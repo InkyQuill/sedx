@@ -355,7 +355,6 @@ pub(super) struct PatternEdit {
     pub input: std::ops::Range<usize>,
     pub output: std::ops::Range<usize>,
     pub replacement: Option<usize>,
-    pub report_replacement_source: bool,
     pub selection: Option<Vec<SelectedPrefix>>,
 }
 
@@ -365,7 +364,6 @@ impl PatternEdit {
             input: input..input,
             output,
             replacement: None,
-            report_replacement_source: false,
             selection: None,
         }
     }
@@ -416,15 +414,7 @@ impl PatternEdit {
                 None => ChangeType::Added,
             };
             changes.push(LineChange {
-                line_number: match source {
-                    Some(source)
-                        if self.report_replacement_source
-                            && self.replacement == Some(self.output.start + index) =>
-                    {
-                        self.input.start + source + 1
-                    }
-                    _ => self.output.start + index + 1,
-                },
+                line_number: self.output.start + index + 1,
                 old_content: previous
                     .filter(|_| change_type == ChangeType::Modified)
                     .map(&old_text),
@@ -454,11 +444,7 @@ impl PatternEdit {
             .map(|(index, content)| {
                 let replaced = self.replacement == Some(index);
                 LineChange {
-                    line_number: if replaced && self.report_replacement_source {
-                        self.input.start + 1
-                    } else {
-                        index + 1
-                    },
+                    line_number: index + 1,
                     change_type: if replaced {
                         ChangeType::Modified
                     } else {
@@ -476,13 +462,6 @@ impl PatternEdit {
                 .map(|(index, line)| deleted_line(index + 1, line)),
         )
     }
-}
-
-pub(super) fn reports_replacement_source(command: &Command) -> bool {
-    matches!(
-        command.address(),
-        CommandAddress::Range(Address::Step { .. }, _)
-    )
 }
 
 /// File-writing effects observed during execution, independent of stdout.

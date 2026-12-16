@@ -156,18 +156,24 @@ fn negated_step_change_previews_preserve_source_lines_and_final_lf() {
                     .stderr("");
                 let json: serde_json::Value =
                     serde_json::from_slice(&preview.get_output().stdout).unwrap();
+                let expected_modified: Vec<_> = modified
+                    .iter()
+                    .map(|&source| {
+                        let output = source - deleted.iter().filter(|&&line| line < source).count();
+                        (output, input.lines().nth(source - 1).unwrap())
+                    })
+                    .collect();
                 let mut found_modified = Vec::new();
                 let mut found_deleted = Vec::new();
                 for change in json["files"][0]["changes"].as_array().unwrap() {
                     let number = change["line_number"].as_u64().unwrap() as usize;
-                    let original = input.lines().nth(number - 1).unwrap();
                     match change["change_type"].as_str().unwrap() {
                         "modified" => {
-                            assert_eq!(change["old_content"], original, "{mode} {script}");
                             assert_eq!(change["content"], "X", "{mode} {script}");
-                            found_modified.push(number);
+                            found_modified.push((number, change["old_content"].as_str().unwrap()));
                         }
                         "deleted" => {
+                            let original = input.lines().nth(number - 1).unwrap();
                             assert_eq!(change["content"], original, "{mode} {script}");
                             found_deleted.push(number);
                         }
@@ -175,7 +181,7 @@ fn negated_step_change_previews_preserve_source_lines_and_final_lf() {
                         kind => panic!("unexpected {kind} in {mode} {script}"),
                     }
                 }
-                assert_eq!(found_modified, modified, "{mode} {script}");
+                assert_eq!(found_modified, expected_modified, "{mode} {script}");
                 assert_eq!(found_deleted, deleted, "{mode} {script}");
                 assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
 

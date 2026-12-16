@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the research driver and observe current CLI behavior on Linux scratch files."""
+"""Verify ordered batch preparation and rollback on Linux scratch files."""
 import argparse
 import json
 import os
@@ -13,6 +13,64 @@ import time
 SCRIPT = "s/old_name/new_name/g"
 BEFORE = [b"old_name old_name\n", b"keep\nold_name"]
 AFTER = [b"new_name new_name\n", b"keep\nnew_name"]
+
+
+def check_setgid_parents(root, cli, run, published_backups):
+    first_group = os.getegid()
+    second_group = next((gid for gid in os.getgroups() if gid != first_group), None)
+    if second_group is None and os.geteuid() == 0:
+        second_group = 1 if first_group == 0 else 0
+    if second_group is None:
+        print("SKIP setgid regression: account needs two groups")
+        return
+
+    groups = [first_group, second_group]
+    files = []
+    for name, group in zip(("group-a", "group-b"), groups, strict=True):
+        parent = root / name
+        parent.mkdir()
+        os.chown(parent, -1, group)
+        parent.chmod(0o2770)
+        files.append(parent / "input")
+
+    def fresh_inputs():
+        for path in files:
+            path.unlink(missing_ok=True)
+            path.write_bytes(b"x\n")
+            path.chmod(0o640)
+        expect(b"x\n")
+
+    def expect(data):
+        for path, group in zip(files, groups, strict=True):
+            metadata = path.stat()
+            assert (path.read_bytes(), metadata.st_mode & 0o7777, metadata.st_gid) == (
+                data, 0o640, group,
+            ), (path, metadata)
+
+    for order in (files, files[::-1]):
+        fresh_inputs()
+        script = "s/x/y/"
+        gnu = run("sed", "-i", script, *order)
+        assert (gnu.returncode, gnu.stdout, gnu.stderr) == (0, b"", b"")
+        expect(b"y\n")
+
+        for processor in ("--streaming", "--no-streaming"):
+            for options, reply in ((["-i"], b"y\n"), (["--no-backup", "--force"], None)):
+                fresh_inputs()
+                old_backups = published_backups()
+                result = run(cli, "-B", processor, "--json", *options, script, *order, reply=reply)
+                assert result.returncode == 0, result.stderr
+                assert [entry["path"] for entry in json.loads(result.stdout)["files"]] == list(map(str, order))
+                expect(b"y\n")
+                if reply is not None:
+                    manifest, = published_backups() - old_backups
+                    restored = run(cli, "rollback", manifest.parent.name)
+                    assert restored.returncode == 0, restored.stderr
+                    expect(b"x\n")
+                else:
+                    assert published_backups() == old_backups
+                assert not list(root.rglob(".sedx-rewrite-*"))
+    print(f"setgid parents ({first_group}/{second_group}): GNU sed, both processors/orders, backup/no backup and rollback")
 
 
 def check(target):
@@ -76,6 +134,8 @@ def check(target):
 
         assert b"GNU sed) 4.10" in run("sed", "--version").stdout
 
+        check_setgid_parents(root, cli, run, published_backups)
+
         for original, expected in zip(BEFORE, AFTER, strict=True):
             for dialect in ([], ["-E"]):
                 gnu = run("sed", *dialect, SCRIPT, reply=original)
@@ -138,10 +198,10 @@ def check(target):
             gnu = run("sed", "-s", SCRIPT, inputs[0], missing, inputs[1])
             assert (gnu.returncode, gnu.stdout) == (2, b"".join(AFTER)) and gnu.stderr
             sedx = run(*common, "--json", "--no-backup", "--force", SCRIPT, inputs[0], missing, inputs[1])
-            assert sedx.returncode == 0 and os.fsencode(missing) in sedx.stderr
+            assert sedx.returncode == 2 and os.fsencode(missing) in sedx.stderr
             assert paths(sedx.stdout) == list(map(str, inputs))
             expect(AFTER)
-            print(f"{processor}: missing middle operand GNU=2, SedX=0; both transform surviving files")
+            print(f"{processor}: missing middle operand GNU=2, SedX=2; both transform surviving files")
 
             put()
             invalid_script = "s/[z-a]/X/"
@@ -212,6 +272,25 @@ def check(target):
             assert code == 1 and b"Input file disappeared" in err and os.fsencode(inputs[1]) in err
             assert inputs[0].read_bytes() == BEFORE[0] and not inputs[1].exists()
             assert published_backups() == previous_backups
+            put()
+            replacement = root / "replacement"
+            replacement.write_bytes(BEFORE[1])
+            code, err = interactive(
+                common, inputs, b"y\n", before_reply=lambda: replacement.replace(inputs[1])
+            )
+            assert code == 1 and b"changed after preview" in err
+            expect(BEFORE)
+            assert published_backups() == previous_backups
+
+            put()
+            code, err = interactive(
+                common, inputs, b"y\n",
+                before_reply=lambda: next(root.glob(".sedx-rewrite-*/*")).unlink(),
+            )
+            assert code == 1 and b"Cannot reopen prepared data" in err
+            expect(BEFORE)
+            assert published_backups() == previous_backups
+            assert not list(root.rglob(".sedx-rewrite-*"))
             print(f"{processor}: JSON before prompt reply; decline, backup failure, changed and missing input")
 
         short = root / "isolated"
@@ -233,48 +312,136 @@ def check(target):
             expect(BEFORE)
         print("prototype: ordered JSON, exact edits and rollback, no writes on missing input (1/2/4/8)")
 
+        last = root / "last.rs"
+        last.write_bytes(BEFORE[0])
         if os.geteuid() != 0:
-            last = root / "last.rs"
-            last.write_bytes(BEFORE[0])
-            for processor, path in (("--streaming", inputs[1].parent), ("--no-streaming", inputs[1])):
-                put()
-                previous_backups = published_backups()
-                original_mode = path.stat().st_mode & 0o777
-                try:
-                    code, err = interactive(
-                        (cli, "-B", processor), [*inputs, last], b"y\n",
-                        before_reply=lambda: path.chmod(0o555 if path.is_dir() else 0o444),
-                    )
-                    assert code == 1 and b"Permission denied" in err and os.fsencode(inputs[1]) in err
-                    expect([AFTER[0], BEFORE[1]])
-                    assert last.read_bytes() == BEFORE[0]
-                finally:
-                    path.chmod(original_mode)
-                new_backups = published_backups() - previous_backups
-                assert len(new_backups) == 1
-                manifest = new_backups.pop()
-                assert run(cli, "rollback", manifest.parent.name).returncode == 0
-                expect(BEFORE)
+            put()
+            previous_backups = published_backups()
+            path = inputs[1].parent
+            original_mode = path.stat().st_mode & 0o777
+            try:
+                code, err = interactive(
+                    (cli, "-B", "--streaming"), [*inputs, last], b"y\n",
+                    before_reply=lambda: path.chmod(0o555),
+                )
+                assert code == 1 and b"Permission denied" in err
+                expect([AFTER[0], BEFORE[1]])
                 assert last.read_bytes() == BEFORE[0]
-                print(f"{processor}: second write fails, third untouched, rollback restores originals")
+            finally:
+                path.chmod(original_mode)
+            # Revoking write access to the parent can leave an empty scratch directory.
+            for scratch in path.glob(".sedx-rewrite-*"):
+                scratch.rmdir()
+            manifest, = published_backups() - previous_backups
+            assert os.fsencode(manifest.parent.name) in err
+            assert run(cli, "rollback", manifest.parent.name).returncode == 0
+            expect(BEFORE)
+            print("--streaming: second write fails, third untouched, rollback restores originals")
 
-        many = []
-        for index in range(40):
-            path = root / f"many-{index}"
-            path.write_bytes(BEFORE[0])
-            many.append(path)
+        put()
+        alias = root / "alias.rs"
+        alias.hardlink_to(inputs[0])
+        previous_backups = published_backups()
+        code, err = interactive(
+            (cli, "-B", "--no-streaming"), [inputs[0], alias, last], b"y\n",
+        )
+        assert code == 1 and b"changed after preview" in err and os.fsencode(alias) in err
+        assert inputs[0].read_bytes() == alias.read_bytes() == AFTER[0]
+        assert last.read_bytes() == BEFORE[0]
+        manifest, = published_backups() - previous_backups
+        assert os.fsencode(manifest.parent.name) in err
+        assert run(cli, "rollback", manifest.parent.name).returncode == 0
+        assert inputs[0].read_bytes() == alias.read_bytes() == BEFORE[0]
+        assert last.read_bytes() == BEFORE[0]
+        alias.unlink()
+        print("--no-streaming: second snapshot becomes stale, third untouched, rollback restores originals")
 
-        def low_fd_limit():
-            resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+        def fd_limit(limit):
+            def lower():
+                resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+            return lower
+
+        for count in (40, 1000):
+            directories = [root / f"batch-{count}-{i}" for i in range(40)]
+            for directory in directories:
+                directory.mkdir()
+            many = [directories[i % len(directories)] / f"many-{i}" for i in range(count)]
+            data = [b"old_name old_name\n" if count == 40 or i % 10 else b"old_name keep\n" * 2048
+                    for i in range(count)]
+            data[-1] = BEFORE[1]
+            if count == 1000:
+                data[1] = b"unchanged\n"
+
+            def expect_many(expected):
+                assert [path.read_bytes() for path in many] == expected
+
+            for path, contents in zip(many, data, strict=True):
+                path.write_bytes(contents)
+            transformed = [contents.replace(b"old_name", b"new_name") for contents in data]
+            gnu = run("sed", "-s", SCRIPT, *many)
+            assert (gnu.returncode, gnu.stdout, gnu.stderr) == (0, b"".join(transformed), b"")
+            for processor in ("--streaming", "--no-streaming"):
+                common = (cli, "-B", processor, "--json")
+                limit = dict(preexec_fn=fd_limit(64))
+                operands = [*many, f"{many[0].parent}/./{many[0].name}"]
+                preview = run(*common, "--dry-run", SCRIPT, *operands, **limit)
+                assert preview.returncode == 0 and not preview.stderr
+                assert paths(preview.stdout) == list(map(str, many))
+                expect_many(data)
+                previous_backups = published_backups()
+                result = run(*common, SCRIPT, *operands, **limit)
+                assert (result.returncode, result.stdout, result.stderr) == (0, preview.stdout, b"")
+                expect_many(transformed)
+                manifest, = published_backups() - previous_backups
+                restored = run(cli, "rollback", manifest.parent.name, **limit)
+                assert restored.returncode == 0, restored.stderr
+                expect_many(data)
+                assert not list(root.rglob(".sedx-rewrite-*"))
+                print(f"{processor}: RLIMIT_NOFILE=64, {count} files, preview/apply/rollback")
+
+        tiny_limit = run(cli, "-B", "--json", SCRIPT, *many[:1], preexec_fn=fd_limit(14))
+        assert tiny_limit.returncode == 1 and b"open descriptors" in tiny_limit.stderr
+        assert paths(tiny_limit.stdout) == []
+        assert many[0].read_bytes() == data[0]
 
         for processor in ("--streaming", "--no-streaming"):
-            result = run(cli, "-B", processor, SCRIPT, *many, preexec_fn=low_fd_limit)
-            assert result.returncode != 0 and b"Too many open files" in result.stderr
-            assert all(path.read_bytes() == BEFORE[0] for path in many)
-            print(f"{processor}: RLIMIT_NOFILE=64 rejects 40 changed files before writes")
+            common = (cli, "-B", processor, "--json", "-n")
+            selected = "s/old_name/new_name/gp"
+            result = run(*common, "--dry-run", selected, *many[:40], preexec_fn=fd_limit(64))
+            assert result.returncode == 0 and paths(result.stdout) == list(map(str, many[:40]))
+            assert not result.stderr
+
+
+def check_low_space(target):
+    """Run on a new 1 MiB scratch filesystem for each processor."""
+    with tempfile.TemporaryDirectory(prefix="sedx-batch-space-") as directory:
+        root = Path(directory)
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
+        inputs = [root / f"parent-{i}" / "input" for i in range(3)]
+        data = b"old_name" * 6144 + b"\n"
+        for path in inputs:
+            path.parent.mkdir()
+            path.write_bytes(data)
+        for processor in ("--streaming", "--no-streaming"):
+            common = [target / "sedx", "-B", processor, "--json"]
+            one = subprocess.run([*common, "--dry-run", SCRIPT, inputs[0]],
+                                 env=env, capture_output=True, timeout=15)
+            assert one.returncode == 0, one.stderr
+            result = subprocess.run([*common, SCRIPT, *inputs],
+                                    env=env, capture_output=True, timeout=15)
+            assert result.returncode == 1, (processor, result.stderr)
+            assert json.loads(result.stdout)["files"] == []
+            assert b"Insufficient temporary space" in result.stderr
+            assert b"bytes available" in result.stderr
+            assert all(path.read_bytes() == data for path in inputs)
+            assert not list(root.rglob(".sedx-rewrite-*"))
+            assert not list(root.rglob("operation.json"))
+            print(f"{processor}: cumulative scratch shortage leaves all inputs intact")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=Path("target/release"))
-    check(parser.parse_args().target.resolve())
+    parser.add_argument("--low-space-only", action="store_true")
+    args = parser.parse_args()
+    (check_low_space if args.low_space_only else check)(args.target.resolve())

@@ -41,6 +41,9 @@ pub enum Command {
     /// Append text after line (sed: 5a\text)
     Append { text: String, address: Address },
 
+    /// An append or insert whose text introducer reached the end of the script.
+    EmptyInsertion { address: Address },
+
     /// Change line (sed: 5c\text, 2,3c\text)
     Change {
         text: String,
@@ -187,7 +190,9 @@ impl Command {
             Self::Delete { range } | Self::Print { range } | Self::Change { range, .. } => {
                 Some(range)
             }
-            Self::Insert { address, .. } | Self::Append { address, .. } => {
+            Self::Insert { address, .. }
+            | Self::Append { address, .. }
+            | Self::EmptyInsertion { address } => {
                 return CommandAddress::from_field(address);
             }
             Self::Quit { address } | Self::QuitWithoutPrint { address } => {
