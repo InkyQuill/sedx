@@ -51,7 +51,7 @@ impl PreparedRewrite {
         self.original.rewind()?;
         let mut original = BufReader::new(&self.original);
         let mut current = BufReader::new(
-            path_policy::open_input(path)
+            path_policy::open_edit_target(path)
                 .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
         );
         if !same_bytes(&mut original, &mut current)? {
@@ -109,8 +109,7 @@ fn same_bytes(left: &mut impl BufRead, right: &mut impl BufRead) -> io::Result<b
 }
 
 fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
-    let metadata =
-        path_policy::validate_operand(path)?.context("Rewrite destination disappeared")?;
+    let metadata = path_policy::open_edit_target(path)?.metadata()?;
     file.as_file().set_permissions(metadata.permissions())?;
     file.persist(path)
         .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;

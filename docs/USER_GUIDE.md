@@ -40,7 +40,7 @@ sedx history
 sedx status
 ```
 
-Use `sedx backup show ID` to inspect a backup and `sedx backup restore ID` to restore it. Substitute the full ID from the list for `ID`. You can also use `sedx rollback ID`, or `sedx rollback` to restore the most recent backup. Restoring overwrites the backed-up inputs with their saved contents and removes the consumed backup after a successful restore.
+Use `sedx backup show ID` to inspect a backup and `sedx backup restore ID` to restore it. Substitute the full ID from the list for `ID`. You can also use `sedx rollback ID`, or `sedx rollback` to restore the most recent backup. Restoring overwrites the backed-up inputs with their saved contents and removes the consumed backup after a successful restore. Existing files must be readable and writable for SedX to replace them. If access is denied during restore or recovery, SedX stops and keeps the backup.
 
 SedX normally keeps up to **7 days**, **2 GB** (2,000,000,000 bytes), and **50 operations**. After a backed-up edit, it removes expired snapshots and then the oldest snapshots until the size and count fit. `sedx backup prune` runs the same policy immediately. To apply only a count or age filter, use `sedx backup prune --keep=10` or `sedx backup prune --keep-days=7`. Pruning deletes without prompting. Use `sedx backup remove ID` when you want to confirm the removal of one snapshot.
 

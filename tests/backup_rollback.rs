@@ -993,9 +993,20 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
     let original = ["foo A\n", "foo B\n"];
     for mode in ["--streaming", "--no-streaming"] {
         for format in ["zstd", "gzip", "raw"] {
-            for entry in ["rollback", "restore"] {
-                for permissions in [0o600, 0o200, 0o000] {
-                    for scenario in ["fresh", "resume", "write", "unlink", "legacy"] {
+            for entry in ["rollback", "restore", "prune", "maintenance"] {
+                for permissions in [0o600, 0o400, 0o200, 0o000] {
+                    for scenario in [
+                        "fresh",
+                        "fresh-independent",
+                        "resume",
+                        "write",
+                        "unlink",
+                        "legacy",
+                    ] {
+                        let fresh = scenario.starts_with("fresh");
+                        if fresh && !matches!(entry, "rollback" | "restore") {
+                            continue;
+                        }
                         let home = TempDir::new().unwrap();
                         let root = home.path().canonicalize().unwrap();
                         let paths = [
@@ -1044,46 +1055,45 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                             )
                             .unwrap();
                         }
-                        fs::remove_file(&paths[1]).unwrap();
-                        fs::hard_link(&paths[0], &paths[1]).unwrap();
+                        if scenario != "fresh-independent" {
+                            fs::remove_file(&paths[1]).unwrap();
+                            fs::hard_link(&paths[0], &paths[1]).unwrap();
+                        }
                         let extra = root.join("extra");
                         fs::hard_link(&paths[0], &extra).unwrap();
                         let set_mode = |path: &std::path::Path, permissions| {
                             fs::set_permissions(path, fs::Permissions::from_mode(permissions))
                                 .unwrap();
                         };
+                        for path in &paths {
+                            set_mode(path, 0o600);
+                        }
                         let writer = fs::OpenOptions::new().write(true).open(&extra).unwrap();
                         let modified = writer.metadata().unwrap().modified().unwrap();
-                        set_mode(&paths[0], permissions);
-                        let mut expected = original;
-                        if cfg!(not(target_os = "linux")) && permissions != 0o600 {
-                            // Without a descriptor that works on an unreadable
-                            // inode, fail before any change to the destinations.
-                            sedx_isolated(&root)
-                                .arg("rollback")
-                                .assert()
-                                .code(1)
-                                .stderr(predicate::str::contains("temporary owner read access"));
-                            assert!(archive.exists() && !store.join(".restore").exists());
-                            for path in &paths {
-                                assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, permissions);
-                                set_mode(path, 0o600);
-                                assert_eq!(fs::read(path).unwrap(), b"bar A\n");
+                        if permissions != 0o600 {
+                            set_mode(&paths[1], permissions);
+                            // An elevated test process may have access regardless of mode.
+                            if fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&paths[1])
+                                .is_ok()
+                            {
+                                continue;
                             }
-                            continue;
+                            if !fresh {
+                                set_mode(&paths[1], 0o600);
+                            }
                         }
-                        if scenario != "fresh" {
+                        let mut expected = original;
+                        if !fresh {
                             // Capture the same metadata as a ready journal and consume
                             // its first stage with the real atomic replacement.
                             let state = |path: &std::path::Path, contents: &str| {
                                 let m = fs::metadata(path).unwrap();
                                 let mut state = restore_file_state(path, contents.as_bytes());
-                                if permissions & 0o400 == 0 {
-                                    if scenario == "legacy" {
-                                        state["blake3"] = Value::Null;
-                                    } else {
-                                        state["borrowed_read"] = Value::Bool(true);
-                                    }
+                                if scenario == "legacy" && path == paths[1] {
+                                    state["blake3"] = Value::Null;
                                 }
                                 state["identity"] = serde_json::json!({
                                     "device": m.dev(), "inode": m.ino(), "size": m.len(),
@@ -1098,9 +1108,8 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                             let targets: Vec<_> = (0..2)
                                 .map(|i| {
                                     fs::write(&stages[i], original[i]).unwrap();
-                                    set_mode(&stages[i], permissions);
+                                    set_mode(&stages[i], 0o600);
                                     let mut after = state(&stages[i], original[i]);
-                                    after.as_object_mut().unwrap().remove("borrowed_read");
                                     after["blake3"] = blake3::hash(original[i].as_bytes())
                                         .to_hex()
                                         .to_string()
@@ -1122,6 +1131,9 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                                 fs::write(store.join(name), data.to_string()).unwrap();
                             }
                             fs::rename(&stages[0], &paths[0]).unwrap();
+                            if permissions != 0o600 {
+                                set_mode(&paths[1], permissions);
+                            }
                             if scenario == "write" {
                                 assert_eq!(writer.write_at(b"new A\n", 0).unwrap(), 6);
                                 writer.set_modified(modified).unwrap();
@@ -1130,7 +1142,7 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                                     modified
                                 );
                                 expected[1] = "new A\n";
-                            } else if scenario == "legacy" && permissions != 0o600 {
+                            } else if scenario == "legacy" {
                                 expected[1] = "bar A\n";
                             } else if scenario == "unlink" {
                                 fs::remove_file(&extra).unwrap();
@@ -1138,14 +1150,43 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                             }
                         }
                         let mut command = sedx_isolated(&root);
-                        if entry == "rollback" {
-                            command.arg("rollback");
-                        } else {
-                            command.args(["backup", "restore", &id]);
+                        match entry {
+                            "rollback" => {
+                                command.arg("rollback");
+                            }
+                            "restore" => {
+                                command.args(["backup", "restore", &id]);
+                            }
+                            "prune" => {
+                                command.args(["backup", "prune"]);
+                            }
+                            "maintenance" => {
+                                command
+                                    .args(["backup", "maintenance", "--backup-dir"])
+                                    .arg(&store)
+                                    .arg("--state-dir")
+                                    .arg(&root);
+                            }
+                            _ => unreachable!(),
                         }
-                        if matches!(scenario, "write" | "unlink")
-                            || (scenario == "legacy" && permissions != 0o600)
-                        {
+                        if permissions != 0o600 {
+                            command
+                                .assert()
+                                .code(1)
+                                .stderr(predicate::str::contains("Permission denied"));
+                            assert!(archive.exists());
+                            assert_eq!(store.join(".restore-ready").exists(), !fresh);
+                            if fresh || scenario == "resume" {
+                                expected[1] = if scenario == "fresh-independent" {
+                                    "bar B\n"
+                                } else {
+                                    "bar A\n"
+                                };
+                            }
+                            if fresh {
+                                expected[0] = "bar A\n";
+                            }
+                        } else if matches!(scenario, "write" | "unlink" | "legacy") {
                             command
                                 .assert()
                                 .code(1)
@@ -1172,8 +1213,16 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                                 .assert()
                                 .success();
                         }
-                        for (path, expected) in paths.iter().zip(expected) {
+                        for (index, path) in paths.iter().enumerate() {
+                            let permissions =
+                                if index == 0 && (!fresh || scenario == "fresh-independent") {
+                                    0o600
+                                } else {
+                                    permissions
+                                };
                             assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, permissions);
+                        }
+                        for (path, expected) in paths.iter().zip(expected) {
                             set_mode(path, 0o600);
                             assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
                         }
@@ -1198,7 +1247,7 @@ fn restore_keeps_staged_and_recreated_files_private() {
     for mode in ["--streaming", "--no-streaming"] {
         for format in ["zstd", "gzip", "raw"] {
             for entry in ["rollback", "restore"] {
-                for permissions in [Some(0o640), Some(0o200), Some(0o000), None] {
+                for permissions in [Some(0o640), None] {
                     let home = TempDir::new().unwrap();
                     let root = home.path().canonicalize().unwrap();
                     let file = write_file(&root, "input", &original);

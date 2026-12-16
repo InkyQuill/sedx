@@ -373,9 +373,6 @@ struct RestoreFileState {
     blake3: Option<String>,
     permissions: u32,
     #[cfg(unix)]
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    borrowed_read: bool,
-    #[cfg(unix)]
     #[serde(default)]
     identity: Option<RestoreFileIdentity>,
 }
@@ -404,8 +401,6 @@ impl RestoreFileState {
             blake3,
             permissions,
             #[cfg(unix)]
-            borrowed_read: false,
-            #[cfg(unix)]
             identity,
         }
     }
@@ -417,23 +412,12 @@ impl RestoreFileState {
     }
 
     fn read(path: &Path) -> Result<Self> {
-        match open_regular_file(path) {
-            Ok(file) => {
-                let digest = Self::digest(&file)?;
-                Ok(Self::from_metadata(&file.metadata()?, Some(digest)))
-            }
-            #[cfg(unix)]
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
-            {
-                // A writable parent can permit replacing an unreadable regular file.
-                let metadata = validate_file(path)?.context("Restore file disappeared")?;
-                Ok(Self::from_metadata(&metadata, None))
-            }
-            Err(error) => Err(error),
-        }
+        Self::read_open_file(&open_regular_file(path)?)
+    }
+
+    fn read_open_file(file: &fs::File) -> Result<Self> {
+        let digest = Self::digest(file)?;
+        Ok(Self::from_metadata(&file.metadata()?, Some(digest)))
     }
 
     fn inode_key(&self) -> Option<(u64, u64)> {
@@ -444,16 +428,12 @@ impl RestoreFileState {
     }
 
     fn matches(&self, expected: &Self, _renamed: bool, _unlinks: u64) -> bool {
-        if self.permissions != expected.permissions {
+        if self.permissions != expected.permissions
+            || self.blake3.is_none()
+            || self.blake3 != expected.blake3
+        {
             return false;
         }
-        let hashes_match = match (&self.blake3, &expected.blake3) {
-            (Some(actual), Some(expected)) if actual != expected => return false,
-            (Some(_), Some(_)) => true,
-            _ => false,
-        };
-        #[cfg(unix)]
-        let borrowed_read = expected.borrowed_read;
         #[cfg(unix)]
         if let (Some(actual), Some(expected)) = (&self.identity, &expected.identity) {
             let links_match = match expected.links {
@@ -461,21 +441,16 @@ impl RestoreFileState {
                 None => _unlinks == 0,
             };
             // Rename and unlink can update ctime. For an original inode, only
-            // account for unlinks proven by journaled replacements. A digest
-            // also covers ctime changes caused by borrowing read permission.
+            // account for unlinks proven by journaled replacements.
             return actual.device == expected.device
                 && actual.inode == expected.inode
                 && actual.size == expected.size
                 && actual.modified == expected.modified
                 && links_match
-                && if borrowed_read || _unlinks != 0 {
-                    hashes_match
-                } else {
-                    _renamed || actual.changed == expected.changed
-                };
+                && (_renamed || _unlinks != 0 || actual.changed == expected.changed);
         }
         // Older journals recorded only the content hash and permissions.
-        hashes_match
+        true
     }
 }
 
@@ -492,94 +467,11 @@ fn restore_state_matches(
     }
 }
 
-#[cfg(unix)]
-#[derive(Serialize, Deserialize)]
-struct RestoreReadPermission {
-    path: PathBuf,
-    inode: (u64, u64),
-    mode: u32,
-}
-
-#[cfg(unix)]
-impl RestoreReadPermission {
-    fn open(&self, store: &Path) -> Result<(fs::File, RestoreFileState)> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        validate_destination(&self.path, store)?;
-        #[cfg(target_os = "linux")]
-        let access = libc::O_PATH;
-        #[cfg(not(target_os = "linux"))]
-        let access = libc::O_RDONLY;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(access | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-            .with_context(|| format!(
-                "Cannot open {} safely for temporary owner read access. Give the owner read access and retry.",
-                self.path.display()
-            ))?;
-        let metadata = file.metadata()?;
-        let state = RestoreFileState::from_metadata(&metadata, None);
-        // SAFETY: geteuid has no arguments or preconditions.
-        let owner = metadata.uid() == unsafe { libc::geteuid() };
-        ensure!(
-            metadata.is_file() && owner && state.inode_key() == Some(self.inode),
-            "Rollback conflict: cannot verify owner and inode of {}",
-            self.path.display()
-        );
-        ensure!(
-            self.mode & !0o377 == 0,
-            "Cannot safely grant temporary owner read access to {}",
-            self.path.display()
-        );
-        Ok((file, state))
-    }
-
-    fn open_for_read(_handle: &fs::File, _path: &Path) -> Result<fs::File> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            Ok(fs::File::open(format!(
-                "/proc/self/fd/{}",
-                _handle.as_raw_fd()
-            ))?)
-        }
-        #[cfg(not(target_os = "linux"))]
-        open_regular_file(_path)
-    }
-
-    fn set_mode(file: &fs::File, mode: u32) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(mode);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // O_PATH pins the inode even if its directory entry is replaced.
-            let descriptor = format!("/proc/self/fd/{}", file.as_raw_fd());
-            fs::set_permissions(descriptor, permissions)
-        }
-        #[cfg(not(target_os = "linux"))]
-        file.set_permissions(permissions)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct RestoreTarget {
     destination: PathBuf,
     before: Option<RestoreFileState>,
     after: RestoreFileState,
-}
-
-#[cfg(unix)]
-fn restore_inode_counts(targets: &[RestoreTarget]) -> HashMap<(u64, u64), usize> {
-    let mut counts = HashMap::new();
-    for key in targets
-        .iter()
-        .filter_map(|target| target.before.as_ref()?.inode_key())
-    {
-        *counts.entry(key).or_insert(0) += 1;
-    }
-    counts
 }
 
 #[derive(Serialize, Deserialize)]
@@ -594,9 +486,16 @@ impl RestoreEntry {
             .with_file_name(format!(".sedx-restore-{token}-{index}"))
     }
 
-    fn destination_state(&self, store: &Path) -> Result<Option<RestoreFileState>> {
+    fn destination_state(&self, store: &Path, pending: bool) -> Result<Option<RestoreFileState>> {
         validate_destination(&self.destination, store)?
-            .map(|_| RestoreFileState::read(&self.destination))
+            .map(|_| {
+                let file = if pending {
+                    crate::path_policy::open_edit_target(&self.destination)?
+                } else {
+                    open_regular_file(&self.destination)?
+                };
+                RestoreFileState::read_open_file(&file)
+            })
             .transpose()
     }
 
@@ -627,7 +526,7 @@ impl RestoreEntry {
     }
 
     fn stage(&self, path: &Path, store: &Path) -> Result<RestoreTarget> {
-        let before = self.destination_state(store)?;
+        let before = self.destination_state(store, true)?;
         let metadata = validate_destination(&self.destination, store)?;
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
@@ -992,6 +891,12 @@ impl BackupManager {
 
     fn lock(&self) -> Result<(fs::File, Option<String>)> {
         let lock = self.acquire_lock()?;
+        #[cfg(unix)]
+        ensure!(
+            validate_file(&self.backups_dir.join(RESTORE_READ_RECORD))?.is_none(),
+            "Backup store contains an interrupted permission change from an older SedX build. Manual recovery required: {}",
+            self.backups_dir.join(RESTORE_READ_RECORD).display()
+        );
         for entry in fs::read_dir(&self.backups_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1021,9 +926,6 @@ impl BackupManager {
         }
         let journal: RestoreJournal = serde_json::from_reader(open_regular_file(&path)?)?;
         validate_backup_id(&journal.id)?;
-        // Revoke temporary access even when the snapshot cannot be validated.
-        #[cfg(unix)]
-        self.recover_restore_read()?;
         let consumed = self.backups_dir.join(".restored");
         if consumed.try_exists()? {
             validate_directory(&consumed)?;
@@ -1123,158 +1025,6 @@ impl BackupManager {
         sync_directory(&self.backups_dir)
     }
 
-    #[cfg(unix)]
-    fn clear_restore_read(&self) -> Result<()> {
-        fs::remove_file(self.backups_dir.join(RESTORE_READ_RECORD))?;
-        sync_directory(&self.backups_dir)
-    }
-
-    #[cfg(unix)]
-    fn recover_restore_read(&self) -> Result<()> {
-        let path = self.backups_dir.join(RESTORE_READ_RECORD);
-        if validate_file(&path)?.is_none() {
-            return Ok(());
-        }
-        let record: RestoreReadPermission = serde_json::from_reader(open_regular_file(&path)?)?;
-        let (handle, state) = record.open(&self.backups_dir)?;
-        if state.permissions != record.mode {
-            let file = RestoreReadPermission::open_for_read(&handle, &record.path)?;
-            let current = RestoreFileState::from_metadata(&file.metadata()?, None);
-            ensure!(
-                current == state && current.permissions == record.mode | 0o400,
-                "Rollback conflict: permissions changed on {}",
-                record.path.display()
-            );
-            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(record.mode))?;
-            file.sync_all()?;
-        }
-        self.clear_restore_read()
-    }
-
-    #[cfg(unix)]
-    fn read_restore_digest(
-        &self,
-        path: &Path,
-        expected: &RestoreFileState,
-    ) -> Result<RestoreFileState> {
-        let record = RestoreReadPermission {
-            path: path.into(),
-            inode: expected.inode_key().context("Restore inode missing")?,
-            mode: expected.permissions,
-        };
-        let (handle, mut state) = record.open(&self.backups_dir)?;
-        ensure!(
-            &state == expected,
-            "Rollback conflict: {} changed",
-            path.display()
-        );
-
-        self.write_restore_record(RESTORE_READ_RECORD, &record)?;
-        if let Err(error) = RestoreReadPermission::set_mode(&handle, record.mode | 0o400) {
-            self.clear_restore_read()?;
-            return Err(error)
-                .with_context(|| format!("Cannot grant owner read access to {}", path.display()));
-        }
-        let file = RestoreReadPermission::open_for_read(&handle, path);
-        let temporary = RestoreFileState::from_metadata(&handle.metadata()?, None);
-        ensure!(
-            temporary.permissions == record.mode | 0o400,
-            "Rollback conflict: permissions changed on {}",
-            path.display()
-        );
-        RestoreReadPermission::set_mode(&handle, record.mode)?;
-        let file = match file {
-            Ok(file) => file,
-            Err(error) => {
-                self.clear_restore_read()?;
-                return Err(error).with_context(|| format!("Cannot read {}", path.display()));
-            }
-        };
-        let observed = RestoreFileState::from_metadata(&file.metadata()?, None);
-        ensure!(
-            observed.inode_key() == Some(record.inode) && observed.permissions == record.mode,
-            "Rollback conflict: {} changed while granting read access",
-            path.display()
-        );
-        file.sync_all()?;
-        self.clear_restore_read()?;
-        ensure!(
-            observed
-                .identity
-                .as_ref()
-                .zip(state.identity.as_ref())
-                .is_some_and(|(observed, initial)| {
-                    observed.size == initial.size
-                        && observed.modified == initial.modified
-                        && observed.links == initial.links
-                }),
-            "Rollback conflict: {} changed before reading",
-            path.display()
-        );
-        state.blake3 = Some(RestoreFileState::digest(&file)?);
-        ensure!(
-            RestoreFileState::from_metadata(&file.metadata()?, None) == observed,
-            "Rollback conflict: {} changed while reading",
-            path.display()
-        );
-        state.borrowed_read = true;
-        Ok(state)
-    }
-
-    fn restore_destination_state(
-        &self,
-        entry: &RestoreEntry,
-        _expected: Option<&RestoreFileState>,
-    ) -> Result<Option<RestoreFileState>> {
-        let state = entry.destination_state(&self.backups_dir)?;
-        #[cfg(unix)]
-        if let Some(state) = state.as_ref().filter(|state| {
-            state.blake3.is_none()
-                && _expected.is_some_and(|expected| {
-                    expected.borrowed_read
-                        && expected.permissions == state.permissions
-                        && expected.inode_key() == state.inode_key()
-                })
-        }) {
-            return self
-                .read_restore_digest(&entry.destination, state)
-                .map(Some);
-        }
-        Ok(state)
-    }
-
-    #[cfg(unix)]
-    fn hash_unreadable_restore_groups(&self, targets: &mut [RestoreTarget]) -> Result<()> {
-        let counts = restore_inode_counts(targets);
-        let mut verified = HashMap::new();
-        for target in targets {
-            let Some(before) = &mut target.before else {
-                continue;
-            };
-            let Some(key) = before.inode_key() else {
-                continue;
-            };
-            if before.blake3.is_none() && counts[&key] > 1 {
-                // Both paths held the same inode when staged. Read it once,
-                // since temporarily changing its mode also changes ctime.
-                if let Some((initial, digest)) = verified.get(&key) {
-                    ensure!(
-                        before == initial,
-                        "Rollback conflict: {} changed during preparation",
-                        target.destination.display()
-                    );
-                    before.blake3 = Some(String::clone(digest));
-                    before.borrowed_read = true;
-                } else {
-                    let state = self.read_restore_digest(&target.destination, before)?;
-                    let digest = state.blake3.clone().context("Missing restore digest")?;
-                    verified.insert(key, (std::mem::replace(before, state), digest));
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn restore_inner(&self, id: &str) -> Result<()> {
         let entries = self.restore_entries(id)?;
         let journal = RestoreJournal {
@@ -1296,16 +1046,9 @@ impl BackupManager {
                     })
             })
             .collect::<Result<Vec<_>>>();
-        #[cfg(unix)]
-        let targets = targets.and_then(|mut targets| {
-            self.hash_unreadable_restore_groups(&mut targets)?;
-            Ok(targets)
-        });
         let targets = match targets {
             Ok(targets) => targets,
             Err(error) => {
-                #[cfg(unix)]
-                self.recover_restore_read()?;
                 self.clean_restore_stages(&journal, &entries)?;
                 self.clear_restore_journal()?;
                 return Err(error);
@@ -1353,7 +1096,7 @@ impl BackupManager {
             } else {
                 ensure!(
                     restore_state_matches(
-                        entry.destination_state(store)?.as_ref(),
+                        entry.destination_state(store, false)?.as_ref(),
                         Some(&target.after),
                         true,
                         0,
@@ -1370,27 +1113,13 @@ impl BackupManager {
             targets.push((entry, target, stage));
         }
 
-        #[cfg(unix)]
-        let counts = restore_inode_counts(&ready.targets);
         for (entry, target, stage) in &targets {
             let destination = &entry.destination;
             if stage.is_some() {
                 let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
-                #[cfg(unix)]
-                ensure!(
-                    !key.is_some_and(|key| counts[&key] > 1
-                        && target
-                            .before
-                            .as_ref()
-                            .is_some_and(|state| state.blake3.is_none())),
-                    "Rollback conflict: no checksum for linked destination {}. Backup {} retained.",
-                    destination.display(),
-                    journal.id
-                );
                 ensure!(
                     restore_state_matches(
-                        self.restore_destination_state(entry, target.before.as_ref())?
-                            .as_ref(),
+                        entry.destination_state(store, true)?.as_ref(),
                         target.before.as_ref(),
                         false,
                         key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
@@ -1426,8 +1155,7 @@ impl BackupManager {
             let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
             ensure!(
                 restore_state_matches(
-                    self.restore_destination_state(entry, target.before.as_ref())?
-                        .as_ref(),
+                    entry.destination_state(store, true)?.as_ref(),
                     target.before.as_ref(),
                     false,
                     key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
@@ -1825,146 +1553,30 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn interrupted_preparation_revokes_temporary_read_permission_even_with_invalid_archive() {
-        use std::os::unix::fs::PermissionsExt;
-
-        for (mode, fault) in [0o000, 0o200]
-            .into_iter()
-            .flat_map(|mode| [None, Some("payload"), Some("metadata")].map(|fault| (mode, fault)))
-        {
-            let (mut manager, temp) = create_test_manager();
-            let a = create_test_file(temp.path(), "a", "first");
-            let b = create_test_file(temp.path(), "b", "second");
-            let id = manager.create_backup("", &[a.clone(), b.clone()]).unwrap();
-            fs::remove_file(&b).unwrap();
-            fs::hard_link(&a, &b).unwrap();
-            let journal = RestoreJournal {
-                id: id.clone(),
-                token: Uuid::new_v4(),
-            };
-            let metadata = fs::metadata(&a).unwrap();
-            let record = RestoreReadPermission {
-                path: a.clone(),
-                inode: RestoreFileState::from_metadata(&metadata, None)
-                    .inode_key()
-                    .unwrap(),
-                mode,
-            };
-            manager.write_restore_record(".restore", &journal).unwrap();
-            manager
-                .write_restore_record(RESTORE_READ_RECORD, &record)
-                .unwrap();
-            fs::set_permissions(&a, fs::Permissions::from_mode(mode | 0o400)).unwrap();
-
-            let archive = manager.backups_dir().join(&id);
-            let damaged = fault.map(|fault| {
-                let path = if fault == "payload" {
-                    archive.join(entry_name(1, ZSTD_FORMAT))
-                } else {
-                    archive.join("operation.json")
-                };
-                let original = fs::read(&path).unwrap();
-                if fault == "payload" {
-                    fs::remove_file(&path).unwrap();
-                } else {
-                    fs::write(&path, b"{").unwrap();
-                }
-                (path, original)
-            });
-            let result = manager.lock();
-            if damaged.is_some() {
-                assert!(result.is_err());
-                assert!(manager.backups_dir().join(".restore").exists());
-            } else {
-                assert!(result.as_ref().unwrap().1.is_none());
-                assert!(!manager.backups_dir().join(".restore").exists());
-            }
-            drop(result);
-            assert!(archive.exists());
-            assert!(!manager.backups_dir().join(RESTORE_READ_RECORD).exists());
-            for path in [&a, &b] {
-                assert_eq!(
-                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                    mode
-                );
-            }
-            fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
-            assert_eq!(fs::read(&b).unwrap(), b"first");
-            if let Some((path, original)) = damaged {
-                fs::write(path, original).unwrap();
-                manager.restore_backup(&id).unwrap();
-                assert_eq!(fs::read(&a).unwrap(), b"first");
-                assert_eq!(fs::read(&b).unwrap(), b"second");
-                assert!(!archive.exists());
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
-    fn interrupted_restore_checks_unreadable_targets_by_identity() {
+    fn legacy_permission_record_stops_recovery_without_changing_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        for change in [None, Some(0), Some(1)] {
-            let (mut manager, temp) = create_test_manager();
-            let paths = [
-                create_test_file(temp.path(), "a", "original A"),
-                create_test_file(temp.path(), "b", "original B"),
-            ];
-            let id = manager.create_backup("", &paths).unwrap();
-            for path in &paths {
-                fs::write(path, "previous").unwrap();
-                fs::set_permissions(path, fs::Permissions::from_mode(0o200)).unwrap();
-            }
+        let (mut manager, temp) = create_test_manager();
+        let path = create_test_file(temp.path(), "a", "original");
+        let id = manager
+            .create_backup("", std::slice::from_ref(&path))
+            .unwrap();
+        fs::write(&path, "edited").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let archive = manager.backups_dir().join(&id);
+        let marker = manager.backups_dir().join(RESTORE_READ_RECORD);
+        fs::write(&marker, b"{}").unwrap();
 
-            let journal = RestoreJournal {
-                id: id.clone(),
-                token: Uuid::new_v4(),
-            };
-            let entries = manager.restore_entries(&id).unwrap();
-            let mut ready = ReadyRestore {
-                token: journal.token,
-                targets: Vec::new(),
-            };
-            for (index, entry) in entries.iter().enumerate() {
-                let stage = entry.staged_path(journal.token, index);
-                ready
-                    .targets
-                    .push(entry.stage(&stage, manager.backups_dir()).unwrap());
-            }
-            manager.write_restore_record(".restore", &journal).unwrap();
-            manager
-                .write_restore_record(".restore-ready", &ready)
-                .unwrap();
-            fs::rename(entries[0].staged_path(journal.token, 0), &paths[0]).unwrap();
-
-            let mut expected = ["original A", "original B"];
-            if let Some(index) = change {
-                // Swap in a different inode with the original permissions and length.
-                let replacement_bytes = if index == 0 { "new bytes!" } else { "external" };
-                let replacement = create_test_file(temp.path(), "external", replacement_bytes);
-                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o200)).unwrap();
-                fs::rename(replacement, &paths[index]).unwrap();
-                let error = manager.restore_latest().unwrap_err();
-                assert!(error.to_string().contains("Rollback conflict"), "{error:#}");
-                assert!(manager.backups_dir().join(&id).exists());
-                expected[1] = "previous";
-                expected[index] = replacement_bytes;
-            } else {
-                assert_eq!(manager.restore_latest().unwrap(), id);
-                assert!(!manager.backups_dir().join(&id).exists());
-            }
-            for (path, expected) in paths.iter().zip(expected) {
-                assert_eq!(
-                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                    0o200
-                );
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-                assert_eq!(fs::read_to_string(path).unwrap(), expected);
-            }
-        }
+        let error = manager.restore_backup(&id).unwrap_err();
+        assert!(error.to_string().contains("Manual recovery required"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        assert!(archive.exists() && marker.exists());
     }
 
     #[test]

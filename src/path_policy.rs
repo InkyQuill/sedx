@@ -133,6 +133,15 @@ pub(crate) fn open_input(path: &Path) -> Result<File> {
     open_checked(path, OpenOptions::new().read(true))
 }
 
+pub(crate) fn open_edit_target(path: &Path) -> Result<File> {
+    ensure!(
+        validate_operand(path)?.is_some(),
+        "File not found: {}",
+        path.display()
+    );
+    open_checked(path, OpenOptions::new().read(true).write(true))
+}
+
 pub(crate) fn open_read_line_source(path: &Path) -> Result<Option<File>> {
     if read_line_source_or_absent(validate_operand(path))?.is_none() {
         return Ok(None);

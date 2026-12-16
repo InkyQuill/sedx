@@ -71,3 +71,46 @@ fn streaming_edit_preserves_unix_mode() {
     assert_eq!(mode, 0o755, "expected mode 0o755, got {:o}", mode);
     assert_eq!(read_file(&file), "bar\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn edit_rejects_denied_access_on_second_input_before_rewriting_either() {
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    for processor in ["--streaming", "--no-streaming"] {
+        for backup in [true, false] {
+            for mode in [0o400, 0o200, 0o000] {
+                let home = tempfile::TempDir::new().unwrap();
+                let first = home.path().join("first");
+                let second = home.path().join("second");
+                fs::write(&first, b"foo A\n").unwrap();
+                fs::write(&second, b"foo B\n").unwrap();
+                fs::set_permissions(&second, Permissions::from_mode(mode)).unwrap();
+                if OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&second)
+                    .is_ok()
+                {
+                    continue;
+                }
+
+                let mut command = sedx_isolated(home.path());
+                command.args([processor, "-B", "s/foo/bar/"]);
+                if !backup {
+                    command.args(["--no-backup", "--force"]);
+                }
+                command.args([&first, &second]).assert().code(1);
+                assert_eq!(fs::read(&first).unwrap(), b"foo A\n");
+                assert_eq!(
+                    fs::metadata(&second).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+                fs::set_permissions(&second, Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(fs::read(&second).unwrap(), b"foo B\n");
+                assert!(!home.path().join(".sedx/backups").exists());
+            }
+        }
+    }
+}
