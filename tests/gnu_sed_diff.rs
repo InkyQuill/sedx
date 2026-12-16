@@ -1361,6 +1361,108 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
 }
 
 #[test]
+fn quiet_append_order_matches_gnu_sed_in_output_and_reports() {
+    let input = b"aa\nbb\ncc\n";
+    let gnu = std::env::var_os("SEDX_REQUIRE_GNU_SED")
+        .map(|_| std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into()));
+
+    // Recorded with GNU sed 4.10 in LC_ALL=C.
+    for (script, expected, printed, added) in [
+        (
+            "1a\\M\n1N\np",
+            "M\naa\nbb\ncc\n",
+            &["aa\nbb", "cc"][..],
+            &[(1, "M")][..],
+        ),
+        (
+            "1a\\M\n1a\\W\n1N\np",
+            "M\nW\naa\nbb\ncc\n",
+            &["aa\nbb", "cc"],
+            &[(1, "M"), (2, "W")],
+        ),
+        ("1a\\M\n1n\np", "M\nbb\ncc\n", &["bb", "cc"], &[(1, "M")]),
+        (
+            "1i\\M\n1N\np",
+            "M\naa\nbb\ncc\n",
+            &["aa\nbb", "cc"],
+            &[(1, "M")],
+        ),
+        (
+            "1a\\M\np\n1N\np",
+            "aa\nM\naa\nbb\ncc\ncc\n",
+            &["aa", "aa\nbb", "cc", "cc"],
+            &[(2, "M"), (3, "aa"), (6, "cc")],
+        ),
+    ] {
+        let expected_rows: Vec<_> = added
+            .iter()
+            .map(|(line, content)| format!("L{line}: + {content}"))
+            .collect();
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            let dir = tempdir().unwrap();
+            let dir = dir.path();
+            let args = [dialect.sedx_flag(), "-n", "-e", script];
+            let case = format!("{dialect:?} {script:?}");
+            if let Some(program) = &gnu {
+                let mut command = Command::new(program);
+                command.args(dialect.gnu_flag()).args(["-n", "-e", script]);
+                let output = run(&mut command, dir, "C", input).unwrap();
+                assert_eq!(output.status.code(), Some(0), "GNU sed {case}");
+                assert!(output.stderr.is_empty(), "GNU sed {case}: {output:?}");
+                assert_eq!(output.stdout, expected.as_bytes(), "GNU sed {case}");
+            }
+            let stdin = contract_command_with_input(dir, &args, input);
+            assert_eq!(stdin.stdout, expected.as_bytes(), "stdin {case}");
+
+            for mode in ["--streaming", "--no-streaming"] {
+                for name in ["preview-json", "preview-text", "apply"] {
+                    fs::write(dir.join(name), input).unwrap();
+                }
+                let command = |suffix: &[&str]| {
+                    contract_command(dir, &[args.as_slice(), &[mode], suffix].concat()).stdout
+                };
+                for flags in [
+                    &["--dry-run", "--json", "preview-json"][..],
+                    &["--force", "--no-backup", "--json", "apply"][..],
+                ] {
+                    let report: Value = serde_json::from_slice(&command(flags)).unwrap();
+                    let file = &report["files"][0];
+                    assert_eq!(file["is_streaming"], mode == "--streaming", "{mode} {case}");
+                    assert_eq!(file["printed_lines"], json!(printed), "{mode} {case}");
+                    let actual: Vec<_> = file["changes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|change| change["change_type"] == "added")
+                        .map(|change| {
+                            (
+                                change["line_number"].as_u64().unwrap(),
+                                change["content"].as_str().unwrap(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(actual, added, "{mode} {case} {flags:?}");
+                }
+                let text = String::from_utf8(command(&["--dry-run", "preview-text"])).unwrap();
+                let rows: Vec<_> = text
+                    .lines()
+                    .filter(|line| line.starts_with('L') && line.contains(": + "))
+                    .collect();
+                assert_eq!(rows, expected_rows, "{mode} {case}");
+                for name in ["preview-json", "preview-text"] {
+                    assert_eq!(fs::read(dir.join(name)).unwrap(), input, "{mode} {case}");
+                }
+                assert_eq!(
+                    fs::read(dir.join("apply")).unwrap(),
+                    expected.as_bytes(),
+                    "{mode} {case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn deferred_append_reports_physical_output_in_emission_order() {
     // GNU sed 4.10, LC_ALL=C: LF ends the append text before the next command.
     let input = "a\r\nb\nc";
