@@ -199,8 +199,12 @@ pub(super) fn parse_substitution_at(
                 bail!("delimiter character is not a single-byte character");
             }
             return Ok(Command::Substitution {
-                pattern: super::unquote_field(pattern, delimiter, true),
-                replacement: super::unquote_field(replacement, delimiter, false),
+                pattern: super::unquote_field(pattern, delimiter, super::FieldKind::Pattern),
+                replacement: super::unquote_field(
+                    replacement,
+                    delimiter,
+                    super::FieldKind::Replacement,
+                ),
                 flags,
                 range: parse_range(address, sed)?,
             });

@@ -22,7 +22,14 @@ pub(crate) fn bytes(text: &str) -> Vec<u8> {
     text.chars().map(|ch| ch as u8).collect()
 }
 
-fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextKind {
+    Pattern,
+    Replacement,
+    Literal,
+}
+
+pub(crate) fn normalize(source: &str, kind: TextKind) -> Result<Vec<u8>> {
     let mut input = source.bytes().peekable();
     let mut out = Vec::with_capacity(source.len());
     while let Some(ch) = input.next() {
@@ -30,11 +37,11 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
             out.push(ch);
             continue;
         }
-        let Some(kind) = input.next() else {
+        let Some(escape) = input.next() else {
             out.push(ch);
             break;
         };
-        let byte = match kind {
+        let byte = match escape {
             b'a' => 7,
             b'f' => 12,
             b'n' | b'\n' => b'\n',
@@ -51,9 +58,10 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
                 }
                 control.to_ascii_uppercase() ^ 64
             }
+            b'c' if kind == TextKind::Literal => continue,
             b'c' => b'\\',
             b'x' | b'd' | b'o' => {
-                let base = match kind {
+                let base = match escape {
                     b'x' => 16,
                     b'o' => 8,
                     _ => 10,
@@ -67,15 +75,17 @@ fn normalize(source: &str, replacement: bool) -> Result<Vec<u8>> {
                     input.next();
                     value = Some(value.unwrap_or(0) * base + digit);
                 }
-                let byte = value.map_or(kind, |n| n as u8);
-                if replacement && matches!(byte, b'&' | b'\\') {
+                let byte = value.map_or(escape, |n| n as u8);
+                if kind == TextKind::Replacement && matches!(byte, b'&' | b'\\') {
                     out.push(b'\\');
                 }
                 byte
             }
             _ => {
-                out.push(b'\\');
-                kind
+                if kind != TextKind::Literal {
+                    out.push(b'\\');
+                }
+                escape
             }
         };
         out.push(byte);
@@ -161,7 +171,7 @@ impl Key {
 impl State {
     fn compile(&mut self, key: &Key, extended: bool) -> Result<&Compiled> {
         if !self.patterns.contains_key(key) {
-            let pattern = normalize(&key.source, false)?;
+            let pattern = normalize(&key.source, TextKind::Pattern)?;
             let regex = Backend::new(&pattern, extended, key.insensitive, key.multiline)?;
             self.patterns.insert(
                 key.clone(),
@@ -178,7 +188,8 @@ impl State {
         if let Some(compiled) = self.replacements.get(text) {
             return Ok(compiled.clone());
         }
-        let compiled = std::sync::Arc::new(Replacement::parse(&normalize(text, true)?));
+        let compiled =
+            std::sync::Arc::new(Replacement::parse(&normalize(text, TextKind::Replacement)?));
         self.replacements.insert(text.to_owned(), compiled.clone());
         Ok(compiled)
     }
@@ -346,7 +357,7 @@ impl Engine {
     }
 }
 
-fn stored_len(input: &[u8]) -> usize {
+pub(super) fn stored_len(input: &[u8]) -> usize {
     input.len() + input.iter().filter(|b| !b.is_ascii()).count()
 }
 

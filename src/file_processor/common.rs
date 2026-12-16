@@ -1,5 +1,5 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod locale_regex;
+pub(crate) mod locale_regex;
 pub(crate) mod sed_regex;
 use crate::cli::RegexFlavor;
 use crate::command::{Address, AddressPattern, Command, CommandAddress, SubstitutionFlags};
@@ -766,6 +766,8 @@ pub struct SubstitutionEngine {
     sed: sed_regex::Engine,
     address_regexes: RegexCache,
     substitution_regexes: [RegexCache; 2],
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    translation_locale: std::cell::OnceCell<locale_regex::Locale>,
 }
 
 impl SubstitutionEngine {
@@ -775,6 +777,8 @@ impl SubstitutionEngine {
             sed: sed_regex::Engine::default(),
             address_regexes: RegexCache::default(),
             substitution_regexes: Default::default(),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            translation_locale: std::cell::OnceCell::new(),
         }
     }
 
@@ -948,6 +952,69 @@ impl SubstitutionEngine {
         result.push_str(&line[last_end..]);
         origins.substitute(&edits);
         Ok((result, true))
+    }
+
+    pub(super) fn transliterate(
+        &self,
+        text: &mut String,
+        table: &crate::transliteration::TranslationTable,
+        origins: &mut Origins,
+    ) -> Result<()> {
+        if table.is_empty() {
+            return Ok(());
+        }
+        let stored;
+        let input = if self.byte_mode() {
+            stored = sed_regex::bytes(text);
+            stored.as_slice()
+        } else {
+            text.as_bytes()
+        };
+        let mut edits = Vec::new();
+        let mut output = Vec::with_capacity(input.len());
+        let mut offset = 0;
+        let mut translate = || {
+            for character in table.characters(input) {
+                let replacement = table.translate(character);
+                let old_len = if self.byte_mode() {
+                    sed_regex::stored_len(character)
+                } else {
+                    character.len()
+                };
+                let new_len = if self.byte_mode() {
+                    sed_regex::stored_len(replacement)
+                } else {
+                    replacement.len()
+                };
+                if old_len != new_len {
+                    edits.push((offset..offset + old_len, new_len));
+                }
+                output.extend_from_slice(replacement);
+                offset += old_len;
+            }
+        };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if table.is_multibyte() {
+            let locale = match self.translation_locale.get() {
+                Some(locale) => locale,
+                None => {
+                    let locale = locale_regex::Locale::from_environment()?;
+                    self.translation_locale.get_or_init(|| locale)
+                }
+            };
+            locale.with_active(translate)?;
+        } else {
+            translate();
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        translate();
+        *text = if self.byte_mode() {
+            sed_regex::store(&output)
+        } else {
+            String::from_utf8(output).context("'y' produced non-UTF-8 output (use -B or -E)")?
+        };
+        origins.substitute(&edits);
+        Ok(())
     }
 
     /// Process escape sequences in replacement string

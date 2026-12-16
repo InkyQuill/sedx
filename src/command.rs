@@ -17,6 +17,12 @@ pub enum Command {
         range: Option<(Address, Address)>,
     },
 
+    /// Positional character translation (sed: y/source/destination/).
+    Transliterate {
+        table: crate::transliteration::TranslationTable,
+        range: Option<(Address, Address)>,
+    },
+
     /// Delete lines (sed: 1,10d)
     Delete { range: (Address, Address) },
 
@@ -164,6 +170,7 @@ impl Command {
         use CommandAddress::{Any, Range, Single};
         let pair = match self {
             Self::Substitution { range, .. }
+            | Self::Transliterate { range, .. }
             | Self::Group { range, .. }
             | Self::Hold { range }
             | Self::HoldAppend { range }

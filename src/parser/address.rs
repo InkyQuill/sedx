@@ -105,7 +105,7 @@ fn parse_address_with_pattern(addr: &str, range_end: bool, sed: bool) -> Result<
         let field = &addr[field_start..];
         let close = pattern_close(field, delimiter, sed)?;
         let source = &field[..close];
-        let sed_source = super::unquote_field(source, delimiter, true);
+        let sed_source = super::unquote_field(source, delimiter, super::FieldKind::Pattern);
         let suffix = &field[close + delimiter.len_utf8()..];
         let rest =
             suffix.trim_start_matches(|c: char| address_space(c, sed) || matches!(c, 'I' | 'M'));

@@ -9,6 +9,10 @@ static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[link(name = "sedx_locale_regex", kind = "static")]
 unsafe extern "C" {
+    fn sedx_multibyte_locale() -> i32;
+
+    fn sedx_character_width(input: *const u8, len: usize, state: *mut libc::mbstate_t) -> usize;
+
     fn sedx_case_character(
         input: *const u8,
         len: usize,
@@ -151,10 +155,25 @@ impl Drop for LocaleRegex {
     }
 }
 
-struct Locale(libc::locale_t);
+pub(crate) fn multibyte_locale() -> bool {
+    // SAFETY: this reads the current thread locale and takes no pointers.
+    unsafe { sedx_multibyte_locale() != 0 }
+}
+
+pub(crate) fn character_widths() -> impl FnMut(&[u8]) -> usize {
+    // SAFETY: zero initializes mbstate_t to its initial conversion state.
+    let mut state = unsafe { std::mem::zeroed() };
+    move |input| {
+        // SAFETY: the shim reads at most input.len() bytes and updates the
+        // conversion state owned by this iterator. The caller activates the locale.
+        unsafe { sedx_character_width(input.as_ptr(), input.len(), &mut state) }
+    }
+}
+
+pub(crate) struct Locale(libc::locale_t);
 
 impl Locale {
-    fn from_environment() -> Result<Self> {
+    pub(crate) fn from_environment() -> Result<Self> {
         // GNU sed starts in C and keeps it if setlocale(LC_ALL, "") fails.
         Self::new(c"")
             .or_else(|| Self::new(c"C"))
@@ -167,7 +186,7 @@ impl Locale {
         (!locale.is_null()).then(|| Self(locale))
     }
 
-    fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
+    pub(crate) fn with_active<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
         // SAFETY: self owns a live locale. uselocale only changes this thread.
         let previous = unsafe { libc::uselocale(self.0) };
         ensure!(!previous.is_null(), "unable to activate the regex locale");
