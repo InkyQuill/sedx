@@ -10,11 +10,12 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command, CommandText};
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
+use std::ops::Range;
 
 /// Unified parser that supports sed syntax with configurable regex flavor.
 pub struct Parser {
     regex_flavor: RegexFlavor,
-    script_file_end_from_tail: Option<usize>,
+    script_file_ranges_from_tail: Vec<Range<usize>>,
     script_boundaries_from_tail: Vec<usize>,
 }
 
@@ -24,31 +25,45 @@ impl Parser {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
         Self {
             regex_flavor,
-            script_file_end_from_tail: None,
+            script_file_ranges_from_tail: Vec::new(),
             script_boundaries_from_tail: Vec::new(),
         }
     }
 
-    #[allow(dead_code, reason = "used by CLI script-file parsing")]
-    pub(crate) fn with_script_file_prefix(mut self, expression: &str, file_len: usize) -> Self {
-        if file_len > 0 {
-            self.script_file_end_from_tail = Some(expression.len() - file_len);
+    #[allow(dead_code, reason = "used by CLI script-source parsing")]
+    pub(crate) fn with_script_sources(
+        mut self,
+        expression: &str,
+        mut boundaries: Vec<usize>,
+        mut file_ranges: Vec<Range<usize>>,
+    ) -> Self {
+        // Lookahead and nested groups parse suffixes of the same script.
+        for offset in &mut boundaries {
+            *offset = expression.len() - *offset;
         }
+        for range in &mut file_ranges {
+            *range = expression.len() - range.end..expression.len() - range.start;
+        }
+        file_ranges.reverse();
+        self.script_boundaries_from_tail = boundaries;
+        self.script_file_ranges_from_tail = file_ranges;
         self
     }
 
-    #[allow(dead_code, reason = "used by CLI script-fragment parsing")]
-    pub(crate) fn with_script_boundaries(
-        mut self,
-        expression: &str,
-        mut offsets: Vec<usize>,
-    ) -> Self {
-        // Lookahead and nested groups parse suffixes of the same script.
-        for offset in &mut offsets {
-            *offset = expression.len() - *offset;
-        }
-        self.script_boundaries_from_tail = offsets;
-        self
+    fn is_script_file_byte(&self, offset_from_tail: usize) -> bool {
+        let ranges = &self.script_file_ranges_from_tail;
+        let index = ranges.partition_point(|range| range.end <= offset_from_tail);
+        ranges
+            .get(index)
+            .is_some_and(|range| range.contains(&offset_from_tail))
+    }
+
+    fn current_script_source<'a>(&self, input: &'a str) -> &'a str {
+        let boundaries = &self.script_boundaries_from_tail;
+        let first = boundaries.partition_point(|&offset| offset > input.len());
+        boundaries
+            .get(first)
+            .map_or(input, |&offset| &input[..input.len() - offset])
     }
 
     /// Parse a sed-style expression into a flat list of commands.
@@ -312,9 +327,12 @@ fn parse_commands<'a>(
             return Ok((commands, rest));
         }
 
+        // A delimiter must close within its own source. The synthetic LF is
+        // only a command separator, never an escaped newline in a field.
+        let source = parser.map_or(input, |p| p.current_script_source(input));
         let (pos, comma) =
-            address::scan_prefix_with_modifiers(input, sed, parser.is_some() && !sed)?;
-        let ch = input[pos..]
+            address::scan_prefix_with_modifiers(source, sed, parser.is_some() && !sed)?;
+        let ch = source[pos..]
             .chars()
             .next()
             .ok_or_else(|| anyhow!("missing command after address"))?;
@@ -330,9 +348,17 @@ fn parse_commands<'a>(
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
             // The parser and group lookahead always visit suffixes of the script.
-            let in_script_file = parser
-                .and_then(|parser| parser.script_file_end_from_tail)
-                .is_some_and(|tail_len| input.len() > tail_len);
+            let in_script_file =
+                parser.is_some_and(|parser| parser.is_script_file_byte(input.len() - args_start));
+            // Only a physical LF can supply empty text at the end of a script file.
+            if in_script_file
+                && matches!(ch, 'a' | 'i' | 'c')
+                && source[args_start..]
+                    .trim_start_matches([' ', '\t'])
+                    .is_empty()
+            {
+                bail!("missing text for '{ch}' command");
+            }
             let text_args = args.trim_start_matches([' ', '\t']);
             let insertion = matches!(ch, 'a' | 'i');
             if insertion || ch == 'c' && (in_script_file || text_args.starts_with('\\')) {
@@ -400,14 +426,25 @@ fn parse_commands<'a>(
                 continue;
             }
             if ch == 'y' {
-                let (command, rest) = parse_transliteration(&input[..pos], args, sed)?;
+                let source_args = &source[args_start..];
+                let (command, rest) = parse_transliteration(&source[..pos], source_args, sed)?;
                 commands.push(command);
-                input = rest;
+                input = &args[source_args.len() - rest.len()..];
                 continue;
             }
+            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
+            // A trailing backslash in a label or filename cannot escape
+            // the synthetic LF and absorb the next source's command.
+            let trailing_end = if has_literal_braces {
+                source.len()
+            } else {
+                input.len()
+            };
             let trailing = match ch {
                 's' => {
-                    let tail = substitution::substitution_fields(args, sed)?.2;
+                    let source_args = &source[args_start..];
+                    let (_, _, field_tail) = substitution::substitution_fields(source_args, sed)?;
+                    let tail = &args[source_args.len() - field_tail.len()..];
                     substitution::check_substitution_tail(
                         tail,
                         depth,
@@ -416,9 +453,8 @@ fn parse_commands<'a>(
                     )?;
                     tail
                 }
-                _ => args,
+                _ => &input[args_start..trailing_end],
             };
-            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
@@ -432,7 +468,7 @@ fn parse_commands<'a>(
                 }
                 false
             });
-            let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
+            let end = trailing_end - trailing.len() + separator.unwrap_or(trailing.len());
             let rest = &input[end..];
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
