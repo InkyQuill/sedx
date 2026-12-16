@@ -285,6 +285,55 @@ fn json_streaming_print_selects_lines_for_rewrite_with_no_default_output() {
 }
 
 #[test]
+fn streaming_reports_substitution_prints_in_command_order() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = "éz\nbz\n";
+
+    for (expression, expected_prints, selected) in [
+        ("s/b/B/p;s/B/C/;p", &["éz", "Bz", "Cz"][..], "éz\nCz\n"),
+        ("{s/b/B/p;s/B/C/;p;}", &["éz", "Bz", "Cz"], "éz\nCz\n"),
+        (
+            "p;s/b/B/p;{s/B/C/p;};p",
+            &["éz", "éz", "bz", "Bz", "Cz", "Cz"],
+            "éz\néz\nbz\nCz\n",
+        ),
+        ("s/b/B/p", &["Bz"], ""),
+    ] {
+        let file = write_file(dir, "input.txt", input);
+        for dry_run in [true, false] {
+            let mut command = sedx_isolated(dir);
+            command
+                .env("LC_ALL", "C.UTF-8")
+                .args(["--streaming", "-n", "--json"]);
+            if dry_run {
+                command.arg("--dry-run");
+            }
+            let result = command
+                .arg(expression)
+                .arg(&file)
+                .assert()
+                .success()
+                .stderr("");
+            let json: Value = serde_json::from_slice(&result.get_output().stdout)
+                .unwrap_or_else(|err| panic!("{expression}, dry_run={dry_run}: {err}"));
+            assert_eq!(json["files"][0]["is_streaming"], true);
+            assert_eq!(
+                json["files"][0]["printed_lines"],
+                serde_json::json!(expected_prints),
+                "{expression}, dry_run={dry_run}"
+            );
+            let expected_file = if dry_run { input } else { selected };
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                expected_file.as_bytes(),
+                "{expression}, dry_run={dry_run}"
+            );
+        }
+    }
+}
+
+#[test]
 fn streaming_quiet_print_keeps_command_ranges_independent() {
     let home = TempDir::new().unwrap();
     let dir = home.path();

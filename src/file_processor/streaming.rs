@@ -291,7 +291,6 @@ impl StreamProcessor {
             let mut current_original_line = line.clone();
             let mut line_changed = false;
             let mut skip_line = false;
-            let mut print_line = false;
             let mut append_text: Option<String> = None;
             let mut should_quit_after_line = false;
             let mut terminate_after_line = false;
@@ -331,7 +330,7 @@ impl StreamProcessor {
                             line_changed = line_changed || was_changed;
 
                             if was_changed && flags.print {
-                                print_line = true;
+                                self.record_print(&mut printed_lines, &processed_line);
                             }
                         }
                     }
@@ -363,15 +362,11 @@ impl StreamProcessor {
                         )?;
 
                         if should_print {
-                            if self.no_default_output {
-                                self.emit_selected_line(
-                                    &mut writer,
-                                    &mut printed_lines,
-                                    &processed_line,
-                                )?;
-                            } else {
-                                print_line = true;
-                            }
+                            self.emit_explicit_print(
+                                &mut writer,
+                                &mut printed_lines,
+                                &processed_line,
+                            )?;
                         }
                     }
                     Command::Insert { text, address }
@@ -673,7 +668,10 @@ impl StreamProcessor {
                                             line_changed = line_changed || was_changed;
 
                                             if was_changed && flags.print {
-                                                print_line = true;
+                                                self.record_print(
+                                                    &mut printed_lines,
+                                                    &processed_line,
+                                                );
                                             }
                                         }
                                     }
@@ -716,15 +714,11 @@ impl StreamProcessor {
                                             range_key,
                                         )?;
                                         if should_print {
-                                            if self.no_default_output {
-                                                self.emit_selected_line(
-                                                    &mut writer,
-                                                    &mut printed_lines,
-                                                    &processed_line,
-                                                )?;
-                                            } else {
-                                                print_line = true;
-                                            }
+                                            self.emit_explicit_print(
+                                                &mut writer,
+                                                &mut printed_lines,
+                                                &processed_line,
+                                            )?;
                                         }
                                     }
                                     Command::Next { range } => {
@@ -1008,13 +1002,6 @@ impl StreamProcessor {
                 }
             }
 
-            if print_line {
-                if self.print_line_to_stdout {
-                    println!("{}", processed_line);
-                }
-                printed_lines.push(processed_line.clone());
-            }
-
             if skip_line {
                 if collect_changes && !change_replacement_emitted {
                     changes.push(LineChange {
@@ -1110,18 +1097,24 @@ impl StreamProcessor {
         })
     }
 
-    fn emit_selected_line(
+    fn emit_explicit_print(
         &self,
         writer: &mut impl Write,
         printed_lines: &mut Vec<String>,
         line: &str,
     ) -> Result<()> {
-        writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        if self.no_default_output {
+            writeln!(writer, "{}", line).context("Failed to write explicitly selected line")?;
+        }
+        self.record_print(printed_lines, line);
+        Ok(())
+    }
+
+    fn record_print(&self, printed_lines: &mut Vec<String>, line: &str) {
         if self.print_line_to_stdout {
             println!("{}", line);
         }
         printed_lines.push(line.to_owned());
-        Ok(())
     }
 
     fn check_pattern_range(
