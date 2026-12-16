@@ -28,6 +28,8 @@ fn append_gz_extension(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+const RESTORE_JOURNAL_TEMP_PREFIX: &str = ".restore-journal-";
+
 const BOUND_FORMAT: u32 = 1;
 const ZSTD_FORMAT: u32 = 2;
 const PAYLOADS_DIR: &str = "payloads";
@@ -212,6 +214,12 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_store_temp(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
 fn archive_size(path: &Path) -> Result<u64> {
     let mut bytes = 0u64;
     for entry in fs::read_dir(path)? {
@@ -345,29 +353,110 @@ struct RestoreJournal {
     token: Uuid,
 }
 
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RestoreFileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RestoreFileState {
-    blake3: String,
+    blake3: Option<String>,
     permissions: u32,
+    #[cfg(unix)]
+    #[serde(default)]
+    identity: Option<RestoreFileIdentity>,
 }
 
 impl RestoreFileState {
-    fn read(path: &Path) -> Result<Self> {
-        let file = open_regular_file(path)?;
-        let permissions = file.metadata()?.permissions();
+    fn from_metadata(metadata: &fs::Metadata, blake3: Option<String>) -> Self {
+        let permissions = metadata.permissions();
         #[cfg(unix)]
-        let permissions = {
-            use std::os::unix::fs::PermissionsExt;
-            permissions.mode() & 0o7777
+        let (permissions, identity) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (
+                permissions.mode() & 0o7777,
+                Some(RestoreFileIdentity {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    size: metadata.len(),
+                    modified: (metadata.mtime(), metadata.mtime_nsec()),
+                    changed: (metadata.ctime(), metadata.ctime_nsec()),
+                }),
+            )
         };
         #[cfg(not(unix))]
         let permissions = u32::from(permissions.readonly());
+        Self {
+            blake3,
+            permissions,
+            #[cfg(unix)]
+            identity,
+        }
+    }
+
+    fn digest(file: &fs::File) -> Result<String> {
         let mut hasher = blake3::Hasher::new();
         copy_and_hash(&mut BufReader::new(file), &mut std::io::sink(), &mut hasher)?;
-        Ok(Self {
-            blake3: hasher.finalize().to_hex().to_string(),
-            permissions,
-        })
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        match open_regular_file(path) {
+            Ok(file) => {
+                let digest = Self::digest(&file)?;
+                Ok(Self::from_metadata(&file.metadata()?, Some(digest)))
+            }
+            #[cfg(unix)]
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                // A writable parent can permit replacing an unreadable regular file.
+                let metadata = validate_file(path)?.context("Restore file disappeared")?;
+                Ok(Self::from_metadata(&metadata, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn matches(&self, expected: &Self, _renamed: bool) -> bool {
+        if self.permissions != expected.permissions {
+            return false;
+        }
+        let hashes_match = match (&self.blake3, &expected.blake3) {
+            (Some(actual), Some(expected)) if actual != expected => return false,
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        #[cfg(unix)]
+        if let (Some(actual), Some(expected)) = (&self.identity, &expected.identity) {
+            // Rename can update ctime. Device, inode, length and mtime survive it.
+            return actual.device == expected.device
+                && actual.inode == expected.inode
+                && actual.size == expected.size
+                && actual.modified == expected.modified
+                && (_renamed || actual.changed == expected.changed);
+        }
+        // Older journals recorded only the content hash and permissions.
+        hashes_match
+    }
+}
+
+fn restore_state_matches(
+    actual: Option<&RestoreFileState>,
+    expected: Option<&RestoreFileState>,
+    renamed: bool,
+) -> bool {
+    match (actual, expected) {
+        (Some(actual), Some(expected)) => actual.matches(expected, renamed),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -426,7 +515,7 @@ impl RestoreEntry {
         let before = self.destination_state(store)?;
         let metadata = validate_destination(&self.destination, store)?;
         let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -434,6 +523,8 @@ impl RestoreEntry {
         }
         let mut file = options.open(path)?;
         self.decode(&mut file)?;
+        file.rewind()?;
+        let digest = RestoreFileState::digest(&file)?;
         if let Some(metadata) = metadata {
             file.set_permissions(metadata.permissions())?;
         }
@@ -442,7 +533,7 @@ impl RestoreEntry {
         Ok(RestoreTarget {
             destination: self.destination.clone(),
             before,
-            after: RestoreFileState::read(path)?,
+            after: RestoreFileState::from_metadata(&file.metadata()?, Some(digest)),
         })
     }
 }
@@ -786,25 +877,23 @@ impl BackupManager {
 
     fn lock(&self) -> Result<(fs::File, Option<String>)> {
         let lock = self.acquire_lock()?;
+        for entry in fs::read_dir(&self.backups_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() && is_store_temp(name, ".backup-") {
+                fs::remove_dir_all(entry.path())?;
+            } else if file_type.is_file() && is_store_temp(name, RESTORE_JOURNAL_TEMP_PREFIX) {
+                fs::remove_file(entry.path())?;
+            }
+        }
         let recovered = self.recover_restore()?;
         for name in [".restored", ".pruned"] {
             let retired = self.backups_dir.join(name);
             if retired.try_exists()? {
                 validate_directory(&retired)?;
                 fs::remove_dir_all(retired)?;
-            }
-        }
-        for entry in fs::read_dir(&self.backups_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if entry.file_type()?.is_dir()
-                && name.to_str().is_some_and(|name| {
-                    name.strip_prefix(".backup-").is_some_and(|suffix| {
-                        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                    })
-                })
-            {
-                fs::remove_dir_all(entry.path())?;
             }
         }
         Ok((lock, recovered))
@@ -906,17 +995,23 @@ impl BackupManager {
         self.validate_restore_entries(&backup_dir, store, metadata)
     }
 
+    fn write_restore_record(&self, name: &str, record: &impl Serialize) -> Result<()> {
+        let mut temp = tempfile::Builder::new()
+            .prefix(RESTORE_JOURNAL_TEMP_PREFIX)
+            .tempfile_in(&self.backups_dir)?;
+        serde_json::to_writer(&mut temp, record)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(self.backups_dir.join(name))?;
+        sync_directory(&self.backups_dir)
+    }
+
     fn restore_inner(&self, id: &str) -> Result<()> {
         let entries = self.restore_entries(id)?;
         let journal = RestoreJournal {
             id: id.into(),
             token: Uuid::new_v4(),
         };
-        let mut temp = NamedTempFile::new_in(&self.backups_dir)?;
-        serde_json::to_writer(&mut temp, &journal)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.backups_dir.join(".restore"))?;
-        sync_directory(&self.backups_dir)?;
+        self.write_restore_record(".restore", &journal)?;
         let targets = entries
             .iter()
             .enumerate()
@@ -943,11 +1038,7 @@ impl BackupManager {
             token: journal.token,
             targets,
         };
-        let mut temp = NamedTempFile::new_in(&self.backups_dir)?;
-        serde_json::to_writer(&mut temp, &ready)?;
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.backups_dir.join(".restore-ready"))?;
-        sync_directory(&self.backups_dir)?;
+        self.write_restore_record(".restore-ready", &ready)?;
         self.apply_restore(&journal, &entries, &ready, false)
     }
 
@@ -974,9 +1065,10 @@ impl BackupManager {
             let stage = entry.staged_path(journal.token, index);
             // The same atomic rename that replaces a target consumes its stage.
             // A missing stage therefore requires the target to match its restored state.
-            let expected = if validate_destination(&stage, store)?.is_some() {
+            let renamed = validate_destination(&stage, store)?.is_none();
+            let expected = if !renamed {
                 ensure!(
-                    RestoreFileState::read(&stage)? == target.after,
+                    RestoreFileState::read(&stage)?.matches(&target.after, false),
                     "Prepared restore file changed: {}",
                     stage.display()
                 );
@@ -986,7 +1078,7 @@ impl BackupManager {
                 Some(&target.after)
             };
             ensure!(
-                entry.destination_state(store)?.as_ref() == expected,
+                restore_state_matches(entry.destination_state(store)?.as_ref(), expected, renamed),
                 "Rollback conflict: destination changed: {}. Backup {} retained.",
                 destination.display(),
                 journal.id
@@ -1004,7 +1096,7 @@ impl BackupManager {
                     format!("Cannot resume restore of {}", destination.display())
                 })?;
                 ensure!(
-                    digest.finalize().to_hex().as_str() == target.after.blake3,
+                    Some(digest.finalize().to_hex().as_str()) == target.after.blake3.as_deref(),
                     "Backup payload changed during rollback: {}",
                     destination.display()
                 );
@@ -1014,7 +1106,11 @@ impl BackupManager {
         for (entry, target, stage) in pending {
             let destination = &entry.destination;
             ensure!(
-                entry.destination_state(store)? == target.before,
+                restore_state_matches(
+                    entry.destination_state(store)?.as_ref(),
+                    target.before.as_ref(),
+                    false,
+                ),
                 "Rollback conflict: destination changed: {}. Backup {} retained.",
                 destination.display(),
                 journal.id
@@ -1250,7 +1346,15 @@ impl BackupManager {
             let entry = entry?;
             let name = entry.file_name();
             let Some(id) = name.to_str() else { continue };
-            if validate_backup_id(id).is_err() || !entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_file()
+                && (matches!(id, ".restore" | ".restore-ready")
+                    || is_store_temp(id, RESTORE_JOURNAL_TEMP_PREFIX))
+            {
+                unclassified_bytes = unclassified_bytes.saturating_add(entry.metadata()?.len());
+                continue;
+            }
+            if validate_backup_id(id).is_err() || !kind.is_dir() {
                 continue;
             }
             let bytes = archive_size(&entry.path())?;
@@ -1396,6 +1500,71 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_restore_checks_unreadable_targets_by_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for change in [None, Some(0), Some(1)] {
+            let (mut manager, temp) = create_test_manager();
+            let paths = [
+                create_test_file(temp.path(), "a", "original A"),
+                create_test_file(temp.path(), "b", "original B"),
+            ];
+            let id = manager.create_backup("", &paths).unwrap();
+            for path in &paths {
+                fs::write(path, "previous").unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o200)).unwrap();
+            }
+
+            let journal = RestoreJournal {
+                id: id.clone(),
+                token: Uuid::new_v4(),
+            };
+            let entries = manager.restore_entries(&id).unwrap();
+            let mut ready = ReadyRestore {
+                token: journal.token,
+                targets: Vec::new(),
+            };
+            for (index, entry) in entries.iter().enumerate() {
+                let stage = entry.staged_path(journal.token, index);
+                ready
+                    .targets
+                    .push(entry.stage(&stage, manager.backups_dir()).unwrap());
+            }
+            manager.write_restore_record(".restore", &journal).unwrap();
+            manager
+                .write_restore_record(".restore-ready", &ready)
+                .unwrap();
+            fs::rename(entries[0].staged_path(journal.token, 0), &paths[0]).unwrap();
+
+            let mut expected = ["original A", "original B"];
+            if let Some(index) = change {
+                // Swap in a different inode with the original permissions and length.
+                let replacement_bytes = if index == 0 { "new bytes!" } else { "external" };
+                let replacement = create_test_file(temp.path(), "external", replacement_bytes);
+                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o200)).unwrap();
+                fs::rename(replacement, &paths[index]).unwrap();
+                let error = manager.restore_latest().unwrap_err();
+                assert!(error.to_string().contains("Rollback conflict"), "{error:#}");
+                assert!(manager.backups_dir().join(&id).exists());
+                expected[1] = "previous";
+                expected[index] = replacement_bytes;
+            } else {
+                assert_eq!(manager.restore_latest().unwrap(), id);
+                assert!(!manager.backups_dir().join(&id).exists());
+            }
+            for (path, expected) in paths.iter().zip(expected) {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    0o200
+                );
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(fs::read_to_string(path).unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn retention_applies_age_first_and_keeps_exact_byte_and_count_boundaries() {

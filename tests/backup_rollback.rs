@@ -996,7 +996,7 @@ fn restore_keeps_staged_and_recreated_files_private() {
     for mode in ["--streaming", "--no-streaming"] {
         for format in ["zstd", "gzip", "raw"] {
             for entry in ["rollback", "restore"] {
-                for deleted in [false, true] {
+                for permissions in [Some(0o640), Some(0o200), Some(0o000), None] {
                     let home = TempDir::new().unwrap();
                     let root = home.path().canonicalize().unwrap();
                     let file = write_file(&root, "input", &original);
@@ -1037,7 +1037,13 @@ fn restore_keeps_staged_and_recreated_files_private() {
                         )
                         .unwrap();
                     }
-                    if deleted {
+                    if let Some(permissions) = permissions {
+                        std::fs::set_permissions(
+                            &file,
+                            std::fs::Permissions::from_mode(permissions),
+                        )
+                        .unwrap();
+                    } else {
                         std::fs::remove_file(&file).unwrap();
                     }
 
@@ -1085,16 +1091,24 @@ fn restore_keeps_staged_and_recreated_files_private() {
                         0o600
                     );
                     assert!(archive.exists());
-                    if deleted {
-                        assert!(!file.exists());
+                    if let Some(permissions) = permissions {
+                        assert_eq!(
+                            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                            permissions
+                        );
+                        if permissions & 0o400 != 0 {
+                            assert!(read_file(&file).starts_with("bar\n"));
+                        }
                     } else {
-                        assert!(read_file(&file).starts_with("bar\n"));
+                        assert!(!file.exists());
                     }
                     let output = restore(false);
                     assert!(output.status.success(), "{output:?}");
-                    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
                     let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-                    assert_eq!(mode, if deleted { 0o600 } else { 0o640 });
+                    assert_eq!(mode, permissions.unwrap_or(0o600));
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
                     assert!(!stage.exists());
                     assert!(!archive.exists());
                 }
@@ -1157,6 +1171,127 @@ fn external_store_lock_serializes_create_prune_and_restore() {
             "create" => assert_eq!(std::fs::read(file).unwrap(), b"baz\n"),
             "prune" => assert!(!backups_dir(home.path()).join(&id).exists()),
             _ => assert_eq!(std::fs::read(file).unwrap(), b"foo\n"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_journal_writes_are_cleaned_without_losing_the_snapshot() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for entry in ["rollback", "restore"] {
+            for cleanup in ["prune", "maintenance", "retry"] {
+                for (limit, initial_journal_written) in [(16, false), (256, true)] {
+                    let home = TempDir::new().unwrap();
+                    let root = home.path().canonicalize().unwrap();
+                    let paths = [
+                        write_file(&root, "a", "foo A\n"),
+                        write_file(&root, "b", "foo B\n"),
+                    ];
+                    sedx_isolated(&root)
+                        .args([mode, "-B", "s/foo/bar/"])
+                        .args(&paths)
+                        .assert()
+                        .success();
+                    let store = backups_dir(&root);
+                    let id = newest_backup_id(&root);
+                    let restore_args = if entry == "rollback" {
+                        vec!["rollback"]
+                    } else {
+                        vec!["backup", "restore", &id]
+                    };
+                    let unrelated = [
+                        store.join(".tmpAbCdEf"),
+                        store.join(".restore-journal-not-owned"),
+                    ];
+                    for file in &unrelated {
+                        std::fs::write(file, b"keep").unwrap();
+                    }
+                    let leftovers = || {
+                        std::fs::read_dir(&store)
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .filter(|file| {
+                                file.file_name().to_str().is_some_and(|name| {
+                                    name.starts_with(".restore-journal-")
+                                        && !name.ends_with("not-owned")
+                                })
+                            })
+                            .count()
+                    };
+                    for _ in 0..2 {
+                        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                        command.env("SEDX_HOME", &root).args(&restore_args);
+                        // SAFETY: the child performs only async-signal-safe libc calls before exec.
+                        unsafe {
+                            command.pre_exec(move || {
+                                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                                let limit = libc::rlimit {
+                                    rlim_cur: limit,
+                                    rlim_max: limit,
+                                };
+                                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                                    return Err(std::io::Error::last_os_error());
+                                }
+                                Ok(())
+                            });
+                        }
+                        assert_eq!(
+                            command.output().unwrap().status.signal(),
+                            Some(libc::SIGXFSZ)
+                        );
+                        assert_eq!(leftovers(), 1);
+                        assert_eq!(store.join(".restore").exists(), initial_journal_written);
+                        assert!(!store.join(".restore-ready").exists());
+                        assert!(store.join(&id).exists());
+                        assert_eq!(read_file(&paths[0]), "bar A\n");
+                        assert_eq!(read_file(&paths[1]), "bar B\n");
+                    }
+
+                    if cleanup != "retry" {
+                        let mut command = sedx_isolated(&root);
+                        if cleanup == "prune" {
+                            command.args(["backup", "prune"]);
+                        } else {
+                            command
+                                .args(["backup", "maintenance", "--backup-dir"])
+                                .arg(&store)
+                                .arg("--state-dir")
+                                .arg(&root);
+                        }
+                        command.assert().success();
+                        assert!(store.join(&id).exists());
+                        assert!(!store.join(".restore").exists());
+                        assert_eq!(leftovers(), 0);
+                        assert_eq!(read_file(&paths[0]), "bar A\n");
+                        assert_eq!(read_file(&paths[1]), "bar B\n");
+                    }
+                    sedx_isolated(&root).args(&restore_args).assert().success();
+                    assert_eq!(leftovers(), 0);
+                    assert!(!store.join(&id).exists());
+                    assert!(!store.join(".restore").exists());
+                    assert!(!store.join(".restore-ready").exists());
+                    assert_eq!(read_file(&paths[0]), "foo A\n");
+                    assert_eq!(read_file(&paths[1]), "foo B\n");
+                    assert_eq!(
+                        std::fs::read_dir(&root)
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .filter(|file| file
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".sedx-restore-"))
+                            .count(),
+                        0
+                    );
+                    for file in unrelated {
+                        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+                    }
+                }
+            }
         }
     }
 }
