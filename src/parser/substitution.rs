@@ -80,10 +80,8 @@ pub(super) fn check_substitution_tail(
     let sed = super::uses_sed_regex(parser);
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
-    if after_flags
-        .trim_start_matches([' ', '\t'])
-        .starts_with('\n')
-    {
+    let after_blanks = after_flags.trim_start_matches([' ', '\t']);
+    if after_blanks.starts_with('\n') || after_blanks.starts_with("\r\n") {
         return Ok(());
     }
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
@@ -165,6 +163,10 @@ pub(super) fn parse_substitution_at(
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let sed = super::uses_sed_regex(parser);
     let (pattern, replacement, flags) = substitution_fields(fields, sed)?;
+    let flags = flags.strip_suffix("\r\n").unwrap_or(flags);
+    if flags.contains('\r') {
+        bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
+    }
     let flags = flags.trim_end();
     if flags.contains(char::is_whitespace) {
         bail!("unexpected content after substitution command (expected ';')");
@@ -296,4 +298,24 @@ fn convert_field(
     }
     out.push_str(&convert(&field[start..]));
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_substitution;
+
+    #[test]
+    fn only_a_crlf_terminator_is_allowed_in_the_flag_suffix() {
+        for script in ["s/1/X/", "s/1/X/g\r\n", "s/1/X\r/"] {
+            assert!(parse_substitution(script).is_ok(), "{script:?}");
+        }
+        for script in ["s/1/X/\r", "s/1/X/g\r", "s/1/X/\r\r\n"] {
+            let error = parse_substitution(script).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(r"unknown substitution flag '\r'")
+            );
+        }
+    }
 }
