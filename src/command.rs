@@ -180,6 +180,12 @@ pub enum Command {
     /// Can have optional address: addr =
     PrintLineNumber { range: Option<Address> },
 
+    /// List the escaped pattern space at the resolved display width.
+    List {
+        range: Option<Address>,
+        width: usize,
+    },
+
     /// Print filename (Phase 5): F - print current filename to stdout
     /// GNU sed extension
     PrintFilename { range: Option<Address> },
@@ -240,6 +246,7 @@ impl Command {
             | Self::ReadLine { range, .. }
             | Self::WriteFile { range, .. }
             | Self::WriteFirstLine { range, .. }
+            | Self::List { range, .. }
             | Self::PrintLineNumber { range }
             | Self::PrintFilename { range }
             | Self::ClearPatternSpace { range } => {

@@ -12,9 +12,12 @@ use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
 use std::ops::Range;
 
+pub(crate) const DEFAULT_LIST_WIDTH: usize = 70;
+
 /// Unified parser that supports sed syntax with configurable regex flavor.
 pub struct Parser {
     regex_flavor: RegexFlavor,
+    list_width: usize,
     script_file_ranges_from_tail: Vec<Range<usize>>,
     script_boundaries_from_tail: Vec<usize>,
 }
@@ -25,9 +28,16 @@ impl Parser {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
         Self {
             regex_flavor,
+            list_width: DEFAULT_LIST_WIDTH,
             script_file_ranges_from_tail: Vec::new(),
             script_boundaries_from_tail: Vec::new(),
         }
+    }
+
+    /// Set the display width for list commands without a width operand.
+    pub fn with_list_width(mut self, width: usize) -> Self {
+        self.list_width = width;
+        self
     }
 
     #[allow(dead_code, reason = "used by CLI script-source parsing")]
@@ -457,11 +467,13 @@ fn parse_commands<'a>(
             };
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
+            let ch_is_list = ch == 'l';
             let separator = find_unescaped(trailing, |ch| {
                 match ch {
                     '{' if has_literal_braces => argument_depth += 1,
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
+                    '#' if ch_is_list => return true,
                     ';' => return argument_depth == 0,
                     '\n' => return true,
                     _ => {}
@@ -541,7 +553,7 @@ fn parse_command_at(
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
     // A substitution delimiter may be whitespace, including at the end of the command.
-    let cmd = if char_at_pos == 's' {
+    let cmd = if matches!(char_at_pos, 's' | 'l') {
         cmd
     } else {
         cmd.trim_end()
@@ -567,6 +579,12 @@ fn parse_command_at(
         ':' if pos == 0 => flow::parse_label(cmd),
         'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos, sed),
         '=' => commands::parse_print_line_number_at(cmd, pos, sed),
+        'l' => commands::parse_list_at(
+            cmd,
+            pos,
+            sed,
+            parser.map_or(DEFAULT_LIST_WIDTH, |p| p.list_width),
+        ),
         'F' => commands::parse_print_filename_at(cmd, pos, sed),
         'z' => commands::parse_clear_pattern_space_at(cmd, pos, sed),
         'r' => io::parse_read_file_at(cmd, pos, sed),

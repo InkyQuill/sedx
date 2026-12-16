@@ -23,6 +23,29 @@ sedx '/DEBUG/d' < app.log
 
 The first filter prints one line. The second prints the INFO and ERROR lines. The log stays intact.
 
+## Show whitespace and other escaped bytes
+
+```bash
+printf 'a\tb\\c\nabcdef\n' | sedx -B -n 'l 5'
+```
+
+`printf` supplies a tab between `a` and `b`, a literal backslash before `c`, and
+two LF-terminated input lines. `-B` selects BRE, `-n` suppresses automatic
+printing, and `l 5` lists each buffer with a width of five.
+
+```text
+a\tb\
+\\c$
+abcd\
+ef$
+```
+
+`\t` shows the tab and `\\` shows the literal backslash. A trailing backslash
+continues the listing on the next output line. `$` marks the end of a buffer.
+Use `-l 0` before the script to turn off wrapping for commands without their
+own width. Pass a filename and `--json` to collect the listings in
+`printed_lines` while preserving the original file.
+
 ## Compose two transformations
 
 ```bash

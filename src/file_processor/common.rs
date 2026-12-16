@@ -253,6 +253,49 @@ pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
     }
 }
 
+/// GNU sed measures the escaped byte sequence and reserves a column for a
+/// continuation backslash. The final dollar simply follows the last byte.
+pub(super) fn list_pattern(text: &str, byte_mode: bool, width: usize) -> String {
+    use std::borrow::Cow;
+
+    let bytes = if byte_mode {
+        Cow::Owned(sed_regex::bytes(text))
+    } else {
+        Cow::Borrowed(text.as_bytes())
+    };
+    let mut output = String::new();
+    let mut column = 0;
+    for &byte in bytes.iter() {
+        let octal = [
+            b'\\',
+            b'0' + (byte >> 6),
+            b'0' + ((byte >> 3) & 7),
+            b'0' + (byte & 7),
+        ];
+        let literal = [byte];
+        let escaped: &[u8] = match byte {
+            b'\\' => br"\\",
+            7 => br"\a",
+            8 => br"\b",
+            b'\t' => br"\t",
+            b'\n' => br"\n",
+            11 => br"\v",
+            12 => br"\f",
+            b'\r' => br"\r",
+            b' '..=b'~' => &literal,
+            _ => &octal,
+        };
+        if width != 0 && column + escaped.len() >= width {
+            output.push_str("\\\n");
+            column = 0;
+        }
+        output.extend(escaped.iter().copied().map(char::from));
+        column += escaped.len();
+    }
+    output.push('$');
+    output
+}
+
 pub(super) fn display_text(text: &str, byte_mode: bool) -> String {
     if byte_mode {
         String::from_utf8_lossy(&sed_regex::bytes(text)).into_owned()

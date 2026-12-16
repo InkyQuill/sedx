@@ -67,13 +67,12 @@ fn main() -> Result<ExitCode> {
             no_backup,
             backup_dir,
             quiet,
+            list_width,
             json,
         } => {
-            let parser = Parser::new(regex_flavor).with_script_sources(
-                &expression,
-                script_boundaries,
-                script_file_ranges,
-            );
+            let parser = Parser::new(regex_flavor)
+                .with_list_width(list_width)
+                .with_script_sources(&expression, script_boundaries, script_file_ranges);
             if files.is_empty() {
                 execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {
@@ -635,6 +634,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
             | Command::Next { .. }
             | Command::NextAppend { .. }
             | Command::PrintFirstLine { .. }
+            | Command::List { .. }
             | Command::PrintLineNumber { .. }
             | Command::PrintFilename { .. }
             | Command::ClearPatternSpace { .. } => {}
@@ -683,6 +683,7 @@ fn commands_can_modify_files(commands: &[Command]) -> bool {
             | Command::Branch { .. }
             | Command::Test { .. }
             | Command::TestFalse { .. }
+            | Command::List { .. }
             | Command::PrintLineNumber { .. }
             | Command::PrintFilename { .. } => continue,
             Command::Group {

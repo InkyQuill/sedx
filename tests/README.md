@@ -88,7 +88,8 @@ also checks preview, apply and rollback.
 The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
 cases, 12 BRE audit cases, six BRE/ERE address and delimiter controls, six
 insertion combinations, five GNU text syntax cases, an explicit line-number
-print, five neighboring controls and 11 record and output cases. The report
+print, five neighboring controls and 11 record and output cases. It also checks escaped listings, width options,
+UTF-8 and invalid bytes, addressed groups, and ordering with other output commands. The report
 logs each ID, input, locale, dialect and argument vector, with the first differing
 byte offset and final LF for byte differences. Each file run uses a fresh file. GNU sed writes its
 transformed data to stdout. SedX writes transformed bytes to disk and reports

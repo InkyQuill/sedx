@@ -106,6 +106,15 @@ struct Cli {
     )]
     quiet: bool,
 
+    /// Set the default width of the l command (default: 70, 0 disables wrapping)
+    #[arg(
+        short = 'l',
+        long = "line-length",
+        value_name = "N",
+        allow_hyphen_values = true
+    )]
+    line_length: Vec<String>,
+
     /// No context (show only changed lines)
     #[arg(long = "no-context", alias = "nc")]
     #[arg(help = "Show only changed lines without context\nEquivalent to --context=0")]
@@ -502,9 +511,32 @@ pub fn parse_args() -> Result<Args> {
                 no_backup: cli.no_backup,
                 backup_dir: cli.backup_dir,
                 quiet: cli.quiet,
+                list_width: cli
+                    .line_length
+                    .last()
+                    .map_or(crate::parser::DEFAULT_LIST_WIDTH, |value| {
+                        parse_line_length(value)
+                    }),
                 json: cli.json,
             })
         }
+    }
+}
+
+// GNU sed reads the initial decimal portion of the option value.
+fn parse_line_length(value: &str) -> usize {
+    let value = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let negative = value.starts_with('-');
+    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let tail = value.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let digits = &value[..value.len() - tail.len()];
+    if digits.is_empty() {
+        return 0;
+    }
+    match digits.parse::<usize>() {
+        Ok(width) if negative => width.wrapping_neg(),
+        Ok(width) => width,
+        Err(_) => usize::MAX,
     }
 }
 
@@ -536,6 +568,7 @@ pub enum Args {
         no_backup: bool,
         backup_dir: Option<String>,
         quiet: bool,
+        list_width: usize,
         json: bool,
     },
     Rollback {

@@ -2051,5 +2051,253 @@
     "gnu_script": "1{\ni\\\nM\na\\\nW\n}",
     "gnu": {"status": 0, "stdout": "M\naa\nW\nbb\n", "stderr": ""},
     "file": "M\naa\nW\nbb\n"
+  },
+  {
+    "id": "list-controls",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\tb\\c\nabcdef\n\n\u0000\u0001\u0007\b\u000b\f\u001b$\r\nlast",
+    "gnu_script": "l",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\\tb\\\\c$\nabcdef$\n$\n\\000\\001\\a\\b\\v\\f\\033\\177$\\r$\nlast$\n",
+      "stderr": ""
+    },
+    "file": "a\tb\\c\nabcdef\n\n\u0000\u0001\u0007\b\u000b\f\u001b$\r\nlast",
+    "printed": [
+      "a\\tb\\\\c$",
+      "abcdef$",
+      "$",
+      "\\000\\001\\a\\b\\v\\f\\033\\177$\\r$",
+      "last$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-empty-input",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "",
+    "gnu_script": "l",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "file": "",
+    "printed": [],
+    "preserves_input": true
+  },
+  {
+    "id": "list-default-boundary",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    "gnu_script": "l",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\na$\n",
+      "stderr": ""
+    },
+    "file": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    "printed": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\na$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-tiny-widths",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "\tX\n",
+    "gnu_script": "l1;l 2;l 5",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "\\\n\\t\\\nX$\n\\\n\\t\\\nX$\n\\tX$\n",
+      "stderr": ""
+    },
+    "file": "\tX\n",
+    "printed": [
+      "\\\n\\t\\\nX$",
+      "\\\n\\t\\\nX$",
+      "\\tX$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-wrap-escape",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "abcd\nabc\t\n\u0001\u0001\n",
+    "gnu_script": "l 5",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "abcd$\nabc\\\n\\t$\n\\001\\\n\\001$\n",
+      "stderr": ""
+    },
+    "file": "abcd\nabc\t\n\u0001\u0001\n",
+    "printed": [
+      "abcd$",
+      "abc\\\n\\t$",
+      "\\001\\\n\\001$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-width-override",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "abcdef\n",
+    "gnu_script": "l;l 0;l3;l # comment",
+    "quiet": true,
+    "line_length": "5",
+    "gnu": {
+      "status": 0,
+      "stdout": "abcd\\\nef$\nabcdef$\nab\\\ncd\\\nef$\nabcd\\\nef$\n",
+      "stderr": ""
+    },
+    "file": "abcdef\n",
+    "printed": [
+      "abcd\\\nef$",
+      "abcdef$",
+      "ab\\\ncd\\\nef$",
+      "abcd\\\nef$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-no-wrap-option",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    "gnu_script": "l;l 2",
+    "quiet": true,
+    "line_length": "0",
+    "gnu": {
+      "status": 0,
+      "stdout": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na$\n",
+      "stderr": ""
+    },
+    "file": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    "printed": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$",
+      "a\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na\\\na$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-utf8-and-invalid",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "en_US.utf8",
+    "dialect": "ERE",
+    "input": [
+      195,
+      169,
+      208,
+      175,
+      240,
+      159,
+      153,
+      130,
+      10,
+      255,
+      10
+    ],
+    "gnu_script": "l0",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "\\303\\251\\320\\257\\360\\237\\231\\202$\n\\377$\n",
+      "stderr": ""
+    },
+    "file": [
+      195,
+      169,
+      208,
+      175,
+      240,
+      159,
+      153,
+      130,
+      10,
+      255,
+      10
+    ],
+    "printed": [
+      "\\303\\251\\320\\257\\360\\237\\231\\202$",
+      "\\377$"
+    ],
+    "preserves_input": true
+  },
+  {
+    "id": "list-groups-and-prints",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\tb\nother\nend",
+    "gnu_script": "2,3!{p;{l;s/(a)/A/;l;p;}}",
+    "gnu": {
+      "status": 0,
+      "stdout": "a\tb\na\\tb$\nA\\tb$\nA\tb\nA\tb\nother\nend",
+      "stderr": ""
+    },
+    "file": "A\tb\nother\nend",
+    "printed": [
+      "a\tb",
+      "a\\tb$",
+      "A\\tb$",
+      "A\tb"
+    ]
+  },
+  {
+    "id": "list-joined-quiet-selection",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nb\nc\n",
+    "gnu_script": "1{N;p;l;s/b/B/;l;p;}",
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\nb\na\\nb$\na\\nB$\na\nB\n",
+      "stderr": ""
+    },
+    "file": "a\nb\na\nB\n",
+    "printed": [
+      "a\nb",
+      "a\\nb$",
+      "a\\nB$",
+      "a\nB"
+    ]
+  },
+  {
+    "id": "list-append-order",
+    "source": "68cd1ec3-ce2e-4a4f-8011-1620bdfb94b2",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nb\n",
+    "gnu_script": "1{a tail\nl;}",
+    "gnu": {
+      "status": 0,
+      "stdout": "a$\na\ntail\nb\n",
+      "stderr": ""
+    },
+    "file": "a\ntail\nb\n",
+    "printed": [
+      "a$"
+    ]
   }
 ]

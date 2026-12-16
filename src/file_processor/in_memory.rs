@@ -1,4 +1,6 @@
-use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
+use super::common::{
+    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+};
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
@@ -194,8 +196,15 @@ enum CycleOutput {
     RawInsert,
     Change,
     Print(bool),
+    List,
     LineNumber,
     Filename,
+}
+
+impl CycleOutput {
+    fn is_metadata(self) -> bool {
+        matches!(self, Self::List | Self::Filename | Self::LineNumber)
+    }
 }
 
 #[derive(Default)]
@@ -239,7 +248,7 @@ fn record_selected_patterns(
             .zip(&kinds[event_start..event_end])
             .enumerate()
         {
-            if matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber) {
+            if kind.is_metadata() {
                 continue;
             }
             let count = output_line_count(line, *kind);
@@ -1057,9 +1066,7 @@ impl FileProcessor {
             ranges.effects.selected |= output_kinds
                 .iter()
                 .any(|kind| matches!(kind, CycleOutput::Print(_)));
-            ranges.effects.metadata |= output_kinds
-                .iter()
-                .any(|kind| matches!(kind, CycleOutput::LineNumber | CycleOutput::Filename));
+            ranges.effects.metadata |= output_kinds.iter().any(|kind| kind.is_metadata());
 
             reported_filename |= self.collect_cycle_output(
                 &mut state,
@@ -1409,6 +1416,15 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::ReadLine { .. } => unreachable!("read cursor belongs to the command visit"),
+            Command::List { width, .. } => {
+                output_kinds.push(CycleOutput::List);
+                state.output_lines.push(list_pattern(
+                    &state.pattern_space,
+                    self.sub_engine.byte_mode(),
+                    *width,
+                ));
+                Ok(CycleResult::Continue)
+            }
             Command::PrintLineNumber { .. } => {
                 output_kinds.push(CycleOutput::LineNumber);
                 state.output_lines.push(state.line_num.to_string());

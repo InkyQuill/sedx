@@ -1,4 +1,6 @@
-use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
+use super::common::{
+    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+};
 use crate::batch_resources::{
     ApplySpace, ClosedScratch, RewriteDirectory, ScratchBudget, ScratchFile,
 };
@@ -975,6 +977,11 @@ impl StreamProcessor {
                             first_line,
                             &pattern_origins,
                         )?;
+                    }
+                    Command::List { width, .. } => {
+                        self.effects.metadata = true;
+                        let listed = list_pattern(&processed_line, byte_mode, *width);
+                        self.record_print(&mut printed_lines, &listed);
                     }
                     Command::PrintLineNumber { .. } => {
                         self.effects.metadata = true;
