@@ -119,7 +119,7 @@ fn find_field_end(mut input: &str, delimiter: char, pattern: bool, sed: bool) ->
             return Some(len - input.len());
         }
         let width = match ch {
-            '[' if pattern => match crate::bre_converter::bracket_len(input) {
+            '[' if pattern => match crate::bre_converter::bracket_len(input, sed) {
                 Some(width) if sed && input[..width].contains('\n') => return None,
                 Some(width) => width,
                 None if sed => return None,
@@ -158,7 +158,7 @@ fn unquote_field(mut field: &str, delimiter: char, kind: FieldKind) -> String {
     while let Some(ch) = field.chars().next() {
         if pattern
             && ch == '['
-            && let Some(width) = crate::bre_converter::bracket_len(field)
+            && let Some(width) = crate::bre_converter::bracket_len(field, true)
         {
             out.push_str(&field[..width]);
             field = &field[width..];

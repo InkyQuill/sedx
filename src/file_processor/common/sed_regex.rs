@@ -644,16 +644,19 @@ impl Backend {
         let mut converted = String::new();
         let mut rest = pattern.as_str();
         while let Some(ch) = rest.chars().next() {
-            if ch == '['
-                && let Some(width) = crate::bre_converter::bracket_len(rest)
-            {
-                if extended {
-                    converted.push_str(&rest[..width].replace('\\', r"\\"));
-                } else {
-                    push_bre_class(&mut converted, &rest[1..width - 1], c_locale)?;
+            if ch == '[' {
+                if let Some(width) = crate::bre_converter::bracket_len(rest, !extended) {
+                    if extended {
+                        converted.push_str(&rest[..width].replace('\\', r"\\"));
+                    } else {
+                        push_bre_class(&mut converted, &rest[1..width - 1], c_locale)?;
+                    }
+                    rest = &rest[width..];
+                    continue;
                 }
-                rest = &rest[width..];
-                continue;
+                // Numeric escapes can introduce a bracket or POSIX marker
+                // after the parser has scanned the original script.
+                ensure!(extended, "Unmatched [, [^, [:, [., or [=");
             }
             converted.push(ch);
             rest = &rest[ch.len_utf8()..];

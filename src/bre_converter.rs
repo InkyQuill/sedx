@@ -51,7 +51,7 @@ pub(crate) fn convert_bre_pattern(pattern: &str, delimiter: Option<char>) -> Str
                 None => result.push('\\'),
             },
             '[' if !in_class => {
-                class_end = pos + bracket_len(&pattern[pos..]).unwrap_or(pattern.len() - pos);
+                class_end = pos + bracket_len(&pattern[pos..], true).unwrap_or(pattern.len() - pos);
                 result.push(ch);
             }
             _ => {
@@ -71,7 +71,7 @@ fn is_bre_operator(ch: char) -> bool {
 
 // Include the initial literal ']' and any POSIX bracket elements when
 // finding the end of the outer expression.
-pub(crate) fn bracket_len(input: &str) -> Option<usize> {
+pub(crate) fn bracket_len(input: &str, strict_posix: bool) -> Option<usize> {
     let mut body = input.strip_prefix('[')?;
     body = body.strip_prefix('^').unwrap_or(body);
     body = body.strip_prefix(']').unwrap_or(body);
@@ -81,9 +81,12 @@ pub(crate) fn bracket_len(input: &str) -> Option<usize> {
             ']' => return Some(input.len() - body.len()),
             // GNU sed reads backslashes as ordinary bracket members here.
             // Numeric and control escapes expand after field scanning.
-            '[' => {
-                if let Some(width) = posix_element_tail_len(body) {
-                    body = &body[width..];
+            '[' if body.starts_with([':', '.', '=']) => {
+                match posix_element_tail_len(body) {
+                    Some(width) => body = &body[width..],
+                    // Sed requires a terminator once a POSIX element starts.
+                    None if strict_posix => return None,
+                    None => (),
                 }
             }
             _ => (),

@@ -709,6 +709,9 @@ fn bre_invalid_classes_with_literal_opening_bracket_do_not_rewrite_files() {
         ("[[a-[=c=]/]", "Invalid range end"),
         ("[[[:digit:]-/]", "Invalid range end"),
         ("[[a-[:digit:]/]", "Invalid range end"),
+        (r"[[/\x5b:digit]]", "Unmatched ["),
+        (r"[[/\x5b.a]]", "Unmatched ["),
+        (r"[[/\x5b=a]]", "Unmatched ["),
     ] {
         for script in [format!("s#{members}#X#"), format!("s/{members}/X/")] {
             common::sedx_isolated(&home)
@@ -750,32 +753,49 @@ fn bre_invalid_classes_with_literal_opening_bracket_do_not_rewrite_files() {
 fn bre_unclosed_class_with_literal_opening_bracket_is_rejected() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("sedx-home");
-    let input = "[\n/\nz\n";
-    for script in ["s#[[/#X#", "s/[[//X/"] {
-        common::sedx_isolated(&home)
-            .env("LC_ALL", "C")
-            .args(["-B", "-e", script])
-            .write_stdin(input)
-            .assert()
-            .code(1)
-            .stdout("")
-            .stderr(predicate::str::contains("missing closing delimiter"));
-
-        for mode in ["--no-streaming", "--streaming"] {
-            let file = common::write_file(dir.path(), "input.txt", input);
+    // GNU sed 4.10, LC_ALL=C: a lone ']' closes neither an
+    // unfinished POSIX element nor the bracket expression containing it.
+    for (class, input) in [
+        ("[[/", "[\n/\nz\n"),
+        ("[[/[:digit]", "[\n/\n3\nd\n:\nz\n"),
+        ("[[/[.a]", "[\n/\na\n.\nz\n"),
+        ("[[/[=a]", "[\n/\na\n=\nz\n"),
+    ] {
+        for delimiter in ['#', '/'] {
+            let script = format!("s{delimiter}{class}{delimiter}X{delimiter}");
             common::sedx_isolated(&home)
                 .env("LC_ALL", "C")
-                .args(["-B", "-e", script, mode, "--json", "--force", "--no-backup"])
-                .arg(&file)
+                .args(["-B", "-e", &script])
+                .write_stdin(input)
                 .assert()
                 .code(1)
                 .stdout("")
                 .stderr(predicate::str::contains("missing closing delimiter"));
-            assert_eq!(
-                std::fs::read(file).unwrap(),
-                input.as_bytes(),
-                "{mode} {script}"
-            );
+
+            for mode in ["--no-streaming", "--streaming"] {
+                let file = common::write_file(dir.path(), "input.txt", input);
+                common::sedx_isolated(&home)
+                    .env("LC_ALL", "C")
+                    .args([
+                        "-B",
+                        "-e",
+                        &script,
+                        mode,
+                        "--json",
+                        "--force",
+                        "--no-backup",
+                    ])
+                    .arg(&file)
+                    .assert()
+                    .code(1)
+                    .stdout("")
+                    .stderr(predicate::str::contains("missing closing delimiter"));
+                assert_eq!(
+                    std::fs::read(file).unwrap(),
+                    input.as_bytes(),
+                    "{mode} {script}"
+                );
+            }
         }
     }
 }
