@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(PartialEq, Eq, Hash)]
 enum OutputKey {
@@ -12,11 +13,37 @@ enum OutputKey {
     New(PathBuf),
 }
 
+#[derive(PartialEq, Eq)]
+struct OutputSnapshot {
+    identity: FileIdentity,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl OutputSnapshot {
+    fn capture(file: &File, identity: FileIdentity) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        // A sed write destination can be writable without being readable.
+        let metadata = file.metadata()?;
+        Ok(Self {
+            identity,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 pub(super) struct StagedOutputs {
     budget: ScratchBudget,
     files: Vec<ScratchFile>,
     by_key: HashMap<OutputKey, usize>,
-    destinations: Vec<(PathBuf, Option<FileIdentity>, usize)>,
+    destinations: Vec<(PathBuf, Option<OutputSnapshot>, usize)>,
 }
 
 impl StagedOutputs {
@@ -40,10 +67,13 @@ impl StagedOutputs {
     pub(super) fn open(
         &mut self,
         path: &Path,
-        identity: Option<FileIdentity>,
+        existing: Option<(&File, FileIdentity)>,
     ) -> Result<(File, usize)> {
-        let key = if let Some(identity) = identity {
-            OutputKey::Existing(identity)
+        let snapshot = existing
+            .map(|(file, identity)| OutputSnapshot::capture(file, identity))
+            .transpose()?;
+        let key = if let Some(snapshot) = &snapshot {
+            OutputKey::Existing(snapshot.identity)
         } else {
             path_policy::probe_output_parent(path)?;
             OutputKey::New(path_policy::file_location(path)?.context("Missing output parent")?)
@@ -58,7 +88,7 @@ impl StagedOutputs {
             index
         };
         let scratch = self.files[index].reopen()?;
-        self.destinations.push((path.to_owned(), identity, index));
+        self.destinations.push((path.to_owned(), snapshot, index));
         Ok((scratch, index))
     }
 
@@ -84,9 +114,9 @@ impl StagedOutputs {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
-        for (path, identity, _) in &self.destinations {
-            if let Some(identity) = identity {
-                Self::reopen_target(path, *identity)?;
+        for (path, snapshot, _) in &self.destinations {
+            if let Some(snapshot) = snapshot {
+                Self::reopen_target(path, snapshot)?;
             } else {
                 ensure!(
                     path_policy::validate_operand(path)?.is_none(),
@@ -99,11 +129,12 @@ impl StagedOutputs {
         Ok(())
     }
 
-    fn reopen_target(path: &Path, identity: FileIdentity) -> Result<File> {
+    fn reopen_target(path: &Path, snapshot: &OutputSnapshot) -> Result<File> {
         let destination = path_policy::open_untruncated_output(path, false)?;
+        let identity = FileIdentity::of(&destination)?;
         ensure!(
-            FileIdentity::of(&destination)? == identity,
-            "Script output changed identity after preparation: {}",
+            OutputSnapshot::capture(&destination, identity)? == *snapshot,
+            "Script output changed after preparation: {}",
             path.display()
         );
         Ok(destination)
@@ -113,14 +144,14 @@ impl StagedOutputs {
         self.verify()?;
         let mut published = vec![false; self.files.len()];
         let mut applied = Vec::new();
-        for (position, (path, identity, index)) in self.destinations.iter().enumerate() {
+        for (position, (path, snapshot, index)) in self.destinations.iter().enumerate() {
             if published[*index] {
                 continue;
             }
             let result = (|| -> Result<()> {
                 let mut source = self.files[*index].reopen()?;
-                let mut destination = if let Some(identity) = identity {
-                    let file = Self::reopen_target(path, *identity)?;
+                let mut destination = if let Some(snapshot) = snapshot {
+                    let file = Self::reopen_target(path, snapshot)?;
                     path_policy::truncate_output(&file, path)?;
                     file
                 } else {

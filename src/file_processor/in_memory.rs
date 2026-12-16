@@ -941,7 +941,7 @@ impl FileProcessor {
                                 let (file, index) = staged
                                     .lock()
                                     .expect("staged outputs lock")
-                                    .open(path, identity)
+                                    .open(path, file.as_ref().zip(identity))
                                     .map_err(|error| script_output_error(path, error))?;
                                 (file, Some((index, 0)))
                             } else {

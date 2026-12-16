@@ -752,33 +752,73 @@ def check_staged_script_outputs(target):
 
             (root / "side").unlink()
             (root / "first").write_bytes(b"x\n")
-            pending = subprocess.Popen(
-                [cli, "-B", "--jobs", "8", "--interactive", "--json",
-                 "--no-backup", "--force", "s/x/y/\nw side", "first"],
-                cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            def check_changed_output(opts, script, change, diagnostic_text):
+                pending = subprocess.Popen(
+                    [*opts, "--interactive", script, "first"],
+                    cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    prompt = bytearray()
+                    deadline = time.monotonic() + 10
+                    while not prompt.endswith(b"[y/N] "):
+                        ready, _, _ = select.select(
+                            [pending.stderr], [], [], max(0, deadline - time.monotonic())
+                        )
+                        assert ready, prompt
+                        chunk = os.read(pending.stderr.fileno(), 4096)
+                        assert chunk, prompt
+                        prompt.extend(chunk)
+                    change()
+                    expected_side = (root / "side").read_bytes()
+                    report, diagnostic = pending.communicate(b"y\n", timeout=15)
+                    assert pending.returncode == 1, (script, opts, diagnostic)
+                    assert diagnostic_text in diagnostic and b"side" in diagnostic, diagnostic
+                    assert len(json.loads(report)["files"]) == 1
+                    assert (root / "first").read_bytes() == b"x\n"
+                    assert (root / "side").read_bytes() == expected_side
+                    assert not list((root / "home").rglob("operation.json"))
+                    assert not list((root / "tmp").iterdir())
+                    assert not list(root.rglob(".sedx-rewrite-*"))
+                finally:
+                    if pending.poll() is None:
+                        pending.kill()
+                        pending.communicate()
+
+            side = root / "side"
+
+            def appear():
+                assert not side.exists()
+                side.write_bytes(b"new destination\n")
+
+            def edit_in_place():
+                before = side.stat()
+                side.write_bytes(b"edit\n")
+                # Keep size and mtime identical. Linux ctime still records the edit.
+                os.utime(side, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = side.stat()
+                assert after.st_ino == before.st_ino
+                assert after.st_size == before.st_size
+                assert after.st_mtime_ns == before.st_mtime_ns
+
+            def replace():
+                replacement = root / "replacement"
+                replacement.write_bytes(b"new inode\n")
+                replacement.replace(side)
+
+            check_changed_output(
+                (cli, "-B", "--jobs", "8", "--json"),
+                "s/x/y/\nw side", appear, b"appeared",
             )
-            try:
-                prompt = bytearray()
-                deadline = time.monotonic() + 10
-                while not prompt.endswith(b"[y/N] "):
-                    ready, _, _ = select.select([pending.stderr], [], [], max(0, deadline - time.monotonic()))
-                    assert ready, prompt
-                    chunk = os.read(pending.stderr.fileno(), 4096)
-                    assert chunk, prompt
-                    prompt.extend(chunk)
-                assert not (root / "side").exists()
-                before = (root / "first").read_bytes()
-                (root / "side").write_bytes(b"new destination\n")
-                report, diagnostic = pending.communicate(b"y\n", timeout=15)
-                assert pending.returncode == 1 and b"appeared" in diagnostic, diagnostic
-                assert len(json.loads(report)["files"]) == 1
-                assert (root / "first").read_bytes() == before
-                assert (root / "side").read_bytes() == b"new destination\n"
-            finally:
-                if pending.poll() is None:
-                    pending.kill()
-                    pending.communicate()
+            for dialect in ("-B", "-E"):
+                for command in ("w side", "W side", "1{\nW side\n}"):
+                    for mode in ((), ("--streaming",), ("--no-streaming",)):
+                        for jobs in (1, 2, 4, 8):
+                            opts = (cli, dialect, *mode, "--jobs", str(jobs), "--json")
+                            for script in (command, "s/x/y/\n" + command):
+                                for change in (edit_in_place, replace):
+                                    side.write_bytes(b"keep\n")
+                                    check_changed_output(opts, script, change, b"changed")
 
             (root / "side").write_bytes(b"keep\n")
             side_only = run(cli, "-B", "--jobs", "1", "--interactive", "--json",
@@ -788,7 +828,7 @@ def check_staged_script_outputs(target):
             assert not list((root / "tmp").iterdir())
         finally:
             protected.chmod(0o755)
-        print("Script outputs: operand order, preparation failure, decline/accept, one JSON and GNU sed bytes")
+        print("Script outputs: operand order, preparation failure, decline/accept, destination snapshots, one JSON and GNU sed bytes")
 
 
 def check_expanding_replacement(target):
