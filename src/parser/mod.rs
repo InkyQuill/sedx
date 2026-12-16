@@ -90,18 +90,22 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
     None
 }
 
-fn decode_script_file_text_line_endings(text: &str) -> String {
+fn decode_text_line_endings(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let prefix = body.trim_end_matches('\\');
-        result.push_str(prefix);
-        // Backslash pairs end in a literal backslash. An odd backslash
-        // consumes the line ending, which is already represented by LF.
-        let backslashes = &body[prefix.len()..];
-        result.push_str(&backslashes[..backslashes.len() / 2]);
-        if line.ends_with('\n') {
-            result.push('\n');
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(quoted @ ('\\' | '\n')) => result.push(quoted),
+                // Other text escapes are outside line continuation handling.
+                Some(other) => {
+                    result.push(ch);
+                    result.push(other);
+                }
+                None => {}
+            }
+        } else {
+            result.push(ch);
         }
     }
     result
@@ -250,31 +254,25 @@ fn parse_commands<'a>(
             let in_script_file = parser
                 .and_then(|parser| parser.script_file_end_from_tail)
                 .is_some_and(|tail_len| input.len() > tail_len);
-            if in_script_file && matches!(ch, 'a' | 'i' | 'c')
-                || comma.is_some() && matches!(ch, 'a' | 'i')
+            let text_args = args.trim_start_matches([' ', '\t']);
+            if matches!(ch, 'a' | 'i' | 'c')
+                && (in_script_file
+                    || text_args.starts_with('\\')
+                    || comma.is_some() && matches!(ch, 'a' | 'i'))
             {
-                let args = args.trim_start_matches([' ', '\t']);
-                if !in_script_file && (args.is_empty() || args.starts_with('\n')) {
+                if !in_script_file && (text_args.is_empty() || text_args.starts_with('\n')) {
                     bail!("missing text for '{ch}' command");
                 }
-                let (text, lead_len) = match args.strip_prefix('\\') {
+                let (text, lead_len) = match text_args.strip_prefix('\\') {
                     Some(text) if text.starts_with('\n') => (&text[1..], 0),
                     // GNU sed consumes the inline lead-in before scanning escapes.
-                    // An initial backslash here cannot continue the physical line.
-                    Some(text) if in_script_file => {
-                        (text, text.chars().next().map_or(0, char::len_utf8))
-                    }
-                    Some(text) => (text, 0),
-                    None => (args, 0),
+                    Some(text) => (text, text.chars().next().map_or(0, char::len_utf8)),
+                    None => (text_args, 0),
                 };
                 let end = lead_len
                     + find_unescaped(&text[lead_len..], |ch| ch == '\n')
                         .unwrap_or(text.len() - lead_len);
-                let text_arg = if in_script_file {
-                    decode_script_file_text_line_endings(&text[..end])
-                } else {
-                    text[..end].replace("\\\n", "\n")
-                };
+                let text_arg = decode_text_line_endings(&text[..end]);
                 let addr_part = &input[..pos];
                 let command = match ch {
                     'c' => Command::Change {
@@ -321,14 +319,9 @@ fn parse_commands<'a>(
                     )?;
                     tail
                 }
-                'i' | 'a' | 'c' => args.strip_prefix('\\').unwrap_or(args),
                 _ => args,
             };
-            let has_literal_braces = matches!(
-                ch,
-                'i' | 'a' | 'c' | 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
-            );
-            let command_char = ch;
+            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
@@ -337,7 +330,7 @@ fn parse_commands<'a>(
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
                     ';' => return argument_depth == 0,
-                    '\n' if !matches!(command_char, 'i' | 'a' | 'c') => return true,
+                    '\n' => return true,
                     _ => {}
                 }
                 false

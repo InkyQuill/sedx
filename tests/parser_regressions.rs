@@ -458,17 +458,17 @@ fn grouped_substitution_with_literal_separator_works_in_both_file_modes() {
 }
 
 #[test]
-fn text_commands_preserve_braces_before_a_separator() {
+fn text_commands_preserve_braces_before_a_newline() {
     let home = TempDir::new().unwrap();
     for (text_command, expected) in [
         (r"a\{marker}", "foo\n{marker}\n"),
         (r"a\{one;:two}", "foo\n{one;:two}\n"),
-        (r"{a\{marker}}", "foo\n{marker}\n"),
-        (r"{{a\{猫;{inner;:two}}}}", "foo\n{猫;{inner;:two}}\n"),
+        ("{a\\{marker}\n}", "foo\n{marker}\n"),
+        ("{{a\\{猫;{inner;:two}}\n}}", "foo\n{猫;{inner;:two}}\n"),
         (r"i\{marker}", "{marker}\nfoo\n"),
         (r"c\{marker}", "{marker}\n"),
     ] {
-        let script = format!("{text_command};:done");
+        let script = format!("{text_command}\n:done");
         assert_eq!(parse_sed_expression(&script).unwrap().len(), 2);
         common::sedx_isolated(home.path())
             .arg(text_command)
@@ -493,13 +493,14 @@ fn text_commands_preserve_braces_before_a_separator() {
 
 #[test]
 fn closing_brace_ends_a_group_after_a_text_command() {
-    let commands = parse_sed_expression(r"{a\marker};p").unwrap();
+    let commands = parse_sed_expression("{a\\marker\n};p").unwrap();
     assert!(matches!(
         commands.as_slice(),
         [Command::Group { commands, .. }, Command::Print { .. }]
             if matches!(commands.as_slice(), [Command::Append { text, .. }] if text == "marker")
     ));
     assert!(parse_sed_expression("p}").is_err());
+    assert!(parse_sed_expression(r"{a\marker}").is_err());
 }
 
 #[test]
@@ -616,7 +617,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         ("{s/foo/bar/sg}", "bar\n"),
         ("{s/foo/bar/sg;:g}", "bar\n"),
         ("{s/FOO/bar/i}", "bar\n"),
-        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n"),
+        ("{s/FOO/bar/i;i\\hello\n}", "hello\nbar\n"),
     ] {
         common::sedx_isolated(home.path())
             .arg(script)
@@ -635,7 +636,7 @@ fn substitution_requires_a_separator_before_the_next_command() {
         ("{s/foo/bar/2; p; p; p}", "foo\n"),
         ("{s/foo/bar/;d}", ""),
         ("{s/foo/bar/;/bar/d}", ""),
-        (r"{s/FOO/bar/i;i\hello}", "hello\nbar\n"),
+        ("{s/FOO/bar/i;i\\hello\n}", "hello\nbar\n"),
     ] {
         for mode in ["--streaming", "--no-streaming"] {
             let path = common::write_file(home.path(), "input.txt", "foo\n");

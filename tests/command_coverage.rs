@@ -755,8 +755,8 @@ fn next_keeps_default_output_in_file_and_out_of_print_reports() {
         ("{s/a/X/p;n;s/a/Y/p}", false),
         ("s/a/X/p;n;s/a/Y/p;q", false),
         ("{s/a/X/p;n;s/a/Y/p;q}", false),
-        (r"s/a/X/p;n;2i\Z;s/a/Y/p;q", true),
-        (r"{s/a/X/p;n;2i\Z;s/a/Y/p;q}", true),
+        ("s/a/X/p;n;2i\\Z\ns/a/Y/p;q", true),
+        ("{s/a/X/p;n;2i\\Z\ns/a/Y/p;q}", true),
     ] {
         for (input, rewritten, prints) in [
             ("aaa\naaa\n", "Xaa\nYaa\n", &["Xaa", "Yaa"][..]),
@@ -907,7 +907,7 @@ fn quiet_multiline_substitution_still_writes_append_output() {
     check_substitution_changes(
         false,
         &["-n"],
-        &[r"s/a/X\nY/p;a\Z", r"{s/a/X\nY/p;a\Z}"],
+        &[r"s/a/X\nY/p;a\Z", "{s/a/X\\nY/p;a\\Z\n}"],
         "aaa\n",
         "X\nYaa\nZ\n",
         &["X\nYaa"],
@@ -926,7 +926,7 @@ fn append_reports_output_line_after_multiline_substitution_in_an_earlier_cycle()
         &[],
         &[
             r"s/a/X\nY/p;2a\Z",
-            r"{s/a/X\nY/p;2a\Z}",
+            "{s/a/X\\nY/p;2a\\Z\n}",
             r"1s/a/X\nY/p;n;2a\Z",
         ],
         "aaa\nbbb\n",
@@ -947,7 +947,7 @@ fn insert_reports_output_line_after_multiline_substitution() {
         &[],
         &[
             r"1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z",
-            r"{1s/a/X\nY/p;2s/b/Q\nR/p;2i\Z}",
+            "{1s/a/X\\nY/p;2s/b/Q\\nR/p;2i\\Z\n}",
         ],
         "aaa\nbbb\n",
         "X\nYaa\nZ\nQ\nRbb\n",
@@ -967,7 +967,7 @@ fn change_reports_output_line_after_multiline_substitution() {
     check_substitution_changes(
         false,
         &[],
-        &[r"1s/a/X\nY/p;2c\Z", r"{1s/a/X\nY/p;2c\Z}"],
+        &[r"1s/a/X\nY/p;2c\Z", "{1s/a/X\\nY/p;2c\\Z\n}"],
         "aaa\nbbb\n",
         "X\nYaa\nZ\n",
         &["X\nYaa"],
@@ -994,10 +994,10 @@ fn successive_substitutions_report_output_lines_across_cycles() {
             &[
                 r"1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z",
                 r"1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z",
-                r"{1s/a/X\nY/p;n;2s/b/Q\nR/p;2a\Z}",
+                "{1s/a/X\\nY/p;n;2s/b/Q\\nR/p;2a\\Z\n}",
             ][..],
         ),
-        (&["-n"][..], &[r"{1s/a/X\nY/p;2s/b/Q\nR/p;2a\Z}"][..]),
+        (&["-n"][..], &["{1s/a/X\\nY/p;2s/b/Q\\nR/p;2a\\Z\n}"][..]),
     ] {
         check_substitution_changes(
             false,
@@ -1200,14 +1200,20 @@ fn explicit_prints_are_reported_in_order_and_only_selected_text_is_written() {
 fn deferred_appends_are_written_in_order_when_printing_quietly() {
     let home = TempDir::new().unwrap();
     for (script, data, expected) in [
-        (r"s/a/X/p;1a\Z;1a\W", "aa\n", "Xa\nZ\nW\n"),
-        (r"s/a/X/p;1a\Z;d", "aa\n", "Xa\nZ\n"),
-        (r"s/a/X/p;1a\Z;1c\W", "aa\n", "Xa\nW\nZ\n"),
-        (r"s/a/X/p;1a\Z;n;p", "aa\nbb\n", "Xa\nZ\nbb\n"),
-        (r"s/a/X/p;1a\Z;n", "aa\n", "Xa\nZ\n"),
+        ("s/a/X/p;1a\\Z\n1a\\W", "aa\n", "Xa\nZ\nW\n"),
+        ("s/a/X/p;1a\\Z\nd", "aa\n", "Xa\nZ\n"),
+        ("s/a/X/p;1a\\Z\n1c\\W", "aa\n", "Xa\nW\nZ\n"),
+        ("s/a/X/p;1a\\Z\nn;p", "aa\nbb\n", "Xa\nZ\nbb\n"),
+        ("s/a/X/p;1a\\Z\nn", "aa\n", "Xa\nZ\n"),
     ] {
         for mode in ["--streaming", "--no-streaming"] {
-            for expression in [script.to_owned(), format!("{{{script}}}")] {
+            for expression in [
+                script.to_owned(),
+                format!(
+                    "{{{script}
+}}"
+                ),
+            ] {
                 let file = write_file(home.path(), "input", data);
                 let result = sedx_isolated(home.path())
                     .args([mode, "--json", "--force", "--no-backup", "-n", &expression])
@@ -1218,7 +1224,7 @@ fn deferred_appends_are_written_in_order_when_printing_quietly() {
                     serde_json::from_slice(&result.get_output().stdout).unwrap();
                 let report = &json["files"][0];
                 assert_eq!(report["is_streaming"], mode == "--streaming");
-                let prints = if script.ends_with(";n;p") {
+                let prints = if script.ends_with("\nn;p") {
                     serde_json::json!(["Xa", "bb"])
                 } else {
                     serde_json::json!(["Xa"])
@@ -1280,7 +1286,7 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
             "aa\nbb\n", "s/a/X/p;", "1d", ";n", "bb\n", "Xa\n", snapshots,
         ),
         (
-            "aa\nbb\n", "s/a/X/p;", r"1c\Z", ";n", "Z\nbb\n", "Xa\nZ\n", snapshots,
+            "aa\nbb\n", "s/a/X/p;", r"1c\Z", "\nn", "Z\nbb\n", "Xa\nZ\n", snapshots,
         ),
         // GNU sed emits only aa (or nothing under -n). In SedX file mode
         // the unreachable substitution and print cannot authorize a rewrite.
@@ -1332,7 +1338,7 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
             "aa\nbb\n",
             "s/a/X/p;N;",
             r"2c\Z",
-            ";p",
+            "\np",
             "Z\n",
             "Xa\nZ\n",
             snapshots,
@@ -1358,8 +1364,8 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
     ] {
         for script in [
             format!("{before}{exit}{after}"),
-            format!("{before}{{{exit}}}{after}"),
-            format!("{before}{{{{{exit}}}}}{after}"),
+            format!("{before}{{{exit}\n}}{after}"),
+            format!("{before}{{{{{exit}\n}}}}{after}"),
         ] {
             for (flags, output) in [(&[][..], normal), (&["-n"][..], quiet)] {
                 for mode in ["--streaming", "--no-streaming"] {
@@ -1424,19 +1430,19 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
             vec![replaced(1, "aa", "Xa"), removed(2, "bb")],
         ),
         (
-            r"s/a/X/p;N;{{2c\Z}}",
+            "s/a/X/p;N;{{2c\\Z\n}}",
             "aa\nbb\n",
             false,
             vec![replaced(1, "aa", "Z"), removed(2, "bb")],
         ),
         (
-            r"s/a/X/p;N;{{2c\Z}}",
+            "s/a/X/p;N;{{2c\\Z\n}}",
             "aa\nbb\n",
             true,
             vec![replaced(1, "aa", "Xa"), replaced(2, "bb", "Z")],
         ),
         (
-            r"n;N;2,3{3c\Z}",
+            "n;N;2,3{3c\\Z\n}",
             "first\nsecond\nthird\n",
             false,
             vec![replaced(2, "second", "Z"), removed(3, "third")],
@@ -1540,8 +1546,8 @@ fn cycle_exit_reports_each_physical_line_of_change_after_n() {
     let input = "aa\nbb\n";
     for address in ["", "2", "1,2"] {
         for replacement in ["Z", "Z\nW"] {
-            let change = format!("{address}c\\{replacement}");
-            for script in [format!("N;{change}"), format!("{{N;{{{change}}}}}")] {
+            let change = format!("{address}c\\{}", replacement.replace('\n', "\\\n"));
+            for script in [format!("N;{change}"), format!("{{N;{{{change}\n}}}}")] {
                 let mut expected = vec![serde_json::json!({
                     "line_number": 1, "change_type": "modified", "content": "Z", "old_content": "aa"
                 })];
@@ -1608,7 +1614,7 @@ fn cycle_exit_reports_previously_printed_lines_when_discarding_pattern() {
         ("p;N;P;d", "aa\naa\n", json!(["aa", "aa"]), json!([])),
         (r"p;N;2c\Z", "aa\nZ\n", json!(["aa"]), json!([replaced])),
         (
-            "{{p;N;2c\\Z\nW}};p",
+            "{{p;N;2c\\Z\\\nW\n}};p",
             "aa\nZ\nW\n",
             json!(["aa"]),
             json!([replaced, added]),

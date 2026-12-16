@@ -74,7 +74,7 @@ In GNU sed, `1~2` alone selects odd lines. In `1~2,4`, odd lines are possible st
 
 A relative end address `+N` counts forward from the input line where the range actually opened. `~N` closes at the next multiple of `N`. A `c` with no address emits its replacement on every visit, including inside an addressed group. A range that remains open at EOF emits no replacement.
 
-Separate consecutive commands with a semicolon, including after a closing group brace. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
+Separate consecutive commands with a semicolon or a physical newline. After the text of an `a`, `i` or `c` command, use a physical newline. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
 
 Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.
 
@@ -96,7 +96,9 @@ The explicit prints from `p`, `P`, `=`, `F` and `s///p` appear in command order.
 
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
 
-In `i`, `a` and `c` text, `r`, `R`, `w` and `W` filenames, and branch labels, brace pairs and the semicolons they enclose are literal. For example, `{a\{one;two};p}` appends `{one;two}` and runs `p`, and `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
+For `a`, `i` and `c`, begin the text after the command's backslash, on the same line or on the next line. A backslash before a physical newline includes that newline in the text. A pair of backslashes writes one literal backslash. An unescaped newline ends the text, and semicolons and braces within the text are literal. Put a group's closing brace on a new line after the text.
+
+In `r`, `R`, `w` and `W` filenames and branch labels, brace pairs and the semicolons they enclose are literal. For example, `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
 
 For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
 

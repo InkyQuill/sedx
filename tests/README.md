@@ -95,13 +95,11 @@ transformed data to stdout. SedX writes transformed bytes to disk and reports
 explicit prints in the JSON `printed_lines` array. The suite also checks
 preview and apply, backup payloads, rollback and identity of unchanged files.
 
-The insertion cases preserve two forms from the audit. GNU sed uses a
-backslash followed by a physical newline before the inserted text, followed
-by a newline before the next command. The corresponding SedX form uses
-inline text and semicolon separators. The line-number control also runs
-the original GNU form through all three SedX routes to track that parser gap.
-The test runner requires the audited IDs and controls independently of the
-fixture records. Both script forms are mandatory for the line-number control.
+The insertion cases cover text starting after the command's backslash on
+either the same line or the next physical line. A newline separates the text
+from the next command. The line-number control runs both script forms through
+all three SedX routes. The test runner requires the audited IDs and controls
+independently of the fixture records. Both script forms are mandatory for the line-number control.
 
 For a new case, add an ID, source task, locale, dialect, input, scripts and
 the GNU sed 4.10 observation. JSON strings represent UTF-8 bytes and arrays

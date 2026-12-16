@@ -386,12 +386,7 @@ fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> (String
         if script.ends_with('\r') {
             synthetic_lf_after_cr.push(script.len());
         }
-        let trailing_slashes = script.bytes().rev().take_while(|&b| b == b'\\').count();
         script.push('\n');
-        if trailing_slashes % 2 == 0 {
-            // End SedX's inline text form, which can contain bare LF.
-            script.push(';');
-        }
         script.push_str(&fragment);
     }
     (script, synthetic_lf_after_cr)
