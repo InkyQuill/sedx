@@ -6,7 +6,7 @@ edit:completion:arg-completer[sedx] = [@args]{
     }
 
     fn backup-subcommands {
-        put list show restore remove prune
+        put list show restore remove prune status schedule
     }
 
     fn options {
@@ -52,6 +52,12 @@ edit:completion:arg-completer[sedx] = [@args]{
     # If the second arg is a subcommand, complete accordingly
     let cmd = $args[1]
     if (eq $cmd backup) {
+        if (>= (count $args) 4) {
+            if (eq $args[2] schedule) {
+                put enable disable status
+                return
+            }
+        }
         # If we have a third arg, complete it as backup subcommand or option
         if (>= (count $args) 2) {
             # After 'backup', suggest subcommands or options

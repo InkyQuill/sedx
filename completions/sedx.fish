@@ -44,5 +44,9 @@ complete -c sedx -n "__fish_sedx_using_command backup" -xa restore -d "Restore f
 complete -c sedx -n "__fish_sedx_using_command backup" -xa remove -d "Remove a backup"
 complete -c sedx -n "__fish_sedx_using_command backup" -xa prune -d "Remove old backups"
 
+complete -c sedx -n "__fish_sedx_using_command backup" -xa status -d "Show backup storage and schedule"
+complete -c sedx -n "__fish_sedx_using_command backup" -xa schedule -d "Manage daily cleanup"
+complete -c sedx -n "__fish_seen_subcommand_from backup; and __fish_seen_subcommand_from schedule" -xa "enable disable status"
+
 # rollback subcommand - suggest backup IDs
 complete -c sedx -n "__fish_sedx_using_command rollback" -a "(__fish_sedx_backup_ids)"

@@ -972,8 +972,9 @@ fn check_file_contract(mode: &str) {
 
     let operations: Vec<_> = fs::read_dir(backups)
         .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .collect();
     assert_eq!(operations.len(), 1);
     let operation = operations[0].path();
     let metadata: Value =
@@ -981,7 +982,8 @@ fn check_file_contract(mode: &str) {
     assert_eq!(metadata["files"].as_array().unwrap().len(), 1);
     let payload = operation.join(metadata["files"][0]["backup_path"].as_str().unwrap());
     let mut original = Vec::new();
-    flate2::read::GzDecoder::new(File::open(payload).unwrap())
+    zstd::stream::read::Decoder::new(File::open(payload).unwrap())
+        .unwrap()
         .read_to_end(&mut original)
         .unwrap();
     assert_eq!(original, input);
@@ -1724,8 +1726,8 @@ fn invalid_utf8_survives_preview_edit_and_rollback() {
         assert_eq!(fs::read(&file).unwrap(), b"X\r\n\xffafter");
         let operation = fs::read_dir(backups)
             .unwrap()
-            .next()
-            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().is_dir())
             .unwrap()
             .path();
         let metadata: Value =
@@ -1849,8 +1851,9 @@ fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
 
             let operations: Vec<_> = fs::read_dir(backups)
                 .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
+                .map(Result::unwrap)
+                .filter(|entry| entry.path().is_dir())
+                .collect();
             assert_eq!(operations.len(), 1);
             let metadata: Value = serde_json::from_slice(
                 &fs::read(operations[0].path().join("operation.json")).unwrap(),

@@ -1110,7 +1110,10 @@ fn backup_contains_only_unique_changed_inputs() {
             .assert()
             .success();
 
-        let entries: Vec<_> = std::fs::read_dir(backups).unwrap().collect();
+        let entries: Vec<_> = std::fs::read_dir(backups)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .collect();
         assert_eq!(entries.len(), 1);
         let operation = entries.into_iter().next().unwrap().unwrap().path();
         let metadata: Value =
@@ -1167,7 +1170,10 @@ fn restored_crlf_is_neither_rewritten_nor_backed_up() {
                 assert_eq!(backups.exists(), change_input);
             }
 
-            let entries: Vec<_> = std::fs::read_dir(backups).unwrap().collect();
+            let entries: Vec<_> = std::fs::read_dir(backups)
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+                .collect();
             assert_eq!(entries.len(), 1);
             let operation = entries.into_iter().next().unwrap().unwrap().path();
             let metadata: Value =

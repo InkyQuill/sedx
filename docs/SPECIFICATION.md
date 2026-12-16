@@ -117,24 +117,26 @@ The parser consumes the backslash quoting a field delimiter. In a pattern the re
 
 ## Backup storage
 
-By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and a separate gzip payload for each input file, including files with the same basename. New archives record absolute destinations, so rollback can run from a different working directory. Use the complete operation ID. If an unreadable archive prevents SedX from identifying the newest backup, choose a backup by ID.
+An edit stores one independent snapshot under `~/.sedx/backups/ID/` by default. SedX compresses the prepared input bytes with zstd level 1, streams a validation pass, and publishes the completed directory before changing the inputs. The version 2 `operation.json` records the timestamp, expression, absolute original paths, unique relative payload names, codec, original and compressed sizes, and BLAKE3 checksums. The decoded checksum also binds the bytes to the operation, entry and destination. Coordinated replacement of a payload and its metadata can evade these checks. Keep the store and destination directories under your control.
 
-Before replacing any files, restore checks the metadata, the archive layout, and each payload and destination. Symbolic links in archive entries and destination paths are rejected. Restore can recreate a missing file when its parent directory still exists. Invalid metadata, missing or corrupt payloads, and ambiguous archives leave the current files and the backup in place. Once validation succeeds, restore replaces each file individually. If a replacement fails, earlier replacements may already have completed and the backup stays available for retry.
+Restore validates the full layout, destinations, and all payloads before replacing the first file. Missing, truncated or corrupt payloads leave the current files and snapshot available. SedX rejects symbolic links and can recreate missing files when their parent directories exist. A journal allows the next operation that changes the store to resume a rollback interrupted during replacement. Retrying that rollback finishes the same operation. Recovery checks for changes and preserves the current files and snapshot if it detects a conflict. SedX requires read and write access to existing targets before replacing any file. Automatic recovery checks the bytes and access of pending targets before continuing. If required access is denied, SedX stops and retains the snapshot. An interrupted permission record from an older development build requires manual recovery. On Unix, staging starts with owner-only permissions. Existing targets retain their permissions, and recreated targets are accessible only to the owner. The snapshot is removed once all replacements succeed. Individual target replacements are visible as they happen. Mutating backup commands remove abandoned temporary journal records.
 
-Each new gzip payload records the operation ID, entry name, and absolute destination. This detects a disagreement between the payload and metadata. Coordinated replacement of both can evade the check. Keep the backup store and destination directories under your control during restore.
+Version 1 bound gzip, older gzip and raw legacy archives remain readable. Legacy formats without a binding use the saved destination. Duplicate legacy records for the same payload and destination restore once. If an unreadable operation prevents SedX from choosing the newest backup, use an explicit ID.
 
-Older gzip and uncompressed archives remain usable when each payload maps to a single destination and the saved paths pass validation. Identical records for the same payload and destination are restored once. Older metadata is trusted for the recorded destination because its payloads lack an independent destination record.
+The store lock serializes snapshot publication and edits with restore, removal and pruning. After a successful backed-up edit, maintenance removes expired snapshots first, then the oldest remaining operations until both the byte and count limits fit. The last snapshot can expire. Size means the bytes of the compressed files plus archive metadata. An operation that alone exceeds the budget, or cannot be staged in available space, fails before rewriting the inputs. Existing snapshots are retained on that failure.
 
 | Command | Behavior |
 | --- | --- |
-| `backup list [-v]` | Lists backups, with optional metadata. |
+| `backup list [-v]`, `history` | Lists backups and operation history. |
 | `backup show ID` | Displays metadata for the selected backup. |
-| `backup restore ID`, `rollback [ID]` | Restores saved files to their recorded paths. `rollback` without an ID selects the newest backup. Successful restore removes the backup. |
+| `backup restore ID`, `rollback [ID]` | Restores files to their recorded paths. Without an ID, rollback selects the newest backup. |
 | `backup remove ID [-f]` | Removes a backup, with confirmation unless forced. |
-| `backup prune --keep=N` or `backup prune --keep-days=N` | Deletes backups outside the selected retention window without prompting. |
-| `status`, `history` | Displays backup status and operation history. |
+| `backup prune` | Applies configured age, size and count limits immediately, without prompting. |
+| `backup prune --keep=N` or `backup prune --keep-days=N` | Applies the explicitly selected count or age filter. With both, the age filter takes precedence. |
+| `backup status`, `status` | Displays the store path, volume, count, retention limits, and scheduling information. |
+| `backup schedule enable/disable/status` | Registers, removes, or inspects daily cleanup for the selected store. Repeating enable updates the executable and state directory for that store. |
 
-`SEDX_HOME` overrides the home directory used to resolve `.sedx/` for configuration and backups. Set it consistently across the complete workflow. `--backup-dir` and `backup.backup_dir` affect creation only in the current CLI. The management commands resolve the standard store under the selected home.
+The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and backup management. `SEDX_HOME` selects the home containing `.sedx/` for configuration and the default store. A scheduled job records the absolute executable, store and configuration home. Changing the store path creates a separate registration. Disable the old registration with its original path before moving or uninstalling SedX.
 
 ## Configuration
 
@@ -142,9 +144,11 @@ Older gzip and uncompressed archives remain usable when each payload maps to a s
 
 | TOML field | Default | Purpose |
 | --- | --- | --- |
-| `backup.max_size_gb` | `2.0` | Accepted setting. Backup creation uses a fixed warning threshold of 2 GiB. |
-| `backup.max_disk_usage_percent` | `60.0` | Accepted setting. Backup creation uses a fixed limit of 60% of free space. |
-| `backup.backup_dir` | Unset | Optional destination for backup creation. |
+| `backup.max_size_gb` | `2.0` | Total snapshot size in decimal GB (2,000,000,000 bytes by default). |
+| `backup.keep_days` | `7` | Snapshot expires once its age exceeds this many 24-hour days. |
+| `backup.keep_operations` | `50` | Maximum retained operations. |
+| `backup.max_disk_usage_percent` | `60.0` | Legacy field accepted for existing configurations. Staging uses actual available bytes. |
+| `backup.backup_dir` | Unset | Optional storage path for edits and backup management. |
 | `compatibility.show_warnings` | `true` | Enables compatibility warnings for default regex mode. |
 | `processing.context_lines` | `2` | Accepted setting. Use the CLI context flags to override the displayed default. |
 | `processing.max_memory_mb` | `100` | Size threshold used for streaming selection. |

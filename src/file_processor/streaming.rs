@@ -41,15 +41,38 @@ impl PreparedRewrite {
         })
     }
 
+    pub fn original_for_backup(&self) -> Result<File> {
+        let mut original = self.original.try_clone()?;
+        original.rewind()?;
+        Ok(original)
+    }
+
     pub fn verify(&mut self, path: &Path) -> Result<()> {
         self.original.rewind()?;
         let mut original = BufReader::new(&self.original);
         let mut current = BufReader::new(
-            path_policy::open_input(path)
+            path_policy::open_edit_target(path)
                 .with_context(|| format!("Cannot recheck {} after preview", path.display()))?,
         );
         if !same_bytes(&mut original, &mut current)? {
             anyhow::bail!("{} changed after preview. Run sedx again.", path.display());
+        }
+        Ok(())
+    }
+
+    pub fn verify_for_backup_commit(&mut self, path: &Path) -> Result<()> {
+        self.verify(path)?;
+        if matches!(self.destination, RewriteDestination::InPlace) {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let bytes = self.rewritten.as_file().metadata()?.len();
+            anyhow::ensure!(
+                fs2::available_space(parent)? >= bytes,
+                "Not enough temporary space to safely rewrite {} ({bytes} bytes). Free space and retry.",
+                path.display(),
+            );
         }
         Ok(())
     }
@@ -86,8 +109,7 @@ fn same_bytes(left: &mut impl BufRead, right: &mut impl BufRead) -> io::Result<b
 }
 
 fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
-    let metadata =
-        path_policy::validate_operand(path)?.context("Rewrite destination disappeared")?;
+    let metadata = path_policy::open_edit_target(path)?.metadata()?;
     file.as_file().set_permissions(metadata.permissions())?;
     file.persist(path)
         .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;

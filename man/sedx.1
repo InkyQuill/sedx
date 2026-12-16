@@ -155,7 +155,7 @@ Restore files from a backup (alias for \fBrollback\fR).
 Permanently delete a backup.
 .TP
 \fBsedx backup prune\fR [\fB--keep\fR=\fIN\fR] [\fB--keep-days\fR=\fIN\fR] [\fB-f\fR|\fB--force\fR]
-Remove old backups, keeping only recent ones.
+Apply configured retention limits, or set an explicit age or count limit.
 .RS
 .EX
 .EE
@@ -165,6 +165,13 @@ sedx backup prune --keep=10
 # Keep only backups from last 7 days
 sedx backup prune --keep-days=7
 .RE
+.TP
+\fBsedx backup status\fR
+Show the store path, backup usage, retention limits and schedule.
+.TP
+\fBsedx backup schedule\fR {\fBenable\fR|\fBdisable\fR|\fBstatus\fR}
+Manage daily cleanup for the selected store as the current user.
+Use \fB--backup-dir\fR to select an alternate store for any backup command.
 .SS config
 .TP
 \fBsedx config\fR
@@ -624,16 +631,16 @@ Each backup is stored in a timestamped directory:
 .br
   operation.json  # Metadata (expression, timestamp, files)
 .br
-  payloads/       # One gzip copy per original file
+  payloads/       # One zstd copy per original file
 .RE
 .SS Backup Lifecycle
 .RS
 .IP \(bu 2
 Backups created before file modifications
 .IP \(bu 2
-Last 50 backups kept automatically
+By default, retain up to 7 days, 2 decimal GB, and 50 operations
 .IP \(bu 2
-Old backups cleaned up on new operations
+Old backups cleaned up after backed-up edits and by optional daily scheduling
 .IP \(bu 2
 Rollback validates the archive before replacing files and removes the backup after success
 .RE
@@ -691,8 +698,9 @@ SedX stores configuration in \fI~/.sedx/config.toml\fP:
 .EX
 .EE
 [backup]
-max_size_gb = 2                  # Warn for large backups
-max_disk_usage_percent = 60      # Error if disk usage too high
+max_size_gb = 2                  # Total backup budget in decimal GB
+keep_days = 7
+keep_operations = 50
 backup_dir = "/custom/path"      # Optional custom location
 
 [compatibility]

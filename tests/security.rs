@@ -33,12 +33,15 @@ impl Backup {
             .args([&first, &second])
             .assert()
             .success();
-        let dir = fs::read_dir(root.join(".sedx/backups"))
+        let mut snapshots = fs::read_dir(root.join(".sedx/backups"))
             .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_dir());
+        let dir = snapshots
             .next()
-            .unwrap()
-            .unwrap()
+            .expect("one published backup directory")
             .path();
+        assert!(snapshots.next().is_none(), "expected exactly one backup");
         let id = dir.file_name().unwrap().to_str().unwrap().into();
         let metadata =
             serde_json::from_slice(&fs::read(dir.join("operation.json")).unwrap()).unwrap();
@@ -106,14 +109,14 @@ fn backup_restore_rejects_a_substituted_same_basename_destination() {
     backup.save_metadata(&altered);
     backup.reject(
         &["rollback"],
-        "Gzip backup does not match the recorded destination",
+        "Zstd backup does not match the recorded size, checksum or destination",
     );
     backup.save_metadata(&backup.metadata);
     backup.restore();
 }
 
 #[test]
-fn backup_restore_rejects_corrupt_or_swapped_gzip_before_writing() {
+fn backup_restore_rejects_corrupt_or_swapped_zstd_before_writing() {
     let backup = Backup::new();
     let first = fs::read(backup.payload(0)).unwrap();
     let second = fs::read(backup.payload(1)).unwrap();
@@ -122,7 +125,7 @@ fn backup_restore_rejects_corrupt_or_swapped_gzip_before_writing() {
     fs::write(backup.payload(1), first).unwrap();
     backup.reject(
         &["backup", "restore", &backup.id],
-        "Gzip backup does not match",
+        "Zstd backup compressed size or checksum is invalid",
     );
     fs::write(backup.payload(1), second).unwrap();
     backup.restore();
@@ -292,7 +295,7 @@ fn backup_restore_does_not_skip_an_unreadable_latest_archive() {
         let unreadable = fs::read_dir(backup.dir.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .find(|path| path != &backup.dir)
+            .find(|path| path.is_dir() && path != &backup.dir)
             .unwrap();
         let metadata = unreadable.join("operation.json");
         if let Some(contents) = contents {
@@ -303,7 +306,7 @@ fn backup_restore_does_not_skip_an_unreadable_latest_archive() {
 
         backup.reject(&["rollback"], "Cannot select the latest backup");
         assert_eq!(fs::read(&newer).unwrap(), b"new bar\n");
-        assert!(unreadable.join("payloads/file-0.gz").is_file());
+        assert!(unreadable.join("payloads/file-0.zst").is_file());
         match contents {
             Some(contents) => assert_eq!(fs::read(metadata).unwrap(), contents),
             None => assert!(!metadata.exists()),

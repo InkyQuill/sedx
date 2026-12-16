@@ -82,6 +82,17 @@ jobs:
           SEDX_GNU_SED: ${{ runner.temp }}/sed-4.10/sed/sed
         run: cargo test --locked --all-features --test gnu_sed_diff -- --nocapture
 
+      - name: Exercise the native backup scheduler
+        id: backup-scheduler
+        if: matrix.rust == 'stable' && (runner.os == 'macOS' || runner.os == 'Windows')
+        continue-on-error: true
+        timeout-minutes: 5
+        run: cargo test --locked --test backup_schedule -- --ignored --nocapture
+
+      - name: Report a failed native backup scheduler check
+        if: steps.backup-scheduler.outcome == 'failure'
+        run: echo "::warning::Native backup scheduler integration failed. See the scheduler test log."
+
       - name: Run clippy
         if: matrix.rust != '1.88'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings

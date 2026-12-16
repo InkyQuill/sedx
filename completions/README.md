@@ -127,7 +127,9 @@ All completion scripts support:
 - `backup show <id>` - Show backup details
 - `backup restore <id>` - Restore backup
 - `backup remove <id>` - Remove backup
-- `backup prune` - Prune old backups
+- `backup prune` - Apply backup retention limits
+- `backup status` - Show backup usage and schedule
+- `backup schedule enable/disable/status` - Manage daily cleanup
 
 ### Smart completions
 - **Backup IDs** - Completes backup IDs from `~/.sedx/backups/`
