@@ -1021,6 +1021,9 @@ impl BackupManager {
         }
         let journal: RestoreJournal = serde_json::from_reader(open_regular_file(&path)?)?;
         validate_backup_id(&journal.id)?;
+        // Revoke temporary access even when the snapshot cannot be validated.
+        #[cfg(unix)]
+        self.recover_restore_read()?;
         let consumed = self.backups_dir.join(".restored");
         if consumed.try_exists()? {
             validate_directory(&consumed)?;
@@ -1033,8 +1036,6 @@ impl BackupManager {
         }
 
         let entries = self.restore_entries(&journal.id)?;
-        #[cfg(unix)]
-        self.recover_restore_read(&entries)?;
         let ready = self.backups_dir.join(".restore-ready");
         if validate_file(&ready)?.is_some() {
             let ready: ReadyRestore = serde_json::from_reader(open_regular_file(&ready)?).context(
@@ -1129,16 +1130,12 @@ impl BackupManager {
     }
 
     #[cfg(unix)]
-    fn recover_restore_read(&self, entries: &[RestoreEntry]) -> Result<()> {
+    fn recover_restore_read(&self) -> Result<()> {
         let path = self.backups_dir.join(RESTORE_READ_RECORD);
         if validate_file(&path)?.is_none() {
             return Ok(());
         }
         let record: RestoreReadPermission = serde_json::from_reader(open_regular_file(&path)?)?;
-        ensure!(
-            entries.iter().any(|entry| entry.destination == record.path),
-            "Rollback permission journal destination mismatch"
-        );
         let (handle, state) = record.open(&self.backups_dir)?;
         if state.permissions != record.mode {
             let file = RestoreReadPermission::open_for_read(&handle, &record.path)?;
@@ -1308,7 +1305,7 @@ impl BackupManager {
             Ok(targets) => targets,
             Err(error) => {
                 #[cfg(unix)]
-                self.recover_restore_read(&entries)?;
+                self.recover_restore_read()?;
                 self.clean_restore_stages(&journal, &entries)?;
                 self.clear_restore_journal()?;
                 return Err(error);
@@ -1830,10 +1827,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn interrupted_preparation_revokes_temporary_read_permission() {
+    fn interrupted_preparation_revokes_temporary_read_permission_even_with_invalid_archive() {
         use std::os::unix::fs::PermissionsExt;
 
-        for mode in [0o000, 0o200] {
+        for (mode, fault) in [0o000, 0o200]
+            .into_iter()
+            .flat_map(|mode| [None, Some("payload"), Some("metadata")].map(|fault| (mode, fault)))
+        {
             let (mut manager, temp) = create_test_manager();
             let a = create_test_file(temp.path(), "a", "first");
             let b = create_test_file(temp.path(), "b", "second");
@@ -1858,11 +1858,32 @@ mod tests {
                 .unwrap();
             fs::set_permissions(&a, fs::Permissions::from_mode(mode | 0o400)).unwrap();
 
-            let (_lock, recovered) = manager.lock().unwrap();
-            assert!(recovered.is_none());
-            assert!(manager.backups_dir().join(id).exists());
+            let archive = manager.backups_dir().join(&id);
+            let damaged = fault.map(|fault| {
+                let path = if fault == "payload" {
+                    archive.join(entry_name(1, ZSTD_FORMAT))
+                } else {
+                    archive.join("operation.json")
+                };
+                let original = fs::read(&path).unwrap();
+                if fault == "payload" {
+                    fs::remove_file(&path).unwrap();
+                } else {
+                    fs::write(&path, b"{").unwrap();
+                }
+                (path, original)
+            });
+            let result = manager.lock();
+            if damaged.is_some() {
+                assert!(result.is_err());
+                assert!(manager.backups_dir().join(".restore").exists());
+            } else {
+                assert!(result.as_ref().unwrap().1.is_none());
+                assert!(!manager.backups_dir().join(".restore").exists());
+            }
+            drop(result);
+            assert!(archive.exists());
             assert!(!manager.backups_dir().join(RESTORE_READ_RECORD).exists());
-            assert!(!manager.backups_dir().join(".restore").exists());
             for path in [&a, &b] {
                 assert_eq!(
                     fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -1871,6 +1892,13 @@ mod tests {
             }
             fs::set_permissions(&b, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(fs::read(&b).unwrap(), b"first");
+            if let Some((path, original)) = damaged {
+                fs::write(path, original).unwrap();
+                manager.restore_backup(&id).unwrap();
+                assert_eq!(fs::read(&a).unwrap(), b"first");
+                assert_eq!(fs::read(&b).unwrap(), b"second");
+                assert!(!archive.exists());
+            }
         }
     }
 
