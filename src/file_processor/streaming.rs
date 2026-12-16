@@ -876,7 +876,7 @@ impl StreamProcessor {
                     Command::ClearPatternSpace { .. } => {
                         processed_line.clear();
                     }
-                    Command::Group { .. } => {}
+                    Command::Group { .. } | Command::EmptyInsertion { .. } => {}
                     _ => {
                         // Ignore other commands in streaming for now
                     }

@@ -381,20 +381,13 @@ pub enum ScheduleAction {
 fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> (String, Vec<usize>) {
     let mut fragments = fragments.into_iter();
     let mut script = fragments.next().unwrap_or_default();
-    let mut synthetic_lf_after_cr = Vec::new();
+    let mut script_boundaries = Vec::new();
     for fragment in fragments {
-        if script.ends_with('\r') {
-            synthetic_lf_after_cr.push(script.len());
-        }
-        let trailing_slashes = script.bytes().rev().take_while(|&b| b == b'\\').count();
+        script_boundaries.push(script.len());
         script.push('\n');
-        if trailing_slashes % 2 == 0 {
-            // End SedX's inline text form, which can contain bare LF.
-            script.push(';');
-        }
         script.push_str(&fragment);
     }
-    (script, synthetic_lf_after_cr)
+    (script, script_boundaries)
 }
 
 pub fn parse_args() -> Result<Args> {
@@ -453,7 +446,7 @@ pub fn parse_args() -> Result<Args> {
                 ((expr, Vec::new()), cli.files.clone(), 0)
             };
 
-            let (expression, synthetic_lf_after_cr) = script;
+            let (expression, script_boundaries) = script;
 
             // Note: Empty files vector means read from stdin (like sed)
 
@@ -485,7 +478,7 @@ pub fn parse_args() -> Result<Args> {
             Ok(Args::Execute {
                 expression,
                 script_file_len,
-                synthetic_lf_after_cr,
+                script_boundaries,
                 files,
                 dry_run: cli.dry_run,
                 interactive: cli.interactive,
@@ -519,7 +512,7 @@ pub enum Args {
     Execute {
         expression: String,
         script_file_len: usize,
-        synthetic_lf_after_cr: Vec<usize>,
+        script_boundaries: Vec<usize>,
         files: Vec<String>,
         dry_run: bool,
         interactive: bool,

@@ -1311,7 +1311,8 @@ impl FileProcessor {
                 state.appended_after.clear();
                 Ok(CycleResult::Quit(0))
             }
-            Command::Label { .. }
+            Command::EmptyInsertion { .. }
+            | Command::Label { .. }
             | Command::Group { .. }
             | Command::Branch { .. }
             | Command::Test { .. }
