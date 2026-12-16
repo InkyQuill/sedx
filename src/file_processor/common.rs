@@ -479,7 +479,7 @@ pub(super) struct FileEffects {
 
 impl FileEffects {
     pub fn preserves_input(self, quiet: bool) -> bool {
-        !self.edited && !(quiet && self.selected) && (self.quit || quiet && self.metadata)
+        !(self.edited || quiet && self.selected) && (self.quit || quiet && self.metadata)
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
