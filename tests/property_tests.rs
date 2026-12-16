@@ -285,80 +285,74 @@ proptest! {
 // ============================================================================
 // Dry-run shows what would change without actually changing files
 
+fn assert_preview_matches_write(
+    script: &str,
+    input: &str,
+    expected: &str,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let temp_dir = TempDir::new().unwrap();
+    let preview_file = temp_dir.path().join("preview.txt");
+    let execute_file = temp_dir.path().join("execute.txt");
+    fs::write(&preview_file, input).unwrap();
+    fs::write(&execute_file, input).unwrap();
+
+    let flavor = RegexFlavor::PCRE;
+    let commands = Parser::new(flavor).parse(script).unwrap();
+    let mut preview_processor = FileProcessor::with_regex_flavor(commands.clone(), flavor);
+    preview_processor.set_dry_run(true);
+    let preview = preview_processor
+        .process_file_with_context(&preview_file)
+        .unwrap();
+
+    let mut execute_processor = FileProcessor::with_regex_flavor(commands, flavor);
+    execute_processor.apply_to_file(&execute_file).unwrap();
+    let written = fs::read_to_string(&execute_file).unwrap();
+
+    prop_assert_eq!(fs::read(&preview_file).unwrap(), input.as_bytes());
+    prop_assert_eq!(written.as_bytes(), expected.as_bytes());
+    prop_assert_eq!(preview.changes.is_empty(), input == expected);
+
+    let preview_lines: Vec<_> = preview
+        .all_lines
+        .iter()
+        .filter(|(_, _, change)| *change != ChangeType::Deleted)
+        .map(|(_, content, _)| content.as_str())
+        .collect();
+    prop_assert_eq!(preview_lines, written.lines().collect::<Vec<_>>());
+    Ok(())
+}
+
 proptest! {
     /// Substitution: dry-run preview matches execute changes
     #[test]
     fn prop_dry_run_matches_execute_substitution(
-        text in "[a-z]{1,100}",
+        mut text in "[a-z]{1,100}",
+        final_lf in any::<bool>(),
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let original_file = temp_dir.path().join("original.txt");
-        let execute_file = temp_dir.path().join("execute.txt");
-
-        // Create identical input files
-        fs::write(&original_file, &text).unwrap();
-        fs::write(&execute_file, &text).unwrap();
-
-        let parser = Parser::new(RegexFlavor::PCRE);
-        let commands = parser.parse("s/o/0/g").unwrap();
-
-        // Process with dry-run (doesn't modify file)
-        let mut dry_run_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let dry_run_result = dry_run_processor.process_file_with_context(&original_file).unwrap();
-        let dry_run_output: String = dry_run_result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Process with execute (doesn't actually modify, but simulates)
-        let mut execute_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let execute_result = execute_processor.process_file_with_context(&execute_file).unwrap();
-        let execute_output: String = execute_result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Both should produce the same output
-        prop_assert_eq!(dry_run_output, execute_output);
-
-        // Original file should still have original content (dry-run doesn't modify)
-        let original_content = fs::read_to_string(&original_file).unwrap();
-        prop_assert_eq!(original_content, text);
+        if final_lf {
+            text.push('\n');
+        }
+        let expected = text.replace('o', "0");
+        assert_preview_matches_write("s/o/0/g", &text, &expected)?;
     }
 
-    /// Delete: dry-run shows what would be deleted
+    /// Delete: dry-run shows what would be deleted, including ranges past EOF.
     #[test]
     fn prop_dry_run_matches_execute_delete(
-        lines in prop::collection::vec("[a-z]{1,20}", 5..30)
+        lines in prop::collection::vec("[a-z]{1,20}", 1..30),
+        final_lf in any::<bool>(),
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let dry_run_file = temp_dir.path().join("dry_run.txt");
-        let execute_file = temp_dir.path().join("execute.txt");
-
-        let content = lines.join("\n");
-        fs::write(&dry_run_file, &content).unwrap();
-        fs::write(&execute_file, &content).unwrap();
-
-        let parser = Parser::new(RegexFlavor::PCRE);
-        let commands = parser.parse("3,7d").unwrap();
-
-        // Dry run
-        let mut dry_run_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let dry_run_result = dry_run_processor.process_file_with_context(&dry_run_file).unwrap();
-
-        // Execute
-        let mut execute_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let execute_result = execute_processor.process_file_with_context(&execute_file).unwrap();
-
-        // Both should produce same output
-        prop_assert_eq!(dry_run_result.all_lines.len(), execute_result.all_lines.len());
-
-        // Check line-by-line equality
-        for (dry, exec) in dry_run_result.all_lines.iter().zip(execute_result.all_lines.iter()) {
-            prop_assert_eq!(&dry.1, &exec.1);
+        let mut input = lines.join("\n");
+        if final_lf {
+            input.push('\n');
         }
+        let expected: String = input
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(index, _)| !(2..7).contains(index))
+            .map(|(_, line)| line)
+            .collect();
+        assert_preview_matches_write("3,7d", &input, &expected)?;
     }
 }
 

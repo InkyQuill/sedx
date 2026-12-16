@@ -45,7 +45,9 @@ committed proptest seeds and generate new cases. Keep
 `property_tests.proptest-regressions` alongside the suite. Pure substitution
 properties compare the cycle output with literal replacement. File properties
 also read back the bytes written by each processor, including files with
-and without a final newline.
+and without a final newline. The preview properties check that preview leaves
+the input copy intact and that the reported lines match a separate file after
+applying the same command.
 
 ## Recheck compatibility
 
