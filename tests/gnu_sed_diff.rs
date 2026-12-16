@@ -2690,6 +2690,102 @@ fn script_sources_execute_in_argument_order() {
 }
 
 #[test]
+fn incomplete_delimited_fields_stop_at_script_source_boundary() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"X\n";
+    let path = dir.join("input");
+    for (first, second) in [
+        ("s/X/A\\", "B/"),
+        ("s|X|A\\", "B|"),
+        ("{s/X/A\\", "B/}"),
+        ("s/X\\", "B/A/"),
+        ("/X\\", "B/d"),
+        ("\\|X\\", "B|d"),
+        ("1,/X\\", "B/d"),
+        ("y/XB/A\\", "/"),
+    ] {
+        fs::write(dir.join("first.sed"), first).unwrap();
+        fs::write(dir.join("second.sed"), second).unwrap();
+        for sources in [
+            ["-e", first, "-e", second],
+            ["-e", first, "-f", "second.sed"],
+            ["-f", "first.sed", "-e", second],
+            ["-f", "first.sed", "-f", "second.sed"],
+        ] {
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                for mode in MODES {
+                    fs::write(&path, input).unwrap();
+                    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                        let program =
+                            std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                        let mut gnu = Command::new(program);
+                        gnu.args(dialect.gnu_flag()).args(sources);
+                        if mode.flag().is_some() {
+                            gnu.arg("input");
+                        }
+                        let output = run(&mut gnu, dir, "C", input).unwrap();
+                        assert_eq!(output.status.code(), Some(1), "{sources:?}: {output:?}");
+                        assert!(output.stdout.is_empty(), "{sources:?}: {output:?}");
+                        assert_eq!(fs::read(&path).unwrap(), input);
+                    }
+                    for preview in [false, true] {
+                        if preview && mode.flag().is_none() {
+                            continue;
+                        }
+                        let mut command = common::sedx_isolated(&dir.join("state"));
+                        command.arg(dialect.sedx_flag()).args(sources);
+                        if let Some(flag) = mode.flag() {
+                            command.args([flag, "--force", "--no-backup", "--json", "input"]);
+                        }
+                        command.args(preview.then_some("--dry-run"));
+                        let output = run(&mut command, dir, "C", input).unwrap();
+                        let context = (first, second, sources, dialect, mode, preview);
+                        assert_eq!(output.status.code(), Some(1), "{context:?}: {output:?}");
+                        assert!(output.stdout.is_empty(), "{context:?}: {output:?}");
+                        assert_eq!(fs::read(&path).unwrap(), input, "{context:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn escaped_physical_newline_inside_substitution_still_continues() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"X\n";
+    let expected = b"A\nB\n";
+    let script = "s/X/A\\\nB/";
+    fs::write(dir.join("script.sed"), script).unwrap();
+    for sources in [["-e", script, "-e", ""], ["-f", "script.sed", "-e", ""]] {
+        for dialect in ["-B", "-E"] {
+            check_gnu_side_effect_script(dir, dialect, &sources, input, expected);
+            assert_eq!(
+                contract_command_with_input(dir, &[&[dialect], &sources[..]].concat(), input)
+                    .stdout,
+                expected
+            );
+            for mode in ["--streaming", "--no-streaming"] {
+                let path = dir.join("input");
+                fs::write(&path, input).unwrap();
+                contract_command(
+                    dir,
+                    &[
+                        &[dialect, mode, "--force", "--no-backup", "--json"][..],
+                        &sources,
+                        &["input"],
+                    ]
+                    .concat(),
+                );
+                assert_eq!(fs::read(&path).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn unreadable_script_source_stops_before_processing_input() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

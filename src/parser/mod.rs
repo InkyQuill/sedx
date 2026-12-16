@@ -58,6 +58,14 @@ impl Parser {
             .is_some_and(|range| range.contains(&offset_from_tail))
     }
 
+    fn current_script_source<'a>(&self, input: &'a str) -> &'a str {
+        let boundaries = &self.script_boundaries_from_tail;
+        let first = boundaries.partition_point(|&offset| offset > input.len());
+        boundaries
+            .get(first)
+            .map_or(input, |&offset| &input[..input.len() - offset])
+    }
+
     /// Parse a sed-style expression into a flat list of commands.
     pub fn parse(&self, expression: &str) -> Result<Vec<Command>> {
         let (commands, _) = parse_commands(expression, 0, true, Some(self))?;
@@ -323,9 +331,12 @@ fn parse_commands<'a>(
             return Ok((commands, rest));
         }
 
+        // A delimiter must close within its own source. The synthetic LF is
+        // only a command separator, never an escaped newline in a field.
+        let source = parser.map_or(input, |p| p.current_script_source(input));
         let (pos, comma) =
-            address::scan_prefix_with_modifiers(input, sed, parser.is_some() && !sed)?;
-        let ch = input[pos..]
+            address::scan_prefix_with_modifiers(source, sed, parser.is_some() && !sed)?;
+        let ch = source[pos..]
             .chars()
             .next()
             .ok_or_else(|| anyhow!("missing command after address"))?;
@@ -409,14 +420,17 @@ fn parse_commands<'a>(
                 continue;
             }
             if ch == 'y' {
-                let (command, rest) = parse_transliteration(&input[..pos], args, sed)?;
+                let source_args = &source[args_start..];
+                let (command, rest) = parse_transliteration(&source[..pos], source_args, sed)?;
                 commands.push(command);
-                input = rest;
+                input = &args[source_args.len() - rest.len()..];
                 continue;
             }
             let trailing = match ch {
                 's' => {
-                    let tail = substitution::substitution_fields(args, sed)?.2;
+                    let source_args = &source[args_start..];
+                    let (_, _, field_tail) = substitution::substitution_fields(source_args, sed)?;
+                    let tail = &args[source_args.len() - field_tail.len()..];
                     substitution::check_substitution_tail(
                         tail,
                         depth,
