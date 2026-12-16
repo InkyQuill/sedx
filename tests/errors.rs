@@ -84,6 +84,61 @@ fn assert_invalid_file_regex(mode: &str, original: &str, expression: &str, diagn
     assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn script_write_errors_identify_the_destination() {
+    // With first = b"x\n" and an empty box, GNU sed 4.10
+    // LC_ALL=C sed -s 's/x/y/
+    // w box/side/.' first
+    // exits 4 with empty stdout and names box/side/. in stderr.
+    for (destination, reason) in [
+        ("box/missing/side", "No such file or directory"),
+        ("box/side/", "Is a directory"),
+        ("box/side/.", "No such file or directory"),
+        ("box", "Expected a regular file"),
+    ] {
+        for command in ["w", "W"] {
+            for mode in ["--streaming", "--no-streaming"] {
+                for json in [true, false] {
+                    let temp = TempDir::new().unwrap();
+                    let dir = temp.path();
+                    let input = write_file(dir, "first", "x\n");
+                    std::fs::create_dir(dir.join("box")).unwrap();
+                    let expression = format!("s/x/y/\n{command} {destination}");
+                    let mut cmd = sedx_isolated(&dir.join("home"));
+                    cmd.current_dir(dir).env("LC_ALL", "C").args([
+                        "-B",
+                        mode,
+                        "--force",
+                        "--no-backup",
+                    ]);
+                    if json {
+                        cmd.arg("--json");
+                    }
+                    let result = cmd
+                        .args([&expression, "first"])
+                        .assert()
+                        .code(1)
+                        .stderr(predicate::str::contains(format!(
+                            "Cannot prepare script output {destination}:"
+                        )))
+                        .stderr(predicate::str::contains(reason))
+                        .stderr(predicate::str::contains("File not found:").not());
+                    let stdout = &result.get_output().stdout;
+                    if json {
+                        let report: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+                        assert_eq!(report["files"], serde_json::json!([]));
+                    } else {
+                        assert!(stdout.is_empty());
+                    }
+                    assert_eq!(std::fs::read(input).unwrap(), b"x\n");
+                    assert!(dir.join("box").read_dir().unwrap().next().is_none());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn missing_input_reports_partial_result_and_exits_two() {
     // LC_ALL=C sed -s 's/old_name/new_name/g' a.rs missing b.rs

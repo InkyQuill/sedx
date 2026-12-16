@@ -1,8 +1,35 @@
 use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug)]
+pub(crate) struct ScriptOutputContext {
+    operation: &'static str,
+    path: PathBuf,
+}
+
+impl ScriptOutputContext {
+    pub(crate) fn new(operation: &'static str, path: &Path) -> Self {
+        Self {
+            operation,
+            path: path.to_owned(),
+        }
+    }
+}
+
+impl fmt::Display for ScriptOutputContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Cannot {} script output {}",
+            self.operation,
+            self.path.display()
+        )
+    }
+}
 
 pub(crate) fn reject_parent_traversal(path: &Path) -> Result<()> {
     ensure!(
@@ -88,10 +115,13 @@ pub(crate) fn validate_script(commands: &[crate::command::Command]) -> Result<()
             Command::ReadLine { filename, .. } => {
                 read_line_source_or_absent(validate_operand(Path::new(filename)))?;
             }
-            Command::ReadFile { filename, .. }
-            | Command::WriteFile { filename, .. }
-            | Command::WriteFirstLine { filename, .. } => {
+            Command::ReadFile { filename, .. } => {
                 validate_operand(Path::new(filename))?;
+            }
+            Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+                let path = Path::new(filename);
+                validate_operand(path)
+                    .with_context(|| ScriptOutputContext::new("prepare", path))?;
             }
             _ => {}
         }
