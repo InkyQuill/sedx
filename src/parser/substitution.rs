@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow, bail};
 /// Parse a single contiguous occurrence number alongside the letter flags.
 pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
     let mut out = SubstitutionFlags::default();
+    let has_write = write_flag_offset(flags).is_some();
     while let Some(flag) = flags.chars().next() {
         if flag.is_ascii_digit() {
             if out.nth.is_some() {
@@ -23,6 +24,16 @@ pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
         }
         match flag {
             'm' | 'M' => out.multiline = true,
+            ' ' | '\t' if has_write => (),
+            'w' => {
+                let filename = flags[1..].split('\n').next().unwrap_or_default();
+                let filename = filename.trim_start_matches([' ', '\t']);
+                if filename.is_empty() {
+                    bail!("substitution flag 'w' requires a filename");
+                }
+                out.write_filename = Some(filename.to_owned());
+                break;
+            }
             'g' => out.global = true,
             'p' => out.print = true,
             'i' | 'I' => out.case_insensitive = true,
@@ -30,7 +41,9 @@ pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
             // accepting legacy suffixes such as sg and 2s.
             's' => (),
             _ => {
-                bail!("unknown substitution flag '{flag}' (expected g, p, i, I, m, M or a number)")
+                bail!(
+                    "unknown substitution flag '{flag}' (expected g, p, i, I, m, M, w filename or a number)"
+                )
             }
         }
         flags = &flags[flag.len_utf8()..];
@@ -52,6 +65,12 @@ fn is_substitution_flag(ch: char) -> bool {
     matches!(ch, 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9')
 }
 
+// The write operand consumes the rest of the physical script line.
+pub(super) fn write_flag_offset(tail: &str) -> Option<usize> {
+    let rest = tail.trim_start_matches(|ch| is_substitution_flag(ch) || matches!(ch, ' ' | '\t'));
+    rest.starts_with('w').then_some(tail.len() - rest.len())
+}
+
 // A candidate substitution may itself end in a legacy suffix. Check only
 // that suffix here, without looking for more fields in the following commands.
 fn substitution_boundary<'a>(
@@ -59,6 +78,9 @@ fn substitution_boundary<'a>(
     group_depth: usize,
     parser: Option<&super::Parser>,
 ) -> Option<&'a str> {
+    if write_flag_offset(tail).is_some() {
+        return Some(tail.find('\n').map_or("", |end| &tail[end..]));
+    }
     let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}')).unwrap_or(tail.len());
     let (suffix, rest) = tail.split_at(end);
     if suffix.trim_end().contains(char::is_whitespace)
@@ -77,6 +99,9 @@ pub(super) fn check_substitution_tail(
     check_brace_ambiguity: bool,
     parser: Option<&super::Parser>,
 ) -> Result<()> {
+    if write_flag_offset(tail).is_some() {
+        return Ok(());
+    }
     let sed = super::uses_sed_regex(parser);
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
@@ -163,20 +188,28 @@ pub(super) fn parse_substitution_at(
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let sed = super::uses_sed_regex(parser);
     let (pattern, replacement, flags) = substitution_fields(fields, sed)?;
-    let flags = flags.strip_suffix("\r\n").unwrap_or(flags);
-    if flags.contains('\r') {
-        bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
-    }
-    let flags = flags.trim_end();
-    if flags.contains(char::is_whitespace) {
-        bail!("unexpected content after substitution command (expected ';')");
-    }
+    let (flags, options) = if let Some(write) = write_flag_offset(flags) {
+        (
+            flags.split('\n').next().unwrap_or_default(),
+            &flags[..write],
+        )
+    } else {
+        let flags = flags.strip_suffix("\r\n").unwrap_or(flags);
+        if flags.contains('\r') {
+            bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
+        }
+        let flags = flags.trim_end();
+        if flags.contains(char::is_whitespace) {
+            bail!("unexpected content after substitution command (expected ';')");
+        }
+        (flags, flags)
+    };
     let parsed_flags = fold_substitution_flags(flags)?;
     if parser.is_some_and(|p| p.regex_flavor != crate::cli::RegexFlavor::PCRE) {
-        if flags.contains('s') {
+        if options.contains('s') {
             bail!("unknown substitution flag 's'");
         }
-        if flags.matches('g').count() > 1 || flags.matches('p').count() > 1 {
+        if options.matches('g').count() > 1 || options.matches('p').count() > 1 {
             bail!("duplicate substitution flag");
         }
         if parsed_flags.nth == Some(0) {

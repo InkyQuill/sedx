@@ -208,6 +208,9 @@ Replace text matching \fIpattern\fP with \fIreplacement\fP.
 BRE and ERE require a positive N. In the default mode zero means all matches.
 .IP \(bu 2
 \fBp\fR - Print the modified line
+.IP \(bu 2
+\fBw filename\fR - Write the result of each successful substitution to filename.
+The filename extends to the end of the script line. Place other flags before w.
 .RE
 .RS
 .EX

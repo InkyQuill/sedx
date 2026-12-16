@@ -221,9 +221,11 @@ fn execute_command(
         }
         return report_startup_error(error, expression, json, jobs.is_some());
     }
-    let mut independent = jobs.is_some() && commands.iter().all(|command| {
-        matches!(command, Command::Substitution { pattern, range: None, .. } if !pattern.is_empty())
-    });
+    let mut independent = jobs.is_some()
+        && commands.iter().all(|command| {
+            matches!(command, Command::Substitution { pattern, flags, range: None, .. }
+            if !pattern.is_empty() && (dry_run || flags.write_filename.is_none()))
+        });
     let can_rewrite = file_processor::common::can_rewrite_files(&commands, quiet);
     let has_quit = contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
@@ -718,7 +720,8 @@ impl Preparation<'_> {
                     .with_context_size(context)
                     .with_print_line_to_stdout(false)
                     .with_no_default_output(quiet)
-                    .with_dry_run(true);
+                    .with_write_outputs(write_outputs.clone())
+                    .with_dry_run(dry_run);
             if can_rewrite {
                 (|| {
                     let prepare = !dry_run;

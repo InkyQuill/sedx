@@ -454,7 +454,14 @@ fn parse_commands<'a>(
                 's' => {
                     let source_args = &source[args_start..];
                     let (_, _, field_tail) = substitution::substitution_fields(source_args, sed)?;
-                    let tail = &args[source_args.len() - field_tail.len()..];
+                    let tail_start = source.len() - field_tail.len();
+                    if substitution::write_flag_offset(field_tail).is_some() {
+                        let end = tail_start + field_tail.find('\n').unwrap_or(field_tail.len());
+                        commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
+                        input = &input[end..];
+                        continue;
+                    }
+                    let tail = &input[tail_start..];
                     substitution::check_substitution_tail(
                         tail,
                         depth,

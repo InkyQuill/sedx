@@ -43,6 +43,7 @@ STDIN/STDOUT:
 
 EXAMPLES:
   sedx 's/foo/bar/g' file.txt              Replace all occurrences
+  sedx 's/foo/bar/w matched.txt' file.txt Save each successful substitution to matched.txt
   cat file.txt | sedx 's/foo/bar/g'        Read from stdin, write to stdout
   echo 'test' | sedx 's/test/TEST/'        Pipe input
   sedx 's/(foo|baz)/bar/g' file.txt        PCRE: alternation (default)

@@ -246,11 +246,10 @@ operands to stdin so that transformed bytes remain on stdout. It rejects `-i`,
 `--posix`, `-z`, `-s` and multi-file inputs where a non-final file lacks LF;
 those cases are not evidence of SedX behavior.
 
-At GNU commit `a179e7a`, the GNU baseline passed all 57 `misc.pl` cases. SedX
-passed 52. Three cases used the rejected `-z` or `--posix` options, and `noeolw`
-hit the multi-file shim boundary. The remaining case is a compatibility gap:
-`s/you/YoU/w subwrite.wout` must replace `you` with `YoU` and write every changed
-line to `subwrite.wout`; SedX rejects the `w` substitution flag during parsing.
+At GNU commit `a179e7a`, the GNU baseline passed all 57 `misc.pl` cases.
+SedX passes 53, including `subwrite`, which checks the substitution flag `w`.
+Three cases use the rejected `-z` or `--posix` options, and `noeolw`
+hits the multi-file shim boundary.
 The full upstream `make check` requires bootstrapping the checkout and its empty
 `gnulib` submodule; this runner does not claim to replace it.
 
