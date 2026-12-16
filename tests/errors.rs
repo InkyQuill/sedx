@@ -363,3 +363,41 @@ fn invalid_late_bre_patterns_prevent_edits() {
         }
     }
 }
+
+#[test]
+fn branch_ranges_reject_invalid_addresses_and_undefined_labels_before_editing() {
+    let dir = TempDir::new().unwrap();
+    let input = "x\nend\nx";
+    for (script, diagnostic) in [
+        (
+            "/start/,/[/b;s/x/X/",
+            "pattern address is missing closing '/'",
+        ),
+        ("s/x/X/;/start/,/end/b absent", "Undefined label: absent"),
+        ("s/x/X/;/start/,/end/t absent", "Undefined label: absent"),
+        ("s/x/X/;/start/,/end/T absent", "Undefined label: absent"),
+    ] {
+        for dialect in ["-B", "-E"] {
+            sedx_isolated(dir.path())
+                .env("LC_ALL", "C")
+                .args([dialect, "-e", script])
+                .write_stdin(input)
+                .assert()
+                .code(1)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains(diagnostic));
+
+            for mode in ["--streaming", "--no-streaming"] {
+                let file = write_file(dir.path(), "input.txt", input);
+                sedx_isolated(dir.path())
+                    .env("LC_ALL", "C")
+                    .args([dialect, mode, "--force", "--no-backup", "-e", script])
+                    .arg(&file)
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains(diagnostic));
+                assert_eq!(std::fs::read(file).unwrap(), input.as_bytes(), "{script}");
+            }
+        }
+    }
+}

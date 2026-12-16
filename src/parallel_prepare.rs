@@ -1,5 +1,6 @@
-use crate::command::Command;
+use crate::{command::Command, path_policy};
 use anyhow::Result;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -55,7 +56,32 @@ impl ReplacementGrowth {
         growth
     }
 
-    pub(crate) fn working_set(&self, input: u64) -> u64 {
+    pub(crate) fn working_set(&self, path: &Path, input: u64, budget: u64) -> u64 {
+        // Allow for vectors and allocations of input records, edits, emitted
+        // records, line changes, context and finished previews. Each explicit
+        // print can retain another record per source line.
+        const RECORD_BYTES: u64 = 1024;
+        let payload = self.payload_memory(input);
+        let per_line = RECORD_BYTES.saturating_mul(self.copies);
+        let line_limit = budget.saturating_sub(payload) / per_line;
+        if line_limit == 0 {
+            return u64::MAX;
+        }
+        let lines = if input < line_limit {
+            // At most one line per byte, plus a possible final record.
+            input + 1
+        } else {
+            // Read only enough to decide whether this file must run alone.
+            // Let the processor report any I/O failure in operand order.
+            match count_lines(path, input, line_limit) {
+                Some(lines) => lines,
+                None => return u64::MAX,
+            }
+        };
+        payload.saturating_add(lines.saturating_mul(per_line))
+    }
+
+    fn payload_memory(&self, input: u64) -> u64 {
         if self.multiplier == u64::MAX {
             return u64::MAX;
         }
@@ -71,6 +97,31 @@ impl ReplacementGrowth {
     }
 }
 
+fn count_lines(path: &Path, size: u64, limit: u64) -> Option<u64> {
+    let mut reader = path_policy::open_input(path)
+        .ok()?
+        .take(size.saturating_add(1));
+    let mut buffer = [0; 32 * 1024];
+    let mut lines = 1u64;
+    let mut read = 0u64;
+    loop {
+        let bytes = reader.read(&mut buffer).ok()?;
+        if bytes == 0 {
+            return (read == size).then_some(lines);
+        }
+        lines = lines.saturating_add(
+            buffer[..bytes]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count() as u64,
+        );
+        if lines > limit {
+            return None;
+        }
+        read += bytes as u64;
+    }
+}
+
 // Keep only one bounded window of unconsumed results. Jobs start in operand
 // order within it, and failures prevent later windows from being dispatched.
 pub(crate) fn prepare_in_order<'a, T: Send>(
@@ -78,7 +129,7 @@ pub(crate) fn prepare_in_order<'a, T: Send>(
     sizes: &[u64],
     mut workers: usize,
     memory: u64,
-    working_set: impl Fn(u64) -> u64,
+    mut working_set: impl FnMut(usize) -> u64,
     prepare: impl Fn(&Path, u64) -> Result<T> + Sync,
     mut consume: impl FnMut(usize, T) -> Result<()>,
 ) -> std::result::Result<(), (&'a PathBuf, anyhow::Error)> {
@@ -86,8 +137,8 @@ pub(crate) fn prepare_in_order<'a, T: Send>(
     while start < paths.len() {
         let mut end = start;
         let mut estimate = 0u64;
-        for &size in sizes[start..].iter().take(workers) {
-            let required = working_set(size);
+        for index in start..paths.len().min(start.saturating_add(workers)) {
+            let required = if workers == 1 { 0 } else { working_set(index) };
             if end > start && required > memory.saturating_sub(estimate) {
                 break;
             }
@@ -166,7 +217,7 @@ mod tests {
     fn estimates_composed_replacements_and_serializes_captures() {
         let parser = Parser::new(RegexFlavor::BRE);
         let estimate = |script: &str| {
-            ReplacementGrowth::for_commands(&parser.parse(script).unwrap()).working_set(8192)
+            ReplacementGrowth::for_commands(&parser.parse(script).unwrap()).payload_memory(8192)
         };
         assert!(estimate("s/old_name/new_name/g") < 3 * 1024 * 1024);
         assert!(estimate("s/x/xxxx/g;s/x/xxxxxxxx/g") > estimate("s/x/xxxx/g"));
@@ -220,7 +271,7 @@ mod tests {
             &[1024 * 1024; 2],
             8,
             10 * 1024 * 1024,
-            |size| size * 16,
+            |index| [1024 * 1024; 2][index] * 16,
             |_, _| {
                 assert_eq!(thread::current().id(), coordinator);
                 Ok(())

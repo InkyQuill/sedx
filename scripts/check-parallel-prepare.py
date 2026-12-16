@@ -587,6 +587,27 @@ def check_preparation_errors(target):
                             error = fail(*options, "s/x/y/", *pair, valid, dialect=dialect)
                             assert os.fsencode(pair[0]) in error, (pair, error)
 
+        if os.geteuid() != 0:
+            protected = root / "protected"
+            protected.mkdir()
+            first = protected / "first"
+            first.write_bytes(b"x\n")
+            protected.chmod(0o555)
+            try:
+                for dialect in (("-B",), ("-E",)):
+                    for jobs in (1, 2, 4, 8):
+                        for mode in processors:
+                            for script in ("s/x/y/", "1s/x/y/", "s/x/y/;p"):
+                                options = ("--jobs", str(jobs), *mode, script)
+                                for bad in (missing, folder, link):
+                                    for pair in ((first, bad), (bad, first)):
+                                        error = fail(*options, *pair, valid, dialect=dialect)
+                                        assert os.fsencode(pair[0]) in error, (pair, error)
+                                        assert os.fsencode(pair[1]) not in error, (pair, error)
+                assert first.read_bytes() == b"x\n"
+            finally:
+                protected.chmod(0o755)
+
         script = root / "script.sed"
         for jobs in (1, 8):
             options = ("--jobs", str(jobs))
@@ -649,6 +670,47 @@ def check_expanding_replacement(target):
         print("Expanding replacement: GNU bytes, preview and apply under RLIMIT_AS in all processors")
 
 
+def check_short_line_memory(target):
+    with tempfile.TemporaryDirectory(prefix="sedx-short-lines-") as directory:
+        root = Path(directory)
+        tmp = root / "tmp"
+        tmp.mkdir()
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(tmp))
+        inputs = [root / f"input-{i}" for i in range(9)]
+        before = [b"x\n"] + [b"x\n" * 65536] * 8
+        script = "s/x/y/g"
+        after = [data.replace(b"x", b"y") for data in before]
+        reference = subprocess.run(["sed", script], input=b"".join(before), env=env,
+                                   capture_output=True, check=True, timeout=15)
+        assert reference.stdout == b"".join(after) and not reference.stderr
+
+        def limit_memory():
+            limit = 220 * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+        for mode in ((), ("--no-streaming",), ("--streaming",)):
+            for options, final in ((("--dry-run",), before), (("--no-backup", "--force"), after)):
+                baseline = None
+                for jobs in ((), ("--jobs", "1"), ("--jobs", "2"), ("--jobs", "4"), ("--jobs", "8")):
+                    for path, data in zip(inputs, before):
+                        path.write_bytes(data)
+                    result = subprocess.run(
+                        [target / "sedx", "-B", "--json", "--context=0", *mode, *options,
+                         *jobs, script, *inputs],
+                        env=env, capture_output=True, preexec_fn=limit_memory, timeout=120,
+                    )
+                    assert result.returncode == 0, (mode, jobs, result.returncode, result.stderr)
+                    if baseline is None:
+                        baseline = result.stdout
+                        assert len(json.loads(baseline)["files"]) == len(inputs)
+                    assert result.stdout == baseline
+                    assert [path.read_bytes() for path in inputs] == final
+                    assert not list(root.rglob(".sedx-rewrite-*"))
+                    assert not list(tmp.iterdir())
+        print("Short lines: GNU bytes, preview and apply under RLIMIT_AS in all processors")
+
+
 def check_low_space(target):
     """Run on a new 1 MiB scratch filesystem for each processor."""
     with tempfile.TemporaryDirectory(prefix="sedx-batch-space-") as directory:
@@ -691,3 +753,4 @@ if __name__ == "__main__":
         check_source_tree(target)
         check_preparation_errors(target)
         check_expanding_replacement(target)
+        check_short_line_memory(target)

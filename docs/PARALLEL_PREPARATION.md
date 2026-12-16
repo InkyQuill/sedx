@@ -170,6 +170,57 @@ four-job trials. The sampled descriptor peak rose from 9 to 23, and the
 temporary files and archive occupied 307.64 MiB in both cases.
 All 15 reports had the same JSON digest.
 
+### Retest after accounting for per-line records
+
+The release CLI was built with the escaped-line display changes from main
+(`a57f0bebb34500687d09aa4d7645aca15c228286`). On Linux with Btrfs and
+zstd, each group used three runs with fresh inputs and a rotating starting
+variant. The source-tree workload copied 33 Rust files and changed 18.
+Some runs overlapped with other checks or benchmark series. Times are
+median seconds [minimum–maximum]. All variants within a series produced
+identical JSON.
+
+| Workload with zstd | Processor | Sequential | Jobs 1 | Jobs 2 | Jobs 4 | Jobs 8 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 × 1 MiB | Auto | 2.082 [1.942–2.237] | 2.152 [2.029–2.271] | 1.427 [1.330–1.648] | 1.188 [1.007–2.670] | 1.159 [1.137–1.324] |
+| 100 × 1 MiB | Streaming | 1.820 [1.816–1.917] | 1.766 [1.732–1.943] | 1.274 [1.269–1.394] | 0.917 [0.910–0.941] | 0.882 [0.881–0.931] |
+| 100 × 1 MiB | In memory | 1.825 [1.719–2.114] | 2.507 [1.902–2.906] | 1.999 [1.518–2.042] | 1.337 [1.063–1.773] | 1.058 [0.940–1.666] |
+| 1,000 × 4 KiB | Auto | 1.468 [1.299–1.646] | 1.444 [1.425–1.851] | 1.283 [1.251–1.472] | 1.244 [1.231–1.331] | 1.282 [1.273–1.653] |
+| 1,000 × 4 KiB | Streaming | 1.421 [1.408–1.524] | 1.497 [1.399–1.542] | 1.493 [1.359–1.600] | 1.343 [1.343–1.404] | 1.275 [1.212–1.434] |
+| 1,000 × 4 KiB | In memory | 1.350 [1.237–1.561] | 1.285 [1.246–1.290] | 1.286 [1.261–1.300] | 1.218 [1.198–1.716] | 1.186 [1.178–1.209] |
+| Source tree | Auto | 0.060 [0.057–0.086] | 0.058 [0.056–0.242] | 0.054 [0.053–0.072] | 0.054 [0.049–0.055] | 0.047 [0.046–0.051] |
+| Source tree | Streaming | 0.058 [0.055–0.058] | 0.056 [0.054–0.057] | 0.051 [0.051–0.052] | 0.049 [0.048–0.051] | 0.047 [0.046–0.186] |
+| Source tree | In memory | 0.062 [0.059–0.063] | 0.059 [0.057–0.062] | 0.056 [0.053–0.062] | 0.050 [0.050–0.059] | 0.050 [0.049–0.056] |
+
+Peaks for the sequential CLI and four jobs. Positive percentages indicate
+a reduction in elapsed time. The disk sample includes temporary files and
+the backup archive.
+
+| Workload with zstd | Processor | Median savings | RSS (MiB) | Sampled FD | Sampled disk (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100 × 1 MiB | Auto | +42.9% | 19.7 → 19.7 | 9 → 24 | 307.64 → 307.64 |
+| 100 × 1 MiB | Streaming | +49.6% | 19.7 → 19.7 | 9 → 24 | 307.64 → 307.64 |
+| 100 × 1 MiB | In memory | +26.7% | 19.7 → 38.1 | 7 → 8 | 307.64 → 307.64 |
+| 1,000 × 4 KiB | Auto | +15.3% | 19.7 → 19.7 | 8 → 13 | 16.62 → 16.62 |
+| 1,000 × 4 KiB | Streaming | +5.5% | 19.7 → 19.7 | 8 → 12 | 16.62 → 16.62 |
+| 1,000 × 4 KiB | In memory | +9.8% | 19.7 → 19.7 | 7 → 7 | 16.62 → 16.62 |
+| Source tree | Auto | +8.7% | 19.7 → 19.7 | 7 → 6 | 1.38 → 0.94 |
+| Source tree | Streaming | +15.5% | 19.7 → 19.7 | 6 → 6 | 1.38 → 0.30 |
+| Source tree | In memory | +18.8% | 19.7 → 19.7 | 7 → 7 | 1.38 → 1.38 |
+
+Four jobs meet the 20% recommendation threshold for the priority workload
+with automatic processor selection and zstd. The source-tree and small-file
+results measure the particular fixtures on this filesystem.
+
+The full retest covered 354 trials. The other series exercised preview and
+apply on all processor selections, mixed sizes and single files with zstd,
+and zero-match and rare-match inputs with both pattern profiles. Each
+series had matching JSON across its variants. The BRE profile and the
+eight 128 MiB files each used one worker. For the latter, the zstd trial
+took 12.698 s sequentially and 12.633 s with four requested jobs. Both
+peaked at 18.8 MiB RSS, eight sampled descriptors and 2.02 GiB of temporary
+and archive blocks.
+
 ## Prototype research
 
 Measured base was `ba9454b2a9cbce27c31aea5dd965dd0930490561` on Linux

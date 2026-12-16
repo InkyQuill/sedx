@@ -49,4 +49,4 @@ sedx 's/foo/bar/' < sample.txt
 
 ## Compatibility checks
 
-Keep sed for features such as `l`, `e`, `-z`, `-s`, or GNU replacement case conversions. Test multiline commands and existing BRE or ERE patterns on a small fixture before converting a script. Use `--dry-run` to suppress `w` and `W` writes. Interactive previews can write to auxiliary destinations and backups cover the input files.
+Use `l` to inspect escaped bytes in the current pattern space. Keep sed for features such as `e`, `-z`, `-s`, or GNU replacement case conversions. Test multiline commands and existing BRE or ERE patterns on a small fixture before converting a script. Use `--dry-run` to suppress `w` and `W` writes. Interactive previews can write to auxiliary destinations and backups cover the input files.

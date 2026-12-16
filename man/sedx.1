@@ -67,6 +67,9 @@ Ask for confirmation before applying each change.
 Suppress automatic output. Only lines explicitly printed with \fBp\fR command are shown.
 Useful with expressions like: \fBsedx -n '1,10p'\fP
 .TP
+\fB-l\fR \fIN\fR, \fB--line-length\fR=\fIN\fR
+Set the default display width for the l command. The default is 70. Zero disables wrapping.
+.TP
 \fB-h\fR, \fB--help\fR
 Print help information.
 .TP
@@ -250,6 +253,13 @@ sedx '/error/d' file.txt
 # Delete all lines except matching pattern
 sedx '/keep/!d' file.txt
 .RE
+.SS Escaped listing
+.TP
+\fB[range]l\fR [\fIN\fR]
+Display the escaped pattern space with a final dollar sign. A trailing backslash
+continues the listing on the next line. The optional width overrides the CLI width
+for this command. Zero disables wrapping. Listings appear in file reports and
+leave the pattern space and file data available to the rest of the script.
 .SS Print
 .RS
 .PP

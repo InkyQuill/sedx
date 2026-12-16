@@ -55,11 +55,20 @@ also caps the worker count. SedX admits a window of files whose estimated
 working set fits within `processing.max_memory_mb`. The estimate includes a
 2 MiB allowance per file and scales with the maximum expansion of its literal
 replacements, buffers for explicit prints and previews awaiting collection.
+It also charges 1 KiB per source line for the processors' records, edits and
+report entries, with an additional allowance for each substitution that prints.
+For files whose size alone gives a useful line bound, SedX uses that bound.
+Otherwise it counts line breaks until EOF or until the file must run alone.
 Replacements that can copy captures or contain escapes use one worker.
 A file whose estimate exceeds the window budget is prepared on its own.
 The window budget controls concurrency. A single file's actual memory use
 still depends on the processor and line lengths. The scratch and metadata
 limits apply across the whole batch.
+
+When a later operand fails validation, preparation without external writes
+can still diagnose an earlier failure on either route. Scripts that can
+write separate files validate input operands before executing commands in
+apply mode, so an invalid operand leaves those outputs untouched.
 
 ## Verification and cleanup
 

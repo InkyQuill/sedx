@@ -39,9 +39,17 @@ Older SedX releases could treat bare BRE punctuation as operators. Update affect
 
 ## Compatibility limits
 
-SedX does not implement `l` (escaped listing), `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
 Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
+
+A range can also address a branch. With input lines `x`, `start`, `x`, `end`, `x`,
+the script `/start/,/end/b;s/x/X/` leaves the middle three lines intact and
+changes the first and last lines to `X`. The two slash-delimited patterns
+and comma select the range including both markers. Within that range, `b`
+with no label skips the remaining command for the current line. Outside it,
+the command after the semicolon replaces the first `x` with `X`. File runs
+with branches use the in-memory processor, including with `--streaming`.
 
 ## Upgrading an older SedX installation
 

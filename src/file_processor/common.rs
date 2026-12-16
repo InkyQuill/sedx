@@ -253,6 +253,49 @@ pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
     }
 }
 
+/// GNU sed measures the escaped byte sequence and reserves a column for a
+/// continuation backslash. The final dollar simply follows the last byte.
+pub(super) fn list_pattern(text: &str, byte_mode: bool, width: usize) -> String {
+    use std::borrow::Cow;
+
+    let bytes = if byte_mode {
+        Cow::Owned(sed_regex::bytes(text))
+    } else {
+        Cow::Borrowed(text.as_bytes())
+    };
+    let mut output = String::new();
+    let mut column = 0;
+    for &byte in bytes.iter() {
+        let octal = [
+            b'\\',
+            b'0' + (byte >> 6),
+            b'0' + ((byte >> 3) & 7),
+            b'0' + (byte & 7),
+        ];
+        let literal = [byte];
+        let escaped: &[u8] = match byte {
+            b'\\' => br"\\",
+            7 => br"\a",
+            8 => br"\b",
+            b'\t' => br"\t",
+            b'\n' => br"\n",
+            11 => br"\v",
+            12 => br"\f",
+            b'\r' => br"\r",
+            b' '..=b'~' => &literal,
+            _ => &octal,
+        };
+        if width != 0 && column + escaped.len() >= width {
+            output.push_str("\\\n");
+            column = 0;
+        }
+        output.extend(escaped.iter().copied().map(char::from));
+        column += escaped.len();
+    }
+    output.push('$');
+    output
+}
+
 pub(super) fn display_text(text: &str, byte_mode: bool) -> String {
     if byte_mode {
         String::from_utf8_lossy(&sed_regex::bytes(text)).into_owned()
@@ -268,6 +311,57 @@ pub(super) fn display_changes(changes: &mut [LineChange]) {
             *old = display_text(old, true);
         }
     }
+}
+
+pub fn can_rewrite_files(commands: &[Command], quiet: bool) -> bool {
+    commands_can_modify_files(commands) || quiet && contains_explicit_print(commands)
+}
+
+fn commands_can_modify_files(commands: &[Command]) -> bool {
+    for cmd in commands {
+        match cmd {
+            Command::Print { .. }
+            | Command::Quit { .. }
+            | Command::QuitWithoutPrint { .. }
+            | Command::Next { .. }
+            | Command::NextAppend { .. }
+            | Command::PrintFirstLine { .. }
+            | Command::Label { .. }
+            | Command::Branch { .. }
+            | Command::Test { .. }
+            | Command::TestFalse { .. }
+            | Command::List { .. }
+            | Command::PrintLineNumber { .. }
+            | Command::PrintFilename { .. } => continue,
+            Command::Group {
+                commands: inner, ..
+            } => {
+                if commands_can_modify_files(inner) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn contains_explicit_print(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
+        Command::Substitution { flags, .. } => flags.print,
+        Command::Group { commands, .. } => contains_explicit_print(commands),
+        _ => false,
+    })
+}
+
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn contains_external_write(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::WriteFile { .. } | Command::WriteFirstLine { .. } => true,
+        Command::Group { commands, .. } => contains_external_write(commands),
+        _ => false,
+    })
 }
 
 pub fn contains_input_read(commands: &[Command]) -> bool {
@@ -472,20 +566,24 @@ pub(super) struct FileEffects {
     pub edited: bool,
     pub selected: bool,
     pub metadata: bool,
+    pub listed: bool,
     pub input_read: bool,
     pub quit: bool,
     pub quit_added_lf: bool,
 }
 
 impl FileEffects {
-    pub fn preserves_input(self, quiet: bool) -> bool {
-        !self.edited && !(quiet && self.selected) && (self.quit || quiet && self.metadata)
+    pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
+        // A list display cannot suppress a rewrite to an empty selection.
+        !(self.edited || quiet && self.selected)
+            && (self.quit
+                || quiet && (self.metadata || self.listed && !can_rewrite_files(commands, quiet)))
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
         // Metadata alone has no selection. Reads and exits can suppress
         // physical input records even when the script also prints metadata.
-        preview_selection && (!self.metadata || self.input_read || self.quit)
+        preview_selection && (!(self.metadata || self.listed) || self.input_read || self.quit)
     }
 }
 

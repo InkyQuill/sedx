@@ -1,4 +1,6 @@
-use super::common::{PreviousRegex, display_changes, display_text, sed_regex, store_literals};
+use super::common::{
+    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+};
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
@@ -194,8 +196,15 @@ enum CycleOutput {
     RawInsert,
     Change,
     Print(bool),
+    List,
     LineNumber,
     Filename,
+}
+
+impl CycleOutput {
+    fn is_metadata(self) -> bool {
+        matches!(self, Self::List | Self::Filename | Self::LineNumber)
+    }
 }
 
 #[derive(Default)]
@@ -239,7 +248,7 @@ fn record_selected_patterns(
             .zip(&kinds[event_start..event_end])
             .enumerate()
         {
-            if matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber) {
+            if kind.is_metadata() {
                 continue;
             }
             let count = output_line_count(line, *kind);
@@ -534,20 +543,6 @@ fn output_line_count(text: &str, kind: CycleOutput) -> usize {
 
 pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::FileIdentity);
 
-fn branch_to(
-    label: Option<&str>,
-    labels: &HashMap<&str, usize>,
-    end: usize,
-) -> Result<CycleResult> {
-    let target = match label {
-        Some(name) => *labels
-            .get(name)
-            .with_context(|| format!("Undefined label: {name}"))?,
-        None => end,
-    };
-    Ok(CycleResult::Branch(target))
-}
-
 impl FileProcessor {
     pub fn with_regex_flavor(
         mut commands: Vec<Command>,
@@ -638,7 +633,7 @@ impl FileProcessor {
             writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
         }
-        let preserve_input = effects.preserves_input(self.no_default_output);
+        let preserve_input = effects.preserves_input(self.no_default_output, &self.commands);
         if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
@@ -693,7 +688,7 @@ impl FileProcessor {
             effects.quit_added_lf && !self.no_default_output,
         );
         if !self.dry_run
-            && !effects.preserves_input(self.no_default_output)
+            && !effects.preserves_input(self.no_default_output, &self.commands)
             && content != new_content
         {
             path_policy::open_output(file_path, false)?
@@ -769,6 +764,30 @@ impl FileProcessor {
         let commands = self.commands.clone();
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
+        let labels: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, (cmd, _))| match cmd {
+                Command::Label { name } => Some((name.as_str(), pc)),
+                _ => None,
+            })
+            .collect();
+        // Resolve every jump before processing, even if its address is never selected.
+        let branch_targets = entries
+            .iter()
+            .map(|(cmd, _)| match cmd {
+                Command::Branch { label, .. }
+                | Command::Test { label, .. }
+                | Command::TestFalse { label, .. } => match label {
+                    Some(name) => labels
+                        .get(name.as_str())
+                        .copied()
+                        .with_context(|| format!("Undefined label: {name}")),
+                    None => Ok(entries.len()),
+                },
+                _ => Ok(entries.len()),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut input_outputs = HashSet::new();
         let mut readers = HashMap::new();
         {
@@ -854,14 +873,6 @@ impl FileProcessor {
             }
         }
         let mut states = vec![RangeState::default(); entries.len()];
-        let labels: HashMap<_, _> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, (cmd, _))| match cmd {
-                Command::Label { name } => Some((name.as_str(), pc)),
-                _ => None,
-            })
-            .collect();
         let filename = input.map(|(path, _)| path.to_string_lossy());
         let mut state = CycleState::new(
             self.hold_space.clone(),
@@ -919,16 +930,12 @@ impl FileProcessor {
                 }
 
                 let result = match cmd {
-                    Command::Branch { label, .. } => {
-                        branch_to(label.as_deref(), &labels, entries.len())?
+                    Command::Branch { .. } => CycleResult::Branch(branch_targets[pc]),
+                    Command::Test { .. } if std::mem::take(&mut state.substitution_made) => {
+                        CycleResult::Branch(branch_targets[pc])
                     }
-                    Command::Test { label, .. } if std::mem::take(&mut state.substitution_made) => {
-                        branch_to(label.as_deref(), &labels, entries.len())?
-                    }
-                    Command::TestFalse { label, .. }
-                        if !std::mem::take(&mut state.substitution_made) =>
-                    {
-                        branch_to(label.as_deref(), &labels, entries.len())?
+                    Command::TestFalse { .. } if !std::mem::take(&mut state.substitution_made) => {
+                        CycleResult::Branch(branch_targets[pc])
                     }
                     Command::ReadLine { filename, .. } => {
                         let reader = readers
@@ -1059,7 +1066,7 @@ impl FileProcessor {
                 .any(|kind| matches!(kind, CycleOutput::Print(_)));
             ranges.effects.metadata |= output_kinds
                 .iter()
-                .any(|kind| matches!(kind, CycleOutput::LineNumber | CycleOutput::Filename));
+                .any(|kind| matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber));
 
             reported_filename |= self.collect_cycle_output(
                 &mut state,
@@ -1409,6 +1416,16 @@ impl FileProcessor {
                 Ok(CycleResult::Continue)
             }
             Command::ReadLine { .. } => unreachable!("read cursor belongs to the command visit"),
+            Command::List { width, .. } => {
+                ranges.effects.listed = true;
+                output_kinds.push(CycleOutput::List);
+                state.output_lines.push(list_pattern(
+                    &state.pattern_space,
+                    self.sub_engine.byte_mode(),
+                    *width,
+                ));
+                Ok(CycleResult::Continue)
+            }
             Command::PrintLineNumber { .. } => {
                 output_kinds.push(CycleOutput::LineNumber);
                 state.output_lines.push(state.line_num.to_string());

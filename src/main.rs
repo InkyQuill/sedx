@@ -61,6 +61,7 @@ fn main() -> Result<ExitCode> {
             no_backup,
             backup_dir,
             quiet,
+            list_width,
             json,
         } => {
             let config = load_config();
@@ -81,11 +82,9 @@ fn main() -> Result<ExitCode> {
                 }
                 emit_compatibility_warnings(&expression, regex_flavor, config);
             }
-            let parser = Parser::new(regex_flavor).with_script_sources(
-                &expression,
-                script_boundaries,
-                script_file_ranges,
-            );
+            let parser = Parser::new(regex_flavor)
+                .with_list_width(list_width)
+                .with_script_sources(&expression, script_boundaries, script_file_ranges);
             if files.is_empty() {
                 execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {
@@ -218,12 +217,12 @@ fn execute_command(
     if let Err(error) = path_policy::validate_script(&commands) {
         return report_startup_error(error, expression, json, jobs.is_some());
     }
-    let independent_script = jobs.is_some() && commands.iter().all(|command| {
+    let mut independent = jobs.is_some() && commands.iter().all(|command| {
         matches!(command, Command::Substitution { pattern, range: None, .. } if !pattern.is_empty())
     });
-    let mut independent = independent_script;
-    let can_rewrite =
-        commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
+    let has_external_writes =
+        !dry_run && file_processor::common::contains_external_write(&commands);
+    let can_rewrite = file_processor::common::can_rewrite_files(&commands, quiet);
     let has_quit = contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
     // read-only scripts report only what they explicitly print.
@@ -251,8 +250,8 @@ fn execute_command(
         let (path, metadata) = if jobs.is_some() {
             match path_policy::resolve_readable_operand(&operand) {
                 Ok((path, metadata)) => (path, Some(metadata)),
-                Err(error) if independent_script => {
-                    // Earlier independent preparations can still fail before this operand.
+                Err(error) if !has_external_writes => {
+                    // Finish the earlier operands before reporting a later invalid path.
                     input_error = Some((operand, error));
                     break;
                 }
@@ -402,17 +401,28 @@ fn execute_command(
     };
 
     if independent {
-        let growth = parallel_prepare::ReplacementGrowth::for_commands(&commands);
         let workers = jobs
             .map_or(1, NonZeroUsize::get)
             .min(descriptor_limit)
             .min(thread::available_parallelism().map_or(1, NonZeroUsize::get));
+        let growth = parallel_prepare::ReplacementGrowth::for_commands(&commands);
+        let mut last_estimate = None;
         let result = parallel_prepare::prepare_in_order(
             &file_paths,
             &sizes,
             workers,
             max_mem_bytes,
-            |size| growth.working_set(size),
+            |index| {
+                // A job that did not fit the previous window is considered again.
+                if let Some((previous, estimate)) = last_estimate
+                    && previous == index
+                {
+                    return estimate;
+                }
+                let estimate = growth.working_set(&file_paths[index], sizes[index], max_mem_bytes);
+                last_estimate = Some((index, estimate));
+                estimate
+            },
             |path, size| {
                 preparation.file(
                     path,
@@ -842,6 +852,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
             | Command::Next { .. }
             | Command::NextAppend { .. }
             | Command::PrintFirstLine { .. }
+            | Command::List { .. }
             | Command::PrintLineNumber { .. }
             | Command::PrintFilename { .. }
             | Command::ClearPatternSpace { .. } => {}
@@ -860,49 +871,12 @@ fn can_use_streaming(commands: &[Command]) -> bool {
     true
 }
 
-fn contains_explicit_print(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
-        Command::Substitution { flags, .. } => flags.print,
-        Command::Group { commands, .. } => contains_explicit_print(commands),
-        _ => false,
-    })
-}
-
 fn contains_quit(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
         Command::Quit { .. } | Command::QuitWithoutPrint { .. } => true,
         Command::Group { commands, .. } => contains_quit(commands),
         _ => false,
     })
-}
-
-fn commands_can_modify_files(commands: &[Command]) -> bool {
-    for cmd in commands {
-        match cmd {
-            Command::Print { .. }
-            | Command::Quit { .. }
-            | Command::QuitWithoutPrint { .. }
-            | Command::Next { .. }
-            | Command::NextAppend { .. }
-            | Command::PrintFirstLine { .. }
-            | Command::Label { .. }
-            | Command::Branch { .. }
-            | Command::Test { .. }
-            | Command::TestFalse { .. }
-            | Command::PrintLineNumber { .. }
-            | Command::PrintFilename { .. } => continue,
-            Command::Group {
-                commands: inner, ..
-            } => {
-                if commands_can_modify_files(inner) {
-                    return true;
-                }
-            }
-            _ => return true,
-        }
-    }
-    false
 }
 
 fn rollback(bm: &BackupManager, id: Option<String>) -> Result<()> {

@@ -10,7 +10,7 @@ pub fn find_command_char(cmd: &str) -> Option<(usize, char)> {
 }
 
 pub(super) fn is_command_char(ch: char) -> bool {
-    "sydpqQiachHgGxnNPD:btT=FzrRwW{}".contains(ch)
+    "sydpqQiachHgGxnNPD:btT=lFzrRwW{}".contains(ch)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -303,6 +303,28 @@ pub(super) fn parse_print_line_number_at(cmd: &str, pos: usize, sed: bool) -> Re
     let address_part = &cmd[..pos];
     let range = parse_address_field(address_part, sed, false)?;
     Ok(Command::PrintLineNumber { range })
+}
+
+pub(super) fn parse_list_at(
+    cmd: &str,
+    pos: usize,
+    sed: bool,
+    default_width: usize,
+) -> Result<Command> {
+    let args = cmd[pos + 1..].trim_start_matches([' ', '\t']);
+    let digits = args.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if !digits.trim_matches([' ', '\t']).is_empty() {
+        anyhow::bail!("extra characters after 'l' command (expected an optional decimal width)");
+    }
+    let width = if digits.len() == args.len() {
+        default_width
+    } else {
+        args[..args.len() - digits.len()]
+            .parse()
+            .unwrap_or(usize::MAX)
+    };
+    let range = parse_address_field(&cmd[..pos], sed, false)?;
+    Ok(Command::List { range, width })
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
