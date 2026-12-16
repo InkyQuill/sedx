@@ -2365,6 +2365,97 @@ fn ranged_side_writes_prepare_once_even_when_no_line_is_selected() {
 }
 
 #[test]
+fn comments_after_group_closes_match_gnu_sed() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"a\n";
+    let file = dir.join("input");
+    let state = dir.join("state");
+    let gnu = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let live = std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some();
+    if live {
+        probe_gnu(Path::new(&gnu)).unwrap();
+    }
+
+    for (script, expected) in [
+        ("{s/a/b/}#x\ns/b/c/", Some("c\n")),
+        ("{s/a/b/} #x\ns/b/c/", Some("c\n")),
+        ("{s/a/b/}\t#x\ns/b/c/", Some("c\n")),
+        ("{{s/a/b/}#x\ns/b/c/}", Some("c\n")),
+        ("{s/a/b/}#x; s/b/c/", Some("b\n")),
+        ("{s/a/b/}p", None),
+        ("{s/a/b/} junk", None),
+    ] {
+        fs::write(dir.join("script.sed"), script).unwrap();
+        let status = i32::from(expected.is_none());
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            for args in [["-e", script], ["-f", "script.sed"]] {
+                if live {
+                    let output = run(
+                        Command::new(&gnu)
+                            .args(dialect.gnu_flag())
+                            .arg("--sandbox")
+                            .args(args),
+                        dir,
+                        "C",
+                        input,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(status),
+                        "{args:?} {script:?}: {output:?}"
+                    );
+                    assert_eq!(output.stdout, expected.unwrap_or_default().as_bytes());
+                    assert_eq!(output.stderr.is_empty(), expected.is_some());
+                }
+
+                for mode in MODES {
+                    let context = format!("{script:?}, {args:?}, {dialect:?}, {mode:?}");
+                    let mut cmd = common::sedx_isolated(&state);
+                    cmd.arg(dialect.sedx_flag()).args(args);
+                    let stdin = if let Some(flag) = mode.flag() {
+                        fs::write(&file, input).unwrap();
+                        cmd.args([flag, "--force", "--no-backup", "--json", "input"]);
+                        &[][..]
+                    } else {
+                        input.as_slice()
+                    };
+                    let output = run(&mut cmd, dir, "C", stdin).unwrap();
+                    assert_eq!(output.status.code(), Some(status), "{context}: {output:?}");
+                    if let Some(expected) = expected {
+                        assert!(output.stderr.is_empty(), "{context}: {output:?}");
+                        if let Some(flag) = mode.flag() {
+                            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            assert_eq!(report["files"].as_array().unwrap().len(), 1, "{context}");
+                            assert_eq!(
+                                report["files"][0]["is_streaming"],
+                                flag == "--streaming",
+                                "{context}"
+                            );
+                            assert_eq!(report["files"][0]["printed_lines"], json!([]), "{context}");
+                            assert_eq!(fs::read(&file).unwrap(), expected.as_bytes(), "{context}");
+                        } else {
+                            assert_eq!(output.stdout, expected.as_bytes(), "{context}");
+                        }
+                    } else {
+                        assert!(output.stdout.is_empty(), "{context}: {output:?}");
+                        assert!(
+                            String::from_utf8_lossy(&output.stderr)
+                                .contains("unexpected trailing content after group command"),
+                            "{context}: {output:?}"
+                        );
+                        if mode.flag().is_some() {
+                            assert_eq!(fs::read(&file).unwrap(), input, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn script_file_text_stops_before_the_next_command() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

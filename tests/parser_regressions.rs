@@ -173,6 +173,16 @@ fn group_parser_rejects_trailing_command_without_semicolon_separator() {
 }
 
 #[test]
+fn group_comment_ends_at_newline_before_the_next_command() {
+    let commands = parse_sed_expression("{s/a/b/}# ignored };d\ns/b/c/").unwrap();
+    assert!(matches!(
+        commands.as_slice(),
+        [Command::Group { commands, .. }, Command::Substitution { .. }]
+            if matches!(commands.as_slice(), [Command::Substitution { .. }])
+    ));
+}
+
+#[test]
 fn group_parser_ignores_literal_closing_brace_in_custom_delimiter_address() {
     let script = r"{\#a}b#p};p";
     let commands = parse_sed_expression(script).unwrap();
@@ -699,6 +709,13 @@ fn closing_brace_can_delimit_a_joined_substitution() {
         (
             "{{s/foo/bar/s};p};{{{p}}}",
             "{{s/foo/bar/;s};p};{{{p}}}",
+            "foo;p\n",
+            "bar;{{{p\n",
+            "bar;{{{p\n",
+        ),
+        (
+            "{{s/foo/bar/s};p};{{{p}}}# comment",
+            "{{s/foo/bar/;s};p};{{{p}}}# comment",
             "foo;p\n",
             "bar;{{{p\n",
             "bar;{{{p\n",

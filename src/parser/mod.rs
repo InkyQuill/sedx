@@ -223,7 +223,7 @@ fn parse_commands<'a>(
             let (command, rest) =
                 group::parse_group_at(input, pos, depth, check_brace_ambiguity, parser)?;
             input = rest.trim_start_matches([' ', '\t']);
-            if !input.is_empty() && !input.starts_with([';', '}', '\n']) {
+            if !is_group_boundary(input) {
                 bail!("unexpected trailing content after group command: {input} (expected ';')");
             }
             commands.push(command);
@@ -333,6 +333,10 @@ fn parse_commands<'a>(
     }
 }
 
+fn is_group_boundary(rest: &str) -> bool {
+    rest.is_empty() || rest.starts_with([';', '}', '#', '\n'])
+}
+
 // Check whether the candidate substitution leaves a script that can still close
 // the enclosing groups. Disable nested brace probes during this lookahead.
 fn closes_enclosing_groups(mut rest: &str, depth: usize, parser: Option<&Parser>) -> bool {
@@ -344,7 +348,7 @@ fn closes_enclosing_groups(mut rest: &str, depth: usize, parser: Option<&Parser>
             return false;
         };
         rest = remaining.trim_start_matches([' ', '\t']);
-        if !rest.is_empty() && !rest.starts_with([';', '}', '\n']) {
+        if !is_group_boundary(rest) {
             return false;
         }
     }
