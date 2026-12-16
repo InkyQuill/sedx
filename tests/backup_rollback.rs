@@ -372,6 +372,26 @@ fn no_backup_flag_skips_backup_creation() {
 }
 
 #[test]
+fn rollback_help_uses_subcommand_and_backup_id() {
+    let home = TempDir::new().unwrap();
+
+    sedx_isolated(home.path())
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("sedx rollback"))
+        .stdout(predicate::str::contains("sedx --rollback").not());
+
+    sedx_isolated(home.path())
+        .args(["rollback", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("sedx rollback ID"))
+        .stdout(predicate::str::contains("sedx backup list"))
+        .stdout(predicate::str::contains("sedx rollback ~/.sedx/backups").not());
+}
+
+#[test]
 fn backup_prune_help_explains_unprompted_deletion_and_force_compatibility() {
     common::sedx()
         .args(["backup", "prune", "--help"])

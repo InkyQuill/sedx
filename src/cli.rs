@@ -14,15 +14,15 @@ Rust Edition: 2024"
 
 #[derive(Parser)]
 #[command(name = "sedx")]
-#[command(about = "Safe sed with preview, context, and automatic rollback")]
+#[command(about = "Sed-style file editing with previews and recoverable backups")]
 #[command(
     long_about = "SedX is a modern replacement for GNU sed written in Rust.
 
-It provides safe file editing with automatic backups, dry-run mode, and easy rollback.
-Unlike sed, sedx shows you exactly what will change before applying modifications.
+With file arguments, sedx edits changed inputs and saves backups by default.
+Use --dry-run to preview changes or --interactive to confirm the prepared edit.
 
 FEATURES:
-  • Automatic backups before every modification
+  • Automatic backups for changed input files by default
   • Dry-run mode to preview changes
   • Easy rollback with one command
   • Colored diff output
@@ -39,7 +39,7 @@ STDIN/STDOUT:
   When no files are specified, sedx reads from stdin and writes to stdout.
   This makes it compatible with pipelines like: cat file.txt | sedx 's/foo/bar/'
 
-  Backups, diffs, and rollback are disabled in stdin mode.
+  Stdin filtering creates no input backups or file diffs.
 
 EXAMPLES:
   sedx 's/foo/bar/g' file.txt              Replace all occurrences
@@ -54,7 +54,7 @@ EXAMPLES:
   sedx '1i heading' file.txt             Insert text before the first line
   sedx '$a footer' file.txt              Append text after the last line
   sedx '{s/a/A/g; s/b/B/g}' file.txt      Multiple commands
-  sedx --rollback backup.ID                Undo last change"
+  sedx rollback                         Restore the most recent backup"
 )]
 #[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(long_version = LONG_VERSION)]
@@ -184,13 +184,12 @@ enum Commands {
     /// Rollback a previous operation
     #[command(long_about = "Restore files from a backup.
 
-If no backup ID is specified, rolls back the most recent operation.
-Use 'sedx history' to see all available backups.
+Without an ID, restores the most recent backup.
+For a specific backup, use its ID from the edit report or 'sedx backup list'.
 
 EXAMPLES:
-  sedx rollback                    Rollback last operation
-  sedx rollback backup.12345       Rollback specific backup
-  sedx rollback ~/.sedx/backups/*  Rollback from specific path")]
+  sedx rollback                    Restore the most recent backup
+  sedx rollback ID                 Replace ID with the backup ID")]
     Rollback {
         /// Backup ID to rollback (optional, defaults to last operation)
         #[arg(value_name = "ID")]

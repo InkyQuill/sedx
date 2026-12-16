@@ -82,7 +82,7 @@ Print version information.
 Number of context lines to show around changes (default: 2, max: 10).
 Use 0 to show only changed lines.
 .TP
-\fB--no-context\fR, \fB-nc\fR
+\fB--no-context\fR
 Show only changed lines without context. Equivalent to \fB--context=0\fR.
 .SS Regex Mode Options
 .TP
@@ -117,8 +117,8 @@ without starting worker threads. Resource limits can reduce concurrency.
 Add a sed expression (can be specified multiple times). Expressions are applied in the order given.
 .RS
 .EX
-.EE
 sedx -e 's/foo/bar/' -e 's/baz/qux/' file.txt
+.EE
 .RE
 .TP
 \fB-f\fR \fIFILE\fR, \fB--file\fR=\fIFILE\fR
@@ -126,22 +126,22 @@ Read sed script from a file. The file should contain sed commands, one per line.
 Supports shebang: \fB#!/usr/bin/sedx -f\fP
 .RS
 .EX
-.EE
 sedx -f script.sed file.txt
+.EE
 .RE
 .SH COMMANDS
 .SS rollback
 .TP
 \fBsedx rollback\fR [\fIID\fR]
-Rollback a previous operation. If no backup ID is specified, rolls back the most recent operation.
+Restore the specified backup using the ID from the edit report or
+\fBsedx backup list\fR. Without an ID, restore the most recent backup.
 .RS
 .EX
-.EE
 # Rollback last operation
 sedx rollback
-.EE
 # Rollback specific backup
 sedx rollback ID
+.EE
 .RE
 .TP
 \fBsedx history\fR
@@ -169,12 +169,11 @@ Permanently delete a backup.
 Apply configured retention limits, or set an explicit age or count limit.
 .RS
 .EX
-.EE
 # Keep only 10 most recent backups
 sedx backup prune --keep=10
-.EE
 # Keep only backups from last 7 days
 sedx backup prune --keep-days=7
+.EE
 .RE
 .TP
 \fBsedx backup status\fR
@@ -212,18 +211,15 @@ BRE and ERE require a positive N. In the default mode zero means all matches.
 .RE
 .RS
 .EX
-.EE
 # Replace first occurrence
 sedx 's/foo/bar/' file.txt
-.EE
 # Replace all occurrences (global)
 sedx 's/foo/bar/g' file.txt
-.EE
 # Case-insensitive substitution
 sedx 's/HELLO/world/gi' file.txt
-.EE
 # Replace 2nd occurrence only
 sedx 's/foo/bar/2' file.txt
+.EE
 .RE
 .SS Character Translation
 \fBy/source/destination/\fR maps each character to the character at the
@@ -241,18 +237,15 @@ Delete lines in range.
 .RE
 .RS
 .EX
-.EE
 # Delete line 5
 sedx '5d' file.txt
-.EE
 # Delete lines 5-10
 sedx '5,10d' file.txt
-.EE
 # Delete lines matching pattern
 sedx '/error/d' file.txt
-.EE
 # Delete all lines except matching pattern
 sedx '/keep/!d' file.txt
+.EE
 .RE
 .SS Escaped listing
 .TP
@@ -270,12 +263,11 @@ Print lines in range (use with \fB-n\fR to suppress automatic output).
 .RE
 .RS
 .EX
-.EE
 # Print first 10 lines only
-sedx -n '1,10p' file.txt
-.EE
+sedx -n '1,10p' < file.txt
 # Print lines matching pattern
-sedx -n '/error/p' file.txt
+sedx -n '/error/p' < file.txt
+.EE
 .RE
 .SS Quit
 .RS
@@ -286,39 +278,36 @@ Stop processing after current line.
 .RE
 .RS
 .EX
-.EE
 # Stop after line 10
 sedx '10q' file.txt
-.EE
 # Stop when pattern found
 sedx '/DONE/q' file.txt
+.EE
 .RE
 .SS Insert / Append / Change
 .RS
 .PP
-\fB[address]i\\ntext\fR
+\fB[address]i text\fR
 .br
 Insert \fItext\fR before line.
 .PP
-\fB[address]a\\ntext\fR
+\fB[address]a text\fR
 .br
 Append \fItext\fR after line.
 .PP
-\fB[address]c\\ntext\fR
+\fB[address]c\\text\fR
 .br
 Change line to \fItext\fR.
 .RE
 .RS
 .EX
-.EE
 # Insert header at line 1
-sedx '1i\\n# Header' file.txt
-.EE
+sedx '1i # Header' file.txt
 # Append footer at end
-sedx '$a\\n# End of file' file.txt
-.EE
+sedx '$a # End of file' file.txt
 # Replace line 5 with new text
-sedx '5c\\nNew content here' file.txt
+sedx '5c\\New content here' file.txt
+.EE
 .RE
 .SS Command Grouping
 .RS
@@ -329,12 +318,11 @@ Execute multiple commands for lines in range.
 .RE
 .RS
 .EX
-.EE
 # Multiple substitutions
 sedx '{s/foo/bar/g; s/baz/qux/g}' file.txt
-.EE
 # Group with range
 sedx '1,10{s/a/A/g; s/b/B/g}' file.txt
+.EE
 .RE
 .SS Hold Space Operations
 .RS
@@ -353,15 +341,13 @@ Hold space is a secondary buffer for advanced text manipulation:
 .RE
 .RS
 .EX
-.EE
 # Double-space a file
 sedx 'G' file.txt
-.EE
 # Reverse lines of a file (similar to tac)
 sedx '1!G;h;$!d' file.txt
+# Print last line on stdout
+sedx '$!d' < file.txt
 .EE
-# Print last line
-sedx '$!d' file.txt
 .RE
 .SS Flow Control (Phase 5)
 .RS
@@ -384,12 +370,11 @@ Branch to label if NO substitution was made since last input.
 .RE
 .RS
 .EX
-.EE
 # Loop until no more substitutions
 sedx ':top; s/foo/bar/; t top' file.txt
-.EE
 # Conditional branching
-sedx 's/foo/bar/; t success; s/baz/qux/; b done; :success' file.txt
+sedx 's/foo/bar/; t success; s/baz/qux/; b done; :success; :done' file.txt
+.EE
 .RE
 .SS File I/O (Phase 5)
 .RS
@@ -404,7 +389,7 @@ Write pattern space to file.
 .PP
 \fB[address]R\fR filename
 .br
-Read one line from file and append to pattern space.
+Queue the next line from the file for output after the current pattern-space output.
 .PP
 \fB[address]W\fR filename
 .br
@@ -412,26 +397,27 @@ Write first line of pattern space to file.
 .RE
 .RS
 .EX
-.EE
-# Insert header file at line 1
+# Append the contents of header.txt after the first line
 sedx '1r header.txt' file.txt
-.EE
 # Write all lines to output
 sedx 'w output.txt' file.txt
-.EE
 # Extract errors to separate file
 sedx '/error/w errors.log' logfile.txt
+.EE
 .RE
 .SS Additional Commands
 .RS
 .PP
 \fB[range]=\fR
 .br
-Print current line number to stdout.
+Report the current line number.
 .PP
 \fB[range]F\fR
 .br
-Print current filename to stdout.
+Report the current input filename.
+.PP
+These reports go to stdout in stdin mode and to printed_lines in
+file reports with \fB--json\fR.
 .PP
 \fB[range]z\fR
 .br
@@ -450,8 +436,8 @@ Last line.
 \fB/pattern/\fR
 Lines matching regular expression.
 .TP
-\fB0\fR
-Special address before first line (for insert operations).
+\fB0,/pattern/\fR
+Range that starts open and can end on a match on the first input line.
 .TP
 \fB!\fR
 Negation - applies to lines NOT matching the address.
@@ -461,28 +447,24 @@ Negation - applies to lines NOT matching the address.
 From start to end, inclusive.
 .TP
 \fBstart,+N\fR
-From start for N lines.
+Include the starting line and the next N lines.
 .TP
 \fBstart~step\fR
 Every step-th line starting from start (e.g., \fB1~2\fR for every 2nd line).
 .RE
 .RS
 .EX
-.EE
 # Lines 5 through 10
 sedx '5,10d' file.txt
-.EE
 # From line 5 to end
 sedx '5,$d' file.txt
-.EE
-# 3 lines after pattern match
+# Delete the matching start line and the next 3 lines
 sedx '/start/,+3d' file.txt
-.EE
 # Every 3rd line
 sedx '1~3d' file.txt
-.EE
 # From pattern to pattern
 sedx '/<html>/,/<\\/html>/d' file.txt
+.EE
 .RE
 .SH REGULAR EXPRESSIONS
 .SS PCRE (Default)
@@ -536,75 +518,63 @@ Each command turns an input line containing foobar into barfoo.
 .SS Basic Operations
 .RS
 .EX
-.EE
 # Replace all occurrences
 sedx 's/foo/bar/g' file.txt
-.EE
 # Delete specific lines
 sedx '/^#/d' file.txt
-.EE
 # Print specific lines on stdout
 sedx -n '10,20p' < file.txt
+.EE
 .RE
 .SS Pattern-Based Operations
 .RS
 .EX
-.EE
 # Only substitute in lines matching pattern
 sedx '/error/s/test/fix/' file.txt
-.EE
 # Delete between two patterns
 sedx '/<html>/,/<\\/html>/d' file.txt
-.EE
 # Negation - delete lines NOT matching pattern
 sedx '/keep/!d' file.txt
+.EE
 .RE
 .SS Pipeline Usage
 .RS
 .EX
-.EE
 # Read from stdin, write to stdout
 cat file.txt | sedx 's/foo/bar/g'
-.EE
 # Chain multiple commands
 cat file.txt | sedx 's/foo/bar/g' | grep bar
-.EE
 # Process command output
 ps aux | sedx '1d' | grep nginx
-.EE
 # Case-insensitive pipeline
 echo "HELLO world" | sedx 's/hello/WORLD/gi'
+.EE
 .RE
 .SS Backup and Rollback
 .RS
 .EX
-.EE
 # View history
 sedx history
-.EE
 # Show backup status
 sedx status
-.EE
 # Rollback last operation
 sedx rollback
-.EE
 # Rollback specific backup
 sedx rollback ID
+.EE
 .RE
 .SH STDIN/STDOUT MODE
 When no files are specified, SedX reads from stdin and writes to stdout.
 This makes it compatible with Unix pipelines.
 .RS
 .EX
-.EE
 # Read from stdin, write to stdout
 echo "hello world" | sedx 's/hello/HELLO/'
-.EE
 # Use in pipelines
 cat file.txt | sedx 's/foo/bar/g' | grep bar
-.EE
 # Process command output
 docker logs nginx 2>/dev/null | sedx '/error/d'
+.EE
 .RE
 .PP
 \fBStdin mode characteristics:\fP
@@ -646,18 +616,15 @@ Rollback validates the archive before replacing files and removes the backup aft
 .SS Manual Backup Management
 .RS
 .EX
-.EE
 # List all backups
 sedx backup list
-.EE
 # Show backup details
 sedx backup show ID
-.EE
 # Remove specific backup
 sedx backup remove ID
-.EE
 # Keep only 10 most recent
 sedx backup prune --keep=10
+.EE
 .RE
 .SH DIFF OUTPUT
 SedX uses colored output to show changes:
@@ -691,7 +658,6 @@ termination can leave temporary edit files behind.
 SedX stores configuration in \fI~/.sedx/config.toml\fP:
 .RS
 .EX
-.EE
 [backup]
 max_size_gb = 2                  # Total backup budget in decimal GB
 keep_days = 7
@@ -706,6 +672,7 @@ show_warnings = true             # Show compatibility warnings
 context_lines = 2                # Diff context (max: 10)
 max_memory_mb = 100              # Streaming threshold
 streaming = true                 # Request streaming even below the threshold
+.EE
 .RE
 .PP
 Edit with: \fBsedx config\fP
