@@ -591,7 +591,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
             | Command::PrintLineNumber { .. }
             | Command::PrintFilename { .. }
             | Command::ClearPatternSpace { .. } => {}
-            Command::Insert { .. } | Command::Append { .. } => {}
+            Command::Insert { .. } | Command::Append { .. } | Command::EmptyInsertion { .. } => {}
             Command::Change { .. } => {}
             Command::Group {
                 commands: inner, ..

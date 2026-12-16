@@ -2616,7 +2616,6 @@ fn script_file_text_stops_before_the_next_command() {
 fn text_continuations_match_gnu_sed() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
-    let input = b"1\n2\n";
 
     // Each command addresses line 1. a appends after it, i inserts before
     // it, and c replaces it. The optional command 2d deletes line 2.
@@ -2628,6 +2627,8 @@ fn text_continuations_match_gnu_sed() {
             ("X\\\\\n2d", "X\\", true),
             ("X\\\\\\\nY\n2d", "X\\\nY", true),
             ("X\\\\Y;}", "X\\Y;}", false),
+            ("\\\\X\\\nY", "\\X\nY", false),
+            ("\\\\\\X\\\nY", "\\X\nY", false),
             ("X\\\n", "X\n", false),
         ] {
             let selected = match command {
@@ -2648,17 +2649,68 @@ fn text_continuations_match_gnu_sed() {
                 } else {
                     format!("1{{\n{command}{lead}{encoded}\n}}")
                 };
-                check_text_continuation(dir, &grouped, input, &expected, decoded);
-                check_text_continuation(dir, &script, input, &expected, decoded);
+                for script in [grouped, script] {
+                    check_text_sources(dir, &script, &expected, Some(decoded));
+                }
             }
+        }
+        // Inline text consumes one lead byte before looking for a continuation.
+        // These different run lengths both end the text and leave 2d as a command.
+        for (lead, count) in [("\\", 3), ("\\\n", 2)] {
+            let script = format!("1{command}{lead}{}\n2d", "\\".repeat(count));
+            let expected = match command {
+                'a' => "1\n\\\n",
+                'i' => "\\\n1\n",
+                _ => "\\\n",
+            };
+            check_text_sources(dir, &script, expected, Some("\\"));
+        }
+        for (lead, count, decoded) in [("\\", 4, "\\\\\nY"), ("\\\n", 3, "\\\nY")] {
+            let script = format!("1{{\n{command}{lead}{}\nY\n}}", "\\".repeat(count));
+            let expected = match command {
+                'a' => format!("1\n{decoded}\n2\n"),
+                'i' => format!("{decoded}\n1\n2\n"),
+                _ => format!("{decoded}\n2\n"),
+            };
+            check_text_sources(dir, &script, &expected, Some(decoded));
         }
     }
 }
 
-fn check_text_continuation(dir: &Path, script: &str, input: &[u8], expected: &str, text: &str) {
+#[test]
+fn text_commands_distinguish_script_end_from_empty_line() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    for (command, no_text, empty_line, trailing_slashes, continued) in [
+        ('a', "1\n2\n", "1\n\n2\n", "1\nX\\\\\n2\n", "1\nX\n2\n"),
+        ('i', "1\n2\n", "\n1\n2\n", "X\\\\\n1\n2\n", "X\n1\n2\n"),
+        ('c', "2\n", "\n2\n", "X\\\\\n2\n", "X\n2\n"),
+    ] {
+        let script = format!("1{command}\\");
+        check_text_sources(dir, &script, no_text, None);
+        check_text_continuation(dir, &["-n", "-e", &script], "", None);
+        check_text_sources(dir, &format!("{script}\n"), empty_line, Some(""));
+        for separator in ["", "\n"] {
+            let script = format!("{script}{separator}X{}", "\\".repeat(3));
+            check_text_sources(dir, &script, trailing_slashes, Some("X\\\\"));
+        }
+
+        check_text_continuation(dir, &["-e", &script, "-e", "X"], continued, Some("X"));
+    }
+}
+
+fn check_text_sources(dir: &Path, script: &str, expected: &str, text: Option<&str>) {
+    fs::write(dir.join("text.sed"), script).unwrap();
+    for source in [["-e", script], ["-f", "text.sed"]] {
+        check_text_continuation(dir, &source, expected, text);
+    }
+}
+
+fn check_text_continuation(dir: &Path, source: &[&str], expected: &str, text: Option<&str>) {
+    let input = b"1\n2\n";
     for dialect in ["-B", "-E"] {
-        check_gnu_side_effect_script(dir, dialect, &["-e", script], input, expected.as_bytes());
-        let args = [dialect, "-e", script];
+        check_gnu_side_effect_script(dir, dialect, source, input, expected.as_bytes());
+        let args = [&[dialect], source].concat();
         assert_eq!(
             contract_command_with_input(dir, &args, input).stdout,
             expected.as_bytes(),
@@ -2667,15 +2719,7 @@ fn check_text_continuation(dir: &Path, script: &str, input: &[u8], expected: &st
         for mode in ["--streaming", "--no-streaming"] {
             let path = dir.join("input");
             fs::write(&path, input).unwrap();
-            let args = [
-                dialect,
-                "-e",
-                script,
-                mode,
-                "--force",
-                "--no-backup",
-                "--json",
-            ];
+            let args = [args.as_slice(), &[mode, "--force", "--no-backup", "--json"]].concat();
             let preview =
                 contract_command(dir, &[args.as_slice(), &["--dry-run", "input"]].concat());
             let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
@@ -2690,7 +2734,9 @@ fn check_text_continuation(dir: &Path, script: &str, input: &[u8], expected: &st
                 })
                 .map(|change| change["content"].as_str().unwrap())
                 .collect();
-            assert_eq!(changes, text.split('\n').collect::<Vec<_>>(), "{args:?}");
+            let expected_changes: Vec<_> =
+                text.into_iter().flat_map(|text| text.split('\n')).collect();
+            assert_eq!(changes, expected_changes, "{args:?}");
             assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
 
             contract_command(dir, &[args.as_slice(), &["input"]].concat());

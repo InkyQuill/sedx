@@ -90,18 +90,18 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
     None
 }
 
-fn decode_text_line_endings(text: &str) -> String {
+fn decode_command_text(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
-                Some(quoted @ ('\\' | '\n')) => result.push(quoted),
-                // Other text escapes are outside line continuation handling.
-                Some(other) => {
+                // Named and numeric escapes require separate decoding.
+                Some(escape @ ('a' | 'c' | 'd' | 'f' | 'n' | 'o' | 'r' | 't' | 'v' | 'x')) => {
                     result.push(ch);
-                    result.push(other);
+                    result.push(escape);
                 }
+                Some(quoted) => result.push(quoted),
                 None => {}
             }
         } else {
@@ -109,6 +109,20 @@ fn decode_text_line_endings(text: &str) -> String {
         }
     }
     result
+}
+
+fn scan_command_text(text: &str, lead_len: usize) -> (String, &str) {
+    let mut chars = text[lead_len..].char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        let end = lead_len + pos;
+        match ch {
+            '\n' => return (decode_command_text(&text[..end]), &text[end..]),
+            // GNU sed keeps the pending bytes verbatim at an escaped EOF.
+            '\\' if chars.next().is_none() => return (text[..end].to_owned(), ""),
+            _ => {}
+        }
+    }
+    (decode_command_text(text), "")
 }
 
 // The delimiter is structural only outside bracket expressions. Keep the
@@ -263,17 +277,32 @@ fn parse_commands<'a>(
                 if !in_script_file && (text_args.is_empty() || text_args.starts_with('\n')) {
                     bail!("missing text for '{ch}' command");
                 }
+                let addr_part = &input[..pos];
+                if text_args == "\\" {
+                    // The introducer reached EOF before any text was supplied.
+                    // Keep the address evaluation even when no bytes are emitted.
+                    let command = if ch == 'c' {
+                        Command::Delete {
+                            range: address::parse_range(addr_part, sed)?
+                                .unwrap_or((Address::Any, Address::Any)),
+                        }
+                    } else {
+                        Command::EmptyInsertion {
+                            address: address::parse_address_field(addr_part, sed, false)?
+                                .unwrap_or(Address::Any),
+                        }
+                    };
+                    commands.push(command);
+                    input = "";
+                    continue;
+                }
                 let (text, lead_len) = match text_args.strip_prefix('\\') {
                     Some(text) if text.starts_with('\n') => (&text[1..], 0),
                     // GNU sed consumes the inline lead-in before scanning escapes.
                     Some(text) => (text, text.chars().next().map_or(0, char::len_utf8)),
                     None => (text_args, 0),
                 };
-                let end = lead_len
-                    + find_unescaped(&text[lead_len..], |ch| ch == '\n')
-                        .unwrap_or(text.len() - lead_len);
-                let text_arg = decode_text_line_endings(&text[..end]);
-                let addr_part = &input[..pos];
+                let (text_arg, rest) = scan_command_text(text, lead_len);
                 let command = match ch {
                     'c' => Command::Change {
                         text: text_arg,
@@ -292,7 +321,7 @@ fn parse_commands<'a>(
                     },
                 };
                 commands.push(command);
-                input = &text[end..];
+                input = rest;
                 continue;
             }
             if comma.is_some() && matches!(ch, 'r' | 'R' | 'w' | 'W') {
