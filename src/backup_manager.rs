@@ -102,9 +102,11 @@ struct LimitedOutput<W> {
 impl<W: Write> Write for LimitedOutput<W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if data.len() as u64 > self.remaining {
-            return Err(std::io::Error::other(
-                "Snapshot exceeds available space or the configured byte limit",
-            ));
+            return Err(std::io::Error::other(format!(
+                "Snapshot needs {} more bytes, {} bytes remain in its budget",
+                data.len(),
+                self.remaining
+            )));
         }
         let written = self.inner.write(data)?;
         self.remaining -= written as u64;
@@ -221,6 +223,37 @@ fn is_store_temp(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
+}
+
+pub(crate) fn apply_prepared(
+    paths: &[PathBuf],
+    rewrites: &mut HashMap<&PathBuf, crate::file_processor::streaming::PreparedRewrite>,
+    id: Option<&str>,
+) -> Result<()> {
+    for (index, path) in paths.iter().enumerate() {
+        let rewrite = rewrites
+            .remove(path)
+            .context("Missing prepared file rewrite")?;
+        if let Err(error) = rewrite.apply(path) {
+            let list = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let recovery = id.map_or_else(String::new, |id| {
+                format!(" Backup ID: {id}. Restore with: sedx rollback {id}.")
+            });
+            return Err(error.context(format!(
+                "Apply stopped at {}. Applied: [{}]. Remaining operands: [{}].{recovery}",
+                path.display(),
+                list(&paths[..index]),
+                list(&paths[index + 1..])
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn archive_size(path: &Path) -> Result<u64> {
@@ -702,29 +735,36 @@ impl BackupManager {
     #[allow(dead_code)] // Public library entry point.
     pub fn create_backup(&mut self, expression: &str, files: &[PathBuf]) -> Result<String> {
         let _lock = self.lock()?;
-        let mut sources = Vec::new();
-        for path in files {
-            if crate::path_policy::validate_operand(path)?.is_some() {
-                sources.push((path.as_path(), crate::path_policy::open_input(path)?));
-            }
-        }
-        let id = self.publish_snapshot(expression, sources, |path, id| {
-            let metadata = Self::read_archive_metadata(path, id)?;
-            for file in metadata.files {
-                let integrity = file.integrity.context("Missing zstd integrity metadata")?;
-                let key = binding(id, &file.backup_path, &file.original_path)?;
-                let mut hash = payload_hasher(&key);
-                let mut source = BufReader::new(open_regular_file(&file.original_path)?);
-                let size = copy_and_hash(&mut source, &mut std::io::sink(), &mut hash)?;
-                ensure!(
-                    size == integrity.original_size
-                        && hash.finalize().to_hex().as_str() == integrity.original_blake3,
-                    "{} changed during backup. Run sedx again.",
-                    file.original_path.display()
-                );
-            }
-            Ok(())
-        })?;
+        let sources = files
+            .iter()
+            .filter_map(|path| match crate::path_policy::validate_operand(path) {
+                Ok(Some(_)) => Some(Ok(path)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let id = self.publish_snapshot(
+            expression,
+            sources,
+            |path| crate::path_policy::open_input(path),
+            |path, id| {
+                let metadata = Self::read_archive_metadata(path, id)?;
+                for file in metadata.files {
+                    let integrity = file.integrity.context("Missing zstd integrity metadata")?;
+                    let key = binding(id, &file.backup_path, &file.original_path)?;
+                    let mut hash = payload_hasher(&key);
+                    let mut source = BufReader::new(open_regular_file(&file.original_path)?);
+                    let size = copy_and_hash(&mut source, &mut std::io::sink(), &mut hash)?;
+                    ensure!(
+                        size == integrity.original_size
+                            && hash.finalize().to_hex().as_str() == integrity.original_blake3,
+                        "{} changed during backup. Run sedx again.",
+                        file.original_path.display()
+                    );
+                }
+                Ok(())
+            },
+        )?;
         self.cleanup_old_backups()?;
         Ok(id)
     }
@@ -737,51 +777,49 @@ impl BackupManager {
         rewrites: &mut HashMap<&PathBuf, crate::file_processor::streaming::PreparedRewrite>,
     ) -> Result<String> {
         let _lock = self.lock()?;
-        let sources = paths
-            .iter()
-            .map(|path| {
-                let rewrite = rewrites
-                    .get(path)
-                    .context("Missing prepared file rewrite")?;
-                Ok((path.as_path(), rewrite.original_for_backup()?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let id = self.publish_snapshot(expression, sources, |_, _| {
-            for path in paths {
+        let id = self.publish_snapshot(
+            expression,
+            paths,
+            |path| {
                 rewrites
-                    .get_mut(path)
+                    .get(path)
                     .context("Missing prepared file rewrite")?
-                    .verify_for_backup_commit(path)?;
-            }
-            Ok(())
-        })?;
-        for path in paths {
-            rewrites
-                .remove(path)
-                .context("Missing prepared file rewrite")?
-                .apply(path)?;
-        }
+                    .original_for_backup()
+            },
+            |_, _| {
+                let mut space = crate::batch_resources::ApplySpace::default();
+                for path in paths {
+                    rewrites
+                        .get(path)
+                        .context("Missing prepared file rewrite")?
+                        .verify_batch_target(path, &mut space)?;
+                }
+                Ok(())
+            },
+        )?;
+        apply_prepared(paths, rewrites, Some(&id))?;
         if let Err(error) = self.cleanup_old_backups() {
             eprintln!("Backup cleanup failed after editing: {error:#}");
         }
         Ok(id)
     }
 
-    fn publish_snapshot(
+    fn publish_snapshot<'a>(
         &self,
         expression: &str,
-        sources: Vec<(&Path, fs::File)>,
+        sources: impl IntoIterator<Item = &'a PathBuf>,
+        open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         verify_sources: impl FnOnce(&Path, &str) -> Result<()>,
     ) -> Result<String> {
         let store = &self.backups_dir;
         let mut originals = Vec::new();
         let mut seen = HashSet::new();
-        for (path, file) in sources {
+        for path in sources {
             let original = path.canonicalize()?;
             if seen.insert(original.clone()) {
                 validate_destination(&original, store)?
                     .with_context(|| format!("Source file disappeared: {}", original.display()))?;
-                originals.push((original, file));
+                originals.push((original, path));
             }
         }
 
@@ -797,13 +835,13 @@ impl BackupManager {
         let staging = TempDir::with_prefix_in(".backup-", store)
             .context("Failed to create backup staging directory")?;
         let retry = "Check available space or raise [backup].max_size_gb / keep_operations. To skip the backup explicitly, retry with --no-backup --force.";
-        let available = fs2::available_space(store).context(retry)?;
         Self::write_archive(
             &id,
             expression,
             staging.path(),
             originals,
-            available.min(self.policy.max_bytes()),
+            open_source,
+            self.policy.max_bytes(),
         )
         .context(retry)?;
         let bytes = archive_size(staging.path())?;
@@ -817,20 +855,12 @@ impl BackupManager {
                 && reserved_slots < self.policy.keep_operations,
             "Snapshot needs {bytes} bytes and one operation slot. Unreadable or unsupported snapshots reserve {reserved_bytes} bytes and {reserved_slots} slots. The configured limits cannot fit the operation. {retry}"
         );
+        verify_sources(staging.path(), &id)?;
         sync_directory(staging.path())?;
         publish_archive(staging.path(), &backup_dir)
             .with_context(|| format!("Failed to publish backup: {}", backup_dir.display()))?;
         let _ = staging.keep();
-
         sync_directory(store)?;
-        if let Err(error) = verify_sources(&backup_dir, &id) {
-            if let Err(cleanup) = self.remove_snapshot(&id) {
-                return Err(error.context(format!(
-                    "Could not retire unused snapshot {id}: {cleanup:#}"
-                )));
-            }
-            return Err(error);
-        }
 
         Ok(id)
     }
@@ -839,18 +869,23 @@ impl BackupManager {
         id: &str,
         expression: &str,
         backup_dir: &Path,
-        original_paths: Vec<(PathBuf, fs::File)>,
+        original_paths: Vec<(PathBuf, &PathBuf)>,
+        open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         mut remaining: u64,
     ) -> Result<()> {
         fs::create_dir(backup_dir.join(PAYLOADS_DIR))?;
         let mut files = Vec::with_capacity(original_paths.len());
-        for (index, (original_path, source)) in original_paths.into_iter().enumerate() {
+        for (index, (original_path, source_path)) in original_paths.into_iter().enumerate() {
+            let source = open_source(source_path).with_context(|| {
+                format!("Cannot open backup source: {}", original_path.display())
+            })?;
             let backup_path = entry_name(index, ZSTD_FORMAT);
+            let disk_limit = fs2::available_space(backup_dir)?;
             let integrity = zstd_copy(
                 &mut BufReader::new(source),
                 &backup_dir.join(&backup_path),
                 &binding(id, &backup_path, &original_path)?,
-                remaining,
+                remaining.min(disk_limit),
             )
             .with_context(|| format!("Failed to backup file: {}", original_path.display()))?;
 
@@ -872,9 +907,16 @@ impl BackupManager {
             expression: expression.into(),
             files,
         };
+        let disk_limit = fs2::available_space(backup_dir)?;
         let mut file = NamedTempFile::new_in(backup_dir)?;
-        serde_json::to_writer_pretty(&mut file, &metadata)
-            .context("Failed to serialize metadata")?;
+        serde_json::to_writer_pretty(
+            LimitedOutput {
+                inner: &mut file,
+                remaining: remaining.min(disk_limit),
+            },
+            &metadata,
+        )
+        .context("Failed to serialize metadata")?;
         file.as_file().sync_all()?;
         file.persist_noclobber(backup_dir.join("operation.json"))
             .context("Failed to publish backup metadata")?;

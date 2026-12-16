@@ -500,7 +500,7 @@ fn output_line_count(text: &str, kind: CycleOutput) -> usize {
     }
 }
 
-type RewriteBytes = (Vec<u8>, Vec<u8>);
+pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::FileIdentity);
 
 fn branch_to(
     label: Option<&str>,
@@ -633,8 +633,15 @@ impl FileProcessor {
             .map(|line| (line.line_number, line.content, line.change_type))
             .collect();
 
-        let rewrite = (!preserve_input && !preview_selection && content != new_text)
-            .then(|| (self.output_bytes(content), self.output_bytes(new_text)));
+        let rewrite = if !preserve_input && !preview_selection && content != new_text {
+            Some((
+                self.output_bytes(content),
+                self.output_bytes(new_text),
+                path_policy::FileIdentity::of(&input)?,
+            ))
+        } else {
+            None
+        };
         Ok((report, rewrite))
     }
 

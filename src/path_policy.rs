@@ -125,12 +125,30 @@ pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn open_input(path: &Path) -> Result<File> {
+    open_input_with(path, OpenOptions::new().read(true))
+}
+
+pub(crate) fn open_for_setting_permissions(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ, Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+        };
+        options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    }
+    open_input_with(path, &mut options)
+}
+
+fn open_input_with(path: &Path, options: &mut OpenOptions) -> Result<File> {
     ensure!(
         validate_operand(path)?.is_some(),
         "File not found: {}",
         path.display()
     );
-    open_checked(path, OpenOptions::new().read(true))
+    open_checked(path, options)
 }
 
 pub(crate) fn open_edit_target(path: &Path) -> Result<File> {
@@ -209,6 +227,11 @@ pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
 pub(crate) struct FileIdentity(u64, u64);
 
 impl FileIdentity {
+    #[cfg(windows)]
+    pub(crate) fn volume(self) -> u64 {
+        self.0
+    }
+
     #[cfg(unix)]
     pub(crate) fn of(file: &File) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
