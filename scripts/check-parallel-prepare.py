@@ -8,6 +8,7 @@ import resource
 import select
 import subprocess
 import tempfile
+import time
 
 SCRIPT = "s/old_name/new_name/g"
 BEFORE = [b"old_name old_name\n", b"keep\nold_name"]
@@ -22,6 +23,7 @@ def check(target):
         inputs[1].parent.mkdir()
         driver = target / "examples/parallel_prepare"
         cli = target / "sedx"
+        backup = root / "home/.sedx/backups"
 
         def run(*command, reply=None, **kwargs):
             return subprocess.run(command, env=env, input=reply, capture_output=True,
@@ -36,6 +38,41 @@ def check(target):
 
         def paths(report):
             return [entry["path"] for entry in json.loads(report)["files"]]
+
+        def published_backups():
+            return set(backup.glob("*/operation.json"))
+
+        def interactive(common, files, reply, *, options=(), before_reply=None):
+            preview = run(*common, "--json", "--dry-run", SCRIPT, *files)
+            assert preview.returncode == 0 and not preview.stderr
+            assert paths(preview.stdout) == list(map(str, files))
+            result = subprocess.Popen(
+                [*common, "--json", "-i", *options, SCRIPT, *files], env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            output, prompt = bytearray(), bytearray()
+            deadline = time.monotonic() + 10
+            try:
+                while len(output) < len(preview.stdout) or not prompt.endswith(b"[y/N] "):
+                    ready, _, _ = select.select(
+                        [result.stdout, result.stderr], [], [], max(0, deadline - time.monotonic())
+                    )
+                    assert ready and time.monotonic() < deadline, (output, prompt)
+                    for stream in ready:
+                        chunk = os.read(stream.fileno(), 4096)
+                        assert chunk, (result.args, output, prompt)
+                        (output if stream is result.stdout else prompt).extend(chunk)
+                assert output == preview.stdout
+                assert prompt.count(b"[y/N] ") == 1
+                if before_reply is not None:
+                    before_reply()
+                late_stdout, late_stderr = result.communicate(reply, timeout=15)
+                assert not late_stdout and b"[y/N]" not in late_stderr
+                return result.returncode, late_stderr
+            finally:
+                if result.poll() is None:
+                    result.kill()
+                    result.communicate()
 
         assert b"GNU sed) 4.10" in run("sed", "--version").stdout
 
@@ -83,6 +120,7 @@ def check(target):
                 expect(BEFORE)
             print(f"{processor}: BRE/ERE preview, text/JSON order, duplicate, confirmation, backup, rollback")
 
+            common = (cli, "-B", processor, "--context=0")
             put([b"A\n", b"B\n"])
             prints = "p;P;=;F"
             gnu = run("sed", "-s", "-n", prints, *inputs)
@@ -149,8 +187,34 @@ def check(target):
             hardlink.unlink()
             print(f"{processor}: invalid expression, failed backup, regex history, print order, link policy")
 
+            put()
+            previous_backups = published_backups()
+            code, err = interactive(common, inputs, b"n\n")
+            assert code == 0 and b"Operation cancelled" in err
+            expect(BEFORE)
+            assert published_backups() == previous_backups
+
+            code, err = interactive(common, inputs, b"y\n", options=("--backup-dir", inputs[0]))
+            assert code == 1 and b"Expected a directory" in err and os.fsencode(inputs[0]) in err
+            expect(BEFORE)
+            assert published_backups() == previous_backups
+
+            external_edit = b"keep\nalt_name"
+            code, err = interactive(
+                common, inputs, b"y\n", before_reply=lambda: inputs[1].write_bytes(external_edit)
+            )
+            assert code == 1 and b"changed after preview" in err and os.fsencode(inputs[1]) in err
+            expect([BEFORE[0], external_edit])
+            assert published_backups() == previous_backups
+
+            put()
+            code, err = interactive(common, inputs, b"y\n", before_reply=inputs[1].unlink)
+            assert code == 1 and b"Input file disappeared" in err and os.fsencode(inputs[1]) in err
+            assert inputs[0].read_bytes() == BEFORE[0] and not inputs[1].exists()
+            assert published_backups() == previous_backups
+            print(f"{processor}: JSON before prompt reply; decline, backup failure, changed and missing input")
+
         short = root / "isolated"
-        backup = root / "home/.sedx/backups"
         reports = {}
         for jobs in (1, 2, 4, 8):
             put()
@@ -174,31 +238,22 @@ def check(target):
             last.write_bytes(BEFORE[0])
             for processor, path in (("--streaming", inputs[1].parent), ("--no-streaming", inputs[1])):
                 put()
-                result = subprocess.Popen(
-                    [cli, "-B", processor, "--json", "-i", SCRIPT, *inputs, last], env=env,
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
-                # stderr prompt has no final newline. A timeout also bounds a CLI regression.
-                prompt = bytearray()
+                previous_backups = published_backups()
                 original_mode = path.stat().st_mode & 0o777
                 try:
-                    while not prompt.endswith(b"[y/N] "):
-                        assert select.select([result.stderr], [], [], 10)[0], prompt
-                        byte = os.read(result.stderr.fileno(), 1)
-                        assert byte, prompt
-                        prompt.extend(byte)
-                    path.chmod(0o555 if path.is_dir() else 0o444)
-                    out, err = result.communicate(b"y\n", timeout=15)
-                    assert result.returncode == 1 and err
-                    assert paths(out) == list(map(str, [*inputs, last]))
+                    code, err = interactive(
+                        (cli, "-B", processor), [*inputs, last], b"y\n",
+                        before_reply=lambda: path.chmod(0o555 if path.is_dir() else 0o444),
+                    )
+                    assert code == 1 and b"Permission denied" in err and os.fsencode(inputs[1]) in err
                     expect([AFTER[0], BEFORE[1]])
                     assert last.read_bytes() == BEFORE[0]
                 finally:
                     path.chmod(original_mode)
-                    if result.poll() is None:
-                        result.kill()
-                        result.communicate()
-                assert run(cli, "rollback").returncode == 0
+                new_backups = published_backups() - previous_backups
+                assert len(new_backups) == 1
+                manifest = new_backups.pop()
+                assert run(cli, "rollback", manifest.parent.name).returncode == 0
                 expect(BEFORE)
                 assert last.read_bytes() == BEFORE[0]
                 print(f"{processor}: second write fails, third untouched, rollback restores originals")

@@ -181,13 +181,20 @@ For a future implementation:
 
 ### Failure contract for the proposed opt-in path
 
+Apply the JSON reporting rule at the point where stdout is committed. Before
+any preview has been emitted, report an error as a single JSON document on
+stdout and a diagnostic on stderr. Once the interactive preview is emitted,
+it remains the only stdout document. Send the prompt, cancellation notice
+and any later diagnostic to stderr. Exit 1 for a failure even if the
+preview succeeded.
+
 | Failure | Outcome |
 | --- | --- |
-| Invalid script | Exit 1, emit the diagnostic on stderr and a single error document for JSON callers. No worker edits, backup or prompt. |
-| Missing, inaccessible or unreadable operand, resource exhaustion or stale snapshot before apply | Stop dispatch, drain started preparation and discard prepared rewrites. Select the first error in operand order for the primary diagnostic. Exit 1, identify the operand on stderr and in the JSON error report. No input writes. |
-| Required backup cannot be created and published | Exit 1, identify the backup failure on stderr and in JSON. No input writes or published incomplete backup. |
+| Invalid script | Exit 1. No worker edits, backup or prompt. |
+| Missing, inaccessible or unreadable operand, resource exhaustion or stale snapshot before apply | Stop dispatch, drain started preparation and discard prepared rewrites. Select the first error in operand order for the primary diagnostic and identify the affected operand. Exit 1. No input writes or new backup. |
+| Required backup cannot be created and published | Exit 1 and identify the backup failure. No input writes or published incomplete backup. |
 | User declines confirmation | Exit 0, preserve the displayed preview, report cancellation in the prompt channel, discard prepared edits. No new backup or input writes. |
-| Apply fails after writing has started | Stop subsequent writes. Exit 1. Report the successfully applied prefix, the failed or potentially partially written file and the untouched suffix in operand order. Give the backup ID and recovery command if a backup exists. With backups explicitly disabled there is no SedX recovery guarantee. For interactive JSON preserve a single stdout document and route post-preview diagnostics to stderr. |
+| Apply fails after writing has started | Stop subsequent writes. Exit 1. Report the successfully applied prefix, the failed or potentially partially written file and the untouched suffix in operand order. Give the backup ID and recovery command if a backup exists. With backups explicitly disabled there is no SedX recovery guarantee. |
 
 The opt-in path must enforce the approved prewrite cancellation policy.
 This is a SedX safety contract. GNU sed's multi-file behavior remains the
@@ -229,6 +236,19 @@ reference for interpreting scripts.
 - With both processors, the check reverses the input order, repeats one path,
   checks text and JSON preview, declines and then accepts the prompt, verifies
   the two applied byte streams, lists the backup and restores both originals.
+  With the same substitution and input bytes, `sedx -B --streaming --json -i
+  's/old_name/new_name/g' a.rs b.rs` emits one JSON preview with two
+  replacements in `a.rs` and one in `b.rs`. Here `-B` selects BRE,
+  `--streaming` selects the streaming file processor, `--json` selects the
+  output format, and `-i` asks before applying. The check waits for the
+  complete preview and prompt. Adding `--backup-dir a.rs` uses a regular file
+  as the backup destination. In separate trials the check replaces `b.rs`
+  with `keep\nalt_name` or removes it at the prompt. After answering `y`,
+  all three trials exit 1 with
+  the cause on stderr, no further stdout, no SedX writes and no new backup.
+  Replacing `--streaming` with `--no-streaming` selects the in-memory
+  processor and gives the same results. Answering `n` exits 0 with a
+  cancellation notice on stderr, original bytes and no new backup.
   It also removes write permission from the second target after the interactive
   preview. The first file changes, the second fails, and a third remains
   untouched. Rollback restores the original byte streams once permissions
