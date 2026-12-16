@@ -196,7 +196,7 @@ fn read_line_source_or_absent<T>(result: Result<Option<T>>) -> Result<Option<T>>
 
 // Resolve a file location without requiring the final component to exist.
 pub(crate) fn file_location(path: &Path) -> Result<Option<PathBuf>> {
-    let Some(name) = path.file_name() else {
+    let Some(name) = literal_file_name(path) else {
         return Ok(None);
     };
     let parent = path.parent().context("Expected a file path")?;
@@ -228,7 +228,7 @@ pub(crate) fn open_untruncated_output(path: &Path, create: bool) -> Result<File>
 
 pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
     let parent = output_parent(path);
-    validate_directory(parent)?;
+    walk_directory(parent, false)?;
     tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("Cannot create script output: {}", path.display()))?
         .close()
@@ -236,8 +236,11 @@ pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
+    literal_file_name(path).with_context(|| format!("Expected a file name: {}", path.display()))?;
     let parent = output_parent(path);
-    validate_directory(parent)?;
+    // Script paths can traverse an existing directory with "..". Check each
+    // component in order, as for other operands, before opening the directory.
+    walk_directory(parent, false)?;
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -276,9 +279,20 @@ pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
 }
 
 pub(crate) fn create_output_in(directory: &File, path: &Path) -> Result<File> {
-    let name = path.file_name().context("Expected a file name")?;
+    let name = literal_file_name(path)
+        .with_context(|| format!("Expected a file name: {}", path.display()))?;
     create_output_relative(directory, name)
         .with_context(|| format!("Cannot create script output: {}", path.display()))
+}
+
+fn literal_file_name(path: &Path) -> Option<&OsStr> {
+    let name = path.file_name()?;
+    // Path::file_name ignores a trailing separator or "/.". Opening that
+    // shortened name relative to a directory would create a different file.
+    path.as_os_str()
+        .as_encoded_bytes()
+        .ends_with(name.as_encoded_bytes())
+        .then_some(name)
 }
 
 #[cfg(unix)]

@@ -960,6 +960,68 @@ def check_new_output_parents_and_late_errors(target):
     print("New output directories: 288 confirmation cases. Late output failures: 48 cases with rollback")
 
 
+def check_script_output_paths(target):
+    cli = target / "sedx"
+    for dialect, gnu_flags in (("-B", ()), ("-E", ("-E",))):
+        for mode in ((), ("--streaming",), ("--no-streaming",)):
+            for jobs in (1, 2, 4, 8):
+                for command in ("w", "W"):
+                    for destination, output in (
+                        ("box/side/", None),
+                        ("box/side/.", None),
+                        ("missing/../side", None),
+                        ("first/.", None),
+                        ("box/../side", "side"),
+                        ("link/../side", "nested/side"),
+                    ):
+                        with tempfile.TemporaryDirectory(prefix="sedx-output-path-") as directory:
+                            root = Path(directory).resolve()
+                            (root / "box").mkdir()
+                            (root / "nested/box").mkdir(parents=True)
+                            (root / "link").symlink_to("nested/box", target_is_directory=True)
+                            first = root / "first"
+                            first.write_bytes(b"x\n")
+                            env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"))
+                            script = f"s/x/y/\n{command} {destination}"
+                            reference = subprocess.run(
+                                ["sed", *gnu_flags, "-s", script, "first"],
+                                cwd=root, env=env, capture_output=True, timeout=10,
+                            )
+                            if output:
+                                assert reference.returncode == 0 and reference.stdout == b"y\n", reference
+                                assert (root / output).read_bytes() == reference.stdout
+                                (root / output).unlink()
+                            else:
+                                assert reference.returncode == 4 and not reference.stdout and reference.stderr, reference
+                            assert first.read_bytes() == b"x\n"
+                            args = [cli, dialect, *mode, "--jobs", str(jobs), "--json",
+                                    "--interactive", script, "first"]
+                            if output == "side":
+                                with at_jobs_prompt(args, root, env) as child:
+                                    report, diagnostic = child.communicate(b"y\n", timeout=10)
+                                assert child.returncode == 0 and len(json.loads(report)["files"]) == 1, diagnostic
+                                assert first.read_bytes() == (root / output).read_bytes() == reference.stdout
+                                manifests = list((root / "home").rglob("operation.json"))
+                                assert len(manifests) == 1
+                                rollback = subprocess.run(
+                                    [cli, "rollback", manifests[0].parent.name],
+                                    cwd=root, env=env, capture_output=True, timeout=10,
+                                )
+                                assert rollback.returncode == 0 and first.read_bytes() == b"x\n", rollback
+                            else:
+                                result = subprocess.run(
+                                    args, cwd=root, env=env, input=b"y\n", capture_output=True, timeout=10,
+                                )
+                                problem = b"without symlinks: link" if output else os.fsencode(destination)
+                                assert result.returncode == 1 and problem in result.stderr, result
+                                assert b"Apply changes to " not in result.stderr
+                                assert json.loads(result.stdout)["files"] == []
+                                assert first.read_bytes() == b"x\n"
+                                assert not list(root.rglob("side"))
+                                assert not list((root / "home").rglob("operation.json"))
+    print("Script output paths: 288 GNU reference and SedX checks, including confirmation and rollback")
+
+
 def check_expanding_replacement(target):
     with tempfile.TemporaryDirectory(prefix="sedx-expanding-") as directory:
         root = Path(directory)
@@ -1103,5 +1165,6 @@ if __name__ == "__main__":
         check_preparation_errors(target)
         check_staged_script_outputs(target)
         check_new_output_parents_and_late_errors(target)
+        check_script_output_paths(target)
         check_expanding_replacement(target)
         check_short_line_memory(target)
