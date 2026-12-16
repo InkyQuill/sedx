@@ -133,6 +133,8 @@ struct Case {
     sedx_script: Option<String>,
     #[serde(default)]
     quiet: bool,
+    #[serde(default)]
+    streaming_fallback: bool,
     gnu: Observation,
     file: Bytes,
     // SedX keeps positional files intact when quit discards all pending edits.
@@ -356,7 +358,8 @@ fn observe_sedx(case: &Case, mode: Mode, original: bool) -> Result<Observation, 
                 return Err(format!("wrong JSON expression: {doc}"));
             }
             if actual.status == 0 {
-                if files.len() != 1 || files[0]["is_streaming"] != (flag == "--streaming") {
+                let streaming = flag == "--streaming" && !case.streaming_fallback;
+                if files.len() != 1 || files[0]["is_streaming"] != streaming {
                     return Err(format!("wrong file processor or file count: {doc}"));
                 }
                 actual.printed = Some(
@@ -2593,4 +2596,95 @@ fn check_gnu_side_effect_script(
     assert!(output.status.success(), "{args:?}: {output:?}");
     assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
     assert_eq!(output.stdout, expected, "{args:?}");
+}
+
+#[test]
+fn rejects_malformed_transliteration_before_writing() {
+    let bad_scripts = [
+        ("y", "missing delimiter"),
+        ("y/a", "unterminated"),
+        ("y/a/b", "unterminated"),
+        ("y/a/b\n/", "unterminated"),
+        ("y/a/b/p", "unexpected content"),
+        ("y/a/b/\r\np", "unexpected content"),
+        ("y/aa/b/", "different lengths"),
+        ("y🍐a🍐b🍐", "not a single-byte character"),
+    ];
+    let input = b"a\nb";
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        for (script, message) in bad_scripts {
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let dir = tempdir().unwrap();
+                let mut reference = Command::new(program);
+                reference
+                    .args(dialect.gnu_flag())
+                    .args(["--sandbox", "-e", script]);
+                let output = run(&mut reference, dir.path(), "en_US.utf8", input).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{script:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{script:?}: {output:?}");
+            }
+            for mode in MODES {
+                let dir = tempdir().unwrap();
+                let file = dir.path().join("input");
+                let home = dir.path().join("state");
+                fs::write(&file, input).unwrap();
+                let mut command = common::sedx_isolated(&home);
+                command.args([dialect.sedx_flag(), "-e", script]);
+                if let Some(flag) = mode.flag() {
+                    command.args([flag, "input"]);
+                }
+                let output = run(&mut command, dir.path(), "en_US.utf8", input).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{script:?}: {output:?}");
+                assert!(output.stdout.is_empty(), "{script:?}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains(message),
+                    "{script:?}: {output:?}",
+                );
+                assert_eq!(fs::read(file).unwrap(), input);
+                assert!(!home.join(".sedx/backups").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn transliteration_preview_apply_and_rollback_preserve_source_bytes() {
+    // N joins the first two records with LF. y maps that LF to a colon
+    // and changes each Cyrillic я to a crab. GNU sed preserves the missing
+    // final LF on the joined pattern space.
+    let script = r"N;y/\nя/:🦀/";
+    let input = "яa\nbя".as_bytes();
+    let expected = "🦀a:b🦀".as_bytes();
+    for flag in ["--streaming", "--no-streaming"] {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("input");
+        let home = dir.path().join("state");
+        fs::write(&file, input).unwrap();
+        let execute = |args: &[&str]| {
+            let output = run(
+                common::sedx_isolated(&home).args(args),
+                dir.path(),
+                "en_US.utf8",
+                b"",
+            )
+            .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            output.stdout
+        };
+        let args = ["-E", flag, "--json", "-e", script, "input"];
+        let mut preview_args = args.to_vec();
+        preview_args.push("--dry-run");
+        let preview: Value = serde_json::from_slice(&execute(&preview_args)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), input);
+        assert!(!home.join(".sedx/backups").exists());
+
+        let applied: Value = serde_json::from_slice(&execute(&args)).unwrap();
+        assert_eq!(applied["files"], preview["files"]);
+        assert_eq!(applied["files"][0]["is_streaming"], flag == "--streaming");
+        assert_eq!(fs::read(&file).unwrap(), expected);
+
+        execute(&["rollback"]);
+        assert_eq!(fs::read(&file).unwrap(), input);
+    }
 }

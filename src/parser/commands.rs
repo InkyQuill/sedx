@@ -10,7 +10,7 @@ pub fn find_command_char(cmd: &str) -> Option<(usize, char)> {
 }
 
 pub(super) fn is_command_char(ch: char) -> bool {
-    "sdpqQiachHgGxnNPD:btT=FzrRwW{}".contains(ch)
+    "sydpqQiachHgGxnNPD:btT=FzrRwW{}".contains(ch)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]

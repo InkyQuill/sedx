@@ -59,3 +59,8 @@ size_t sedx_case_character(const char *input, size_t length, int upper,
     *written = wcrtomb(output, upper ? towupper(wc) : towlower(wc), &state);
     return *written == (size_t) -1 ? 0 : read;
 }
+
+int sedx_multibyte_locale(void)
+{
+    return MB_CUR_MAX > 1;
+}

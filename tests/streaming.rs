@@ -648,3 +648,17 @@ fn stream_reader_validates_unreached_addresses_before_writing() {
     assert!(error.to_string().contains("Invalid regex address"));
     assert!(output.is_empty());
 }
+
+#[test]
+fn streaming_transliteration_updates_the_group_pattern_space() {
+    // GNU sed on ab, ab, c (without terminal LF) emits bc, ab, c.
+    let commands = Parser::new(RegexFlavor::BRE).parse("1{y;ab;bc;;}").unwrap();
+    let mut processor = StreamProcessor::with_regex_flavor(commands, RegexFlavor::BRE);
+    let mut output = Vec::new();
+
+    processor
+        .process_reader_to_writer(Cursor::new(b"ab\nab\nc"), &mut output, "stdin")
+        .unwrap();
+
+    assert_eq!(output, b"bc\nab\nc");
+}

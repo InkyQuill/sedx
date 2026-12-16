@@ -645,6 +645,13 @@ impl StreamProcessor {
                             )?;
                         }
                     }
+                    Command::Transliterate { table, .. } => {
+                        self.sub_engine.transliterate(
+                            &mut processed_line,
+                            table,
+                            &mut pattern_origins,
+                        )?;
+                    }
                     Command::Delete { .. } => {
                         skip_line = true;
                         break;

@@ -45,6 +45,7 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | Operation | Syntax |
 | --- | --- |
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
+| Character translation | `y/source/destination/` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
 | Insert, append, change | `i\text`, `a\text`, `c\text` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
@@ -52,6 +53,8 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
+
+`y` maps each source character to the destination character at the same position in one pass. For example, `y/ab/bc/` changes `ab` to `bc`. The two fields must contain the same number of characters after decoding escapes such as `\n` and `\x41`. Use an alternate single-byte delimiter or escape it with a backslash inside either field. The fields are literal and the command takes no flags. In the `C` locale it maps individual bytes and the last pairing wins for repeated source bytes. In UTF-8 locales it maps UTF-8 characters and the first pairing wins. Use BRE or ERE when the transformation needs to preserve non-UTF-8 bytes.
 
 `b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Separate auxiliary outputs are prepared even when the script selects no lines. An output that refers to a positional input, including through a hard link, is left intact. An absent positional input is left absent. If the script selects a write to that destination, applying the script fails before editing the inputs. Explicit `--dry-run` suppresses auxiliary writes. Backups cover positional input files.
 

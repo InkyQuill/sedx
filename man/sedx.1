@@ -209,6 +209,13 @@ sedx 's/foo/bar/2' file.txt
 # With backreferences (PCRE syntax)
 sedx 's/([a-z]+) \\1/\\1/g' file.txt
 .RE
+.SS Character Translation
+\fBy/source/destination/\fR maps each character to the character at the
+same position in the destination. The fields must have equal lengths after
+escape decoding. An address or range can select which lines to translate.
+.EX
+sedx 'y/abc/ABC/' file.txt
+.EE
 .SS Delete
 .RS
 .PP

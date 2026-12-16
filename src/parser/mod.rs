@@ -129,7 +129,15 @@ fn uses_sed_regex(parser: Option<&Parser>) -> bool {
 }
 
 // GNU match_slash only removes delimiter quoting outside bracket expressions.
-fn unquote_field(mut field: &str, delimiter: char, pattern: bool) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Pattern,
+    Replacement,
+    Translation,
+}
+
+fn unquote_field(mut field: &str, delimiter: char, kind: FieldKind) -> String {
+    let pattern = kind == FieldKind::Pattern;
     let mut out = String::new();
     while let Some(ch) = field.chars().next() {
         if pattern
@@ -144,7 +152,9 @@ fn unquote_field(mut field: &str, delimiter: char, pattern: bool) -> String {
         if ch == '\\'
             && let Some(next) = field.chars().next()
         {
-            if next != delimiter || (!pattern && next == '&') {
+            let quoted_delimiter = next == delimiter && (pattern || next != '&');
+            let continued_translation = kind == FieldKind::Translation && next == '\n';
+            if !quoted_delimiter && !continued_translation {
                 out.push(ch);
             }
             out.push(next);
@@ -276,6 +286,12 @@ fn parse_commands<'a>(
                 let end = args_start + args.find('\n').unwrap_or(args.len());
                 commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
                 input = &input[end..];
+                continue;
+            }
+            if ch == 'y' {
+                let (command, rest) = parse_transliteration(&input[..pos], args, sed)?;
+                commands.push(command);
+                input = rest;
                 continue;
             }
             let trailing = match ch {
@@ -415,4 +431,47 @@ fn parse_command_at(
             )
         )),
     }
+}
+
+fn parse_transliteration<'a>(
+    address: &str,
+    args: &'a str,
+    sed: bool,
+) -> Result<(Command, &'a str)> {
+    let (delimiter, fields) = args
+        .split_at_checked(1)
+        .filter(|(delimiter, _)| delimiter.is_ascii())
+        .ok_or_else(|| {
+            if args.is_empty() {
+                anyhow!("missing delimiter after 'y'")
+            } else {
+                anyhow!("delimiter character is not a single-byte character")
+            }
+        })?;
+    let delimiter = delimiter.as_bytes()[0] as char;
+    if delimiter == '\n' {
+        bail!("unterminated 'y' command (expected delimiter before newline)");
+    }
+    let read_field = |field: &'a str| -> Result<_> {
+        let end = find_field_end(field, delimiter, false, true)
+            .ok_or_else(|| anyhow!("unterminated 'y' command (missing '{delimiter}' delimiter)"))?;
+        Ok((
+            unquote_field(&field[..end], delimiter, FieldKind::Translation),
+            &field[end + 1..],
+        ))
+    };
+    let (source, rest) = read_field(fields)?;
+    let (destination, rest) = read_field(rest)?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if !rest.is_empty() && !rest.starts_with([';', '}', '\n', '#']) {
+        bail!("unexpected content after 'y' command (expected ';' or newline)");
+    }
+    let table = crate::transliteration::TranslationTable::new(&source, &destination)?;
+    Ok((
+        Command::Transliterate {
+            table,
+            range: address::parse_range(address, sed)?,
+        },
+        rest,
+    ))
 }

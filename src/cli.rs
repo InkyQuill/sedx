@@ -48,6 +48,7 @@ EXAMPLES:
   sedx -E 's/(foo|baz)/bar/g' file.txt     ERE: alternation
   sedx -B 's/\\(foo\\|baz\\)/bar/g' file.txt BRE: escaped metacharacters
   sedx '/error/s/test/fix/' file.txt       Only in lines matching 'error'
+  sedx 'y/abc/ABC/' file.txt              Translate characters
   sedx '5,10d' file.txt                    Delete lines 5-10
   sedx '{s/a/A/g; s/b/B/g}' file.txt      Multiple commands
   sedx --rollback backup.ID                Undo last change"

@@ -9,6 +9,8 @@ static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[link(name = "sedx_locale_regex", kind = "static")]
 unsafe extern "C" {
+    fn sedx_multibyte_locale() -> i32;
+
     fn sedx_case_character(
         input: *const u8,
         len: usize,
@@ -149,6 +151,13 @@ impl Drop for LocaleRegex {
         // SAFETY: the regex was initialized by the compiler and has a single owner.
         unsafe { libc::regfree(&mut self.regex) };
     }
+}
+
+pub(crate) fn multibyte_locale() -> Result<bool> {
+    Locale::from_environment()?.with_active(|| {
+        // SAFETY: this reads the current thread locale and takes no pointers.
+        unsafe { sedx_multibyte_locale() != 0 }
+    })
 }
 
 struct Locale(libc::locale_t);

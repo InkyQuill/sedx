@@ -12,6 +12,7 @@ mod logger;
 mod parser;
 mod path_policy;
 mod regex_error;
+mod transliteration;
 
 use anyhow::{Context, Result};
 use cli::{Args, RegexFlavor, parse_args};
@@ -566,6 +567,7 @@ fn can_use_streaming(commands: &[Command]) -> bool {
     for cmd in commands {
         match cmd {
             Command::Substitution { .. }
+            | Command::Transliterate { .. }
             | Command::Delete { .. }
             | Command::DeleteFirstLine { .. }
             | Command::QuitWithoutPrint { .. }

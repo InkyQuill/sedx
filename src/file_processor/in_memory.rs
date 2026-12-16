@@ -1250,6 +1250,14 @@ impl FileProcessor {
                 flags,
                 ..
             } => self.apply_substitution_cycle(state, pattern, replacement, flags, output_kinds),
+            Command::Transliterate { table, .. } => {
+                self.sub_engine.transliterate(
+                    &mut state.pattern_space,
+                    table,
+                    &mut state.pattern_origins,
+                )?;
+                Ok(CycleResult::Continue)
+            }
             Command::Insert { text, .. } => {
                 output_kinds.push(CycleOutput::Insert);
                 state.output_lines.push(text.clone());

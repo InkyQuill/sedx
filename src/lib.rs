@@ -16,6 +16,7 @@ pub mod logger;
 pub mod parser;
 mod path_policy;
 pub mod regex_error;
+mod transliteration;
 
 // Re-export commonly used types for convenience
 pub use backup_manager::{BackupManager, BackupMetadata, FileBackup};
