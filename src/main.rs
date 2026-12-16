@@ -230,12 +230,13 @@ fn execute_command(
     let report_changes = can_rewrite || preview_selection;
     let supports_streaming = can_use_streaming(&commands);
 
-    let descriptor_limit = match batch_resources::worker_descriptor_limit(&commands) {
-        Ok(limit) => limit,
-        Err(error) => {
-            return report_processing_error(Path::new(&files[0]), &error, expression, json);
-        }
-    };
+    let descriptor_limit =
+        match batch_resources::worker_descriptor_limit(&commands, jobs.is_some() && !dry_run) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return report_processing_error(Path::new(&files[0]), &error, expression, json);
+            }
+        };
     let scratch = ScratchBudget::default();
     let mut retained_paths = 0usize;
     let mut seen = HashSet::new();
@@ -322,24 +323,22 @@ fn execute_command(
 
     let previous_regex = PreviousRegex::default();
     let mut input_status = ExitCode::SUCCESS;
-    // This batch already has to fail. Prepare the prefix for its diagnostics
-    // and snapshots, but keep script output destinations untouched.
-    let skip_external_writes = dry_run
-        || (input_error.is_some() && file_processor::common::contains_external_write(&commands));
-    let write_outputs = if skip_external_writes {
+    let mut write_outputs = if dry_run {
         WriteOutputs::default()
     } else {
-        match file_processor::in_memory::WriteOutputs::for_files(&commands, &file_paths) {
+        match WriteOutputs::for_files(&commands, &file_paths) {
             Ok(outputs) => outputs,
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }
     };
+    if jobs.is_some() && !dry_run && file_processor::common::contains_external_write(&commands) {
+        write_outputs.defer(scratch.clone());
+    }
     let preparation = Preparation {
         commands: &commands,
         regex_flavor,
         quiet,
         dry_run,
-        skip_external_writes,
         context,
         json,
         report_changes,
@@ -470,15 +469,15 @@ fn execute_command(
         }
     }
 
+    if let Err(error) = write_outputs.finish() {
+        return report_apply_error(error, expression, json, jobs.is_some(), false);
+    }
     if let Some((path, error)) = input_error {
         return report_processing_error(&path, &error, expression, json);
     }
-    if let Err(error) = write_outputs.flush() {
-        return report_apply_error(error, expression, json, jobs.is_some(), false);
-    }
-    drop(write_outputs);
     drop(output_spool);
     let has_changes = !files_to_apply.is_empty();
+    let has_pending_work = has_changes || write_outputs.has_staged_outputs();
     let finish_report = || -> io::Result<_> {
         if json {
             report.write_all(if report_count == 0 { b"]}" } else { b"]}\n" })?;
@@ -492,11 +491,11 @@ fn execute_command(
         Err(error) => return report_processing_error(&temp_dir, &error.into(), expression, json),
     };
 
-    if dry_run || !has_changes || interactive {
+    if dry_run || !has_pending_work || interactive {
         io::copy(&mut report, &mut io::stdout().lock())?;
     }
 
-    if dry_run || !has_changes {
+    if dry_run || !has_pending_work {
         if !has_changes && !dry_run && !json {
             println!("\nNo changes to apply.");
         }
@@ -512,11 +511,15 @@ fn execute_command(
         } else {
             &mut stdout
         };
-        write!(
-            prompt_output,
-            "\nApply changes to {} file(s)? [y/N] ",
-            files_to_apply.len()
-        )?;
+        if has_changes {
+            write!(
+                prompt_output,
+                "\nApply changes to {} file(s)? [y/N] ",
+                files_to_apply.len()
+            )?;
+        } else {
+            write!(prompt_output, "\nWrite script output files? [y/N] ")?;
+        }
         prompt_output.flush()?;
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
@@ -528,6 +531,9 @@ fn execute_command(
 
     // Paths can change while the user is reviewing the preview.
     if let Err(error) = path_policy::validate_script(&commands) {
+        return report_apply_error(error, expression, json, jobs.is_some(), interactive);
+    }
+    if let Err(error) = write_outputs.verify_staged() {
         return report_apply_error(error, expression, json, jobs.is_some(), interactive);
     }
     let mut apply_space = batch_resources::ApplySpace::default();
@@ -554,7 +560,9 @@ fn execute_command(
     }
 
     let apply = || -> Result<Option<String>> {
-        if no_backup {
+        if !has_changes {
+            Ok(None)
+        } else if no_backup {
             backup_manager::apply_prepared(&files_to_apply, &mut prepared_rewrites, None)?;
             Ok(None)
         } else {
@@ -570,6 +578,23 @@ fn execute_command(
             return report_apply_error(error, expression, json, jobs.is_some(), interactive);
         }
     };
+
+    if let Err(mut error) = write_outputs.publish() {
+        if has_changes {
+            let paths = files_to_apply
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            error = error.context(format!("Already applied input edits to: {paths}"));
+        }
+        if let Some(id) = &backup_id {
+            error = error.context(format!(
+                "Backup ID: {id}. Rollback with: sedx rollback {id}"
+            ));
+        }
+        return report_apply_error(error, expression, json, jobs.is_some(), interactive);
+    }
 
     if !interactive {
         io::copy(&mut report, &mut io::stdout().lock())?;
@@ -592,7 +617,6 @@ struct Preparation<'a> {
     regex_flavor: RegexFlavor,
     quiet: bool,
     dry_run: bool,
-    skip_external_writes: bool,
     context: usize,
     json: bool,
     report_changes: bool,
@@ -617,7 +641,6 @@ impl Preparation<'_> {
             regex_flavor,
             quiet,
             dry_run,
-            skip_external_writes,
             context,
             json,
             report_changes,
@@ -661,7 +684,7 @@ impl Preparation<'_> {
                     fp.set_previous_regex(previous_regex.clone());
                     fp.set_write_outputs(write_outputs.clone());
                     fp.set_no_default_output(quiet);
-                    fp.set_dry_run(skip_external_writes);
+                    fp.set_dry_run(dry_run);
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
                 };
@@ -731,7 +754,7 @@ impl Preparation<'_> {
             fp.set_previous_regex(previous_regex.clone());
             fp.set_write_outputs(write_outputs.clone());
             fp.set_no_default_output(quiet);
-            fp.set_dry_run(skip_external_writes);
+            fp.set_dry_run(dry_run);
             fp.preview_file_rewrite(file_path, None, preview_selection)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);

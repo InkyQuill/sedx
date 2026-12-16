@@ -1,6 +1,7 @@
 use super::common::{
     PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
 };
+use crate::batch_resources::ScratchBudget;
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
@@ -15,6 +16,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+mod staged_outputs;
+use staged_outputs::StagedOutputs;
 
 #[cfg(unix)]
 mod side_writer;
@@ -416,6 +420,7 @@ pub(crate) struct WriteOutputs {
     read_sources: Arc<Mutex<HashMap<String, Option<File>>>>,
     inputs: Arc<HashSet<path_policy::FileIdentity>>,
     input_locations: Arc<HashSet<PathBuf>>,
+    staged: Option<Arc<Mutex<StagedOutputs>>>,
 }
 
 impl WriteOutputs {
@@ -424,15 +429,8 @@ impl WriteOutputs {
         commands: &[Command],
         paths: &'a [PathBuf],
     ) -> Result<Self, (&'a Path, anyhow::Error)> {
-        let mut entries = Vec::new();
-        flatten_commands(commands, &mut entries);
         let mut outputs = Self::default();
-        if entries.iter().any(|(cmd, _)| {
-            matches!(
-                cmd,
-                Command::WriteFile { .. } | Command::WriteFirstLine { .. }
-            )
-        }) {
+        if super::common::contains_external_write(commands) {
             let mut inputs = HashSet::new();
             let mut input_locations = HashSet::new();
             for path in paths {
@@ -454,21 +452,79 @@ impl WriteOutputs {
         Ok(outputs)
     }
 
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn defer(&mut self, budget: ScratchBudget) {
+        self.staged = Some(Arc::new(Mutex::new(StagedOutputs::new(budget))));
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn has_staged_outputs(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|staged| !staged.lock().expect("staged outputs lock").is_empty())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn verify_staged(&self) -> Result<()> {
+        if let Some(staged) = &self.staged {
+            staged.lock().expect("staged outputs lock").verify()?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn publish(&self) -> Result<()> {
+        if let Some(staged) = &self.staged {
+            staged.lock().expect("staged outputs lock").publish()?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.flush()?;
+        self.outputs = Arc::default();
+        self.read_sources = Arc::default();
+        Ok(())
+    }
+
+    fn staged_reader(&self, path: &Path) -> Result<Option<File>> {
+        match &self.staged {
+            Some(staged) => staged.lock().expect("staged outputs lock").reader(path),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) fn flush(&self) -> Result<()> {
-        for output in self
-            .outputs
-            .lock()
-            .expect("script outputs lock")
-            .values_mut()
-        {
-            output.writer.flush()?;
+        let mut outputs = self.outputs.lock().expect("script outputs lock");
+        if let Some(staged) = &self.staged {
+            // GNU sed closes the latest opened output first. Aliases can share an inode.
+            for path in staged.lock().expect("staged outputs lock").names().rev() {
+                let name = path.to_str().expect("UTF-8 script output");
+                outputs
+                    .get_mut(name)
+                    .expect("prepared script output")
+                    .writer
+                    .flush()
+                    .with_context(|| format!("Cannot finish script output {}", path.display()))?;
+            }
+        } else {
+            for output in outputs.values_mut() {
+                output.writer.flush()?;
+            }
         }
         Ok(())
     }
 }
 
+fn script_output_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    // The CLI's generic I/O diagnostic would attribute this error to the input operand.
+    anyhow::anyhow!("Cannot prepare script output {}: {error:#}", path.display())
+}
+
 struct WriteOutput {
-    identity: path_policy::FileIdentity,
+    identity: Option<path_policy::FileIdentity>,
+    staged_position: Option<(usize, u64)>,
     #[cfg(unix)]
     writer: SideWriter,
     #[cfg(not(unix))]
@@ -809,7 +865,15 @@ impl FileProcessor {
                     let source = match read_sources.entry(filename.clone()) {
                         Entry::Occupied(source) => source.into_mut(),
                         Entry::Vacant(source) => {
-                            source.insert(path_policy::open_read_line_source(Path::new(filename))?)
+                            let path = Path::new(filename);
+                            let mut file = path_policy::open_read_line_source(path)?;
+                            if file.is_none()
+                                && self.write_outputs.staged.is_some()
+                                && matches!(path_policy::validate_operand(path), Ok(None))
+                            {
+                                file = self.write_outputs.staged_reader(path)?;
+                            }
+                            source.insert(file)
                         }
                     };
                     let reader = if let Some(file) = source {
@@ -847,20 +911,47 @@ impl FileProcessor {
                     };
                     match outputs.entry(filename.clone()) {
                         Entry::Occupied(entry) => {
-                            if is_input(entry.get().identity) {
+                            if entry.get().identity.is_some_and(is_input) {
                                 input_outputs.insert(filename.as_str());
                             }
                         }
                         Entry::Vacant(entry) => {
-                            let file = path_policy::open_untruncated_output(path, true)?;
-                            let identity = path_policy::FileIdentity::of(&file)?;
-                            if is_input(identity) {
+                            let deferred = self.write_outputs.staged.as_ref();
+                            let file = if deferred.is_some() {
+                                (|| -> Result<Option<File>> {
+                                    if path_policy::validate_operand(path)?.is_some() {
+                                        Ok(Some(path_policy::open_untruncated_output(path, false)?))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                })()
+                                .map_err(|error| script_output_error(path, error))?
+                            } else {
+                                Some(path_policy::open_untruncated_output(path, true)?)
+                            };
+                            let identity = file
+                                .as_ref()
+                                .map(path_policy::FileIdentity::of)
+                                .transpose()?;
+                            if identity.is_some_and(is_input) {
                                 input_outputs.insert(filename.as_str());
                                 continue;
                             }
-                            path_policy::truncate_output(&file, path)?;
+                            let (file, staged_position) = if let Some(staged) = deferred {
+                                let (file, index) = staged
+                                    .lock()
+                                    .expect("staged outputs lock")
+                                    .open(path, identity)
+                                    .map_err(|error| script_output_error(path, error))?;
+                                (file, Some((index, 0)))
+                            } else {
+                                let file = file.expect("opened script output");
+                                path_policy::truncate_output(&file, path)?;
+                                (file, None)
+                            };
                             entry.insert(WriteOutput {
                                 identity,
+                                staged_position,
                                 #[cfg(unix)]
                                 writer: SideWriter::new(file)?,
                                 #[cfg(not(unix))]
@@ -870,6 +961,14 @@ impl FileProcessor {
                         }
                     }
                 }
+            }
+        }
+        // A source opened before its matching writer sees that writer's truncation.
+        for (name, reader) in &mut readers {
+            if reader.is_some()
+                && let Some(file) = self.write_outputs.staged_reader(Path::new(name))?
+            {
+                *reader = Some(BufReader::new(file));
             }
         }
         let mut states = vec![RangeState::default(); entries.len()];
@@ -1394,6 +1493,18 @@ impl FileProcessor {
                     .lock()
                     .expect("script outputs lock");
                 let output = outputs.get_mut(filename).expect("prepared script output");
+                if let Some((index, position)) = &mut output.staged_position {
+                    *position += text.len() as u64
+                        + u64::from(output.pending_lf)
+                        + u64::from(record.terminated);
+                    self.write_outputs
+                        .staged
+                        .as_ref()
+                        .expect("staged output")
+                        .lock()
+                        .expect("staged outputs lock")
+                        .reserve_through(*index, *position)?;
+                }
                 write_record(
                     &mut output.writer,
                     &mut output.pending_lf,
@@ -1445,10 +1556,12 @@ impl FileProcessor {
 
     fn read_side_file(&self, filename: &str) -> Result<Option<String>> {
         let path = Path::new(filename);
-        if path_policy::validate_operand(path)?.is_none() {
+        let present = path_policy::validate_operand(path)?.is_some();
+        let original = present.then(|| path_policy::open_input(path)).transpose()?;
+        let Some(file) = self.write_outputs.staged_reader(path)?.or(original) else {
             return Ok(None);
-        }
-        let text = self.read_input(path_policy::open_input(path)?)?;
+        };
+        let text = self.read_input(file)?;
         Ok((!text.is_empty()).then_some(text))
     }
 

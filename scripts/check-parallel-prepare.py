@@ -667,6 +667,130 @@ def check_preparation_errors(target):
         print("Preparation errors: first invalid operand, one JSON on script and config errors")
 
 
+def check_staged_script_outputs(target):
+    with tempfile.TemporaryDirectory(prefix="sedx-staged-outputs-") as directory:
+        root = Path(directory).resolve()
+        (root / "tmp").mkdir()
+        protected = root / "protected"
+        protected.mkdir()
+        (protected / "second").write_bytes(b"x\n")
+        protected.chmod(0o555)
+        (root / "folder").mkdir()
+        (root / "link").symlink_to("first")
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root / "tmp"))
+        cli = target / "sedx"
+
+        def run(*args, reply=None):
+            return subprocess.run(args, cwd=root, env=env, input=reply,
+                                  capture_output=True, timeout=15)
+
+        def assert_inputs_untouched():
+            assert (root / "first").read_bytes() == b"x\n"
+            assert (protected / "second").read_bytes() == b"x\n"
+            assert (root / "side").read_bytes() == b"keep\n"
+            assert not (protected / "side").exists()
+            assert not list((root / "tmp").iterdir())
+            assert not list(root.rglob(".sedx-rewrite-*"))
+
+        def check_failure(result, path):
+            assert result.returncode == 1, result
+            assert json.loads(result.stdout)["files"] == [], result
+            assert os.fsencode(path) in result.stderr, result
+            assert_inputs_untouched()
+            return result.stderr
+
+        try:
+            for dialect, flags in (("-B", ()), ("-E", ("-E",))):
+                for command in ("w {path}", "W {path}", "1{{\nW {path}\n}}"):
+                    for mode in ((), ("--streaming",), ("--no-streaming",)):
+                        for jobs in (1, 2, 4, 8):
+                            (root / "first").write_bytes(b"x\n")
+                            (root / "side").write_bytes(b"keep\n")
+                            opts = (cli, dialect, *mode, "--jobs", str(jobs), "--json", "--no-backup", "--force")
+                            script = "s/x/y/\n" + command.format(path="side")
+                            bad_output = "s/x/y/\n" + command.format(path="protected/side")
+                            if os.geteuid() != 0:
+                                for bad in ("missing", "folder", "link"):
+                                    early = check_failure(run(*opts, bad_output, "first", bad), "first")
+                                    assert b"protected/side" in early, early
+                                    check_failure(run(*opts, bad_output, bad, "first"), bad)
+                                check_failure(run(*opts, script, "first", "protected/second"),
+                                              "protected/second")
+                            cancelled = run(*opts, "--interactive", script, "first", reply=b"n\n")
+                            assert cancelled.returncode == 0 and b"cancelled" in cancelled.stderr, cancelled
+                            assert len(json.loads(cancelled.stdout)["files"]) == 1
+                            assert_inputs_untouched()
+                            gnu = run("sed", *flags, "-s", script, "first")
+                            assert gnu.returncode == 0 and gnu.stdout == b"y\n", gnu
+                            expected_side = (root / "side").read_bytes()
+                            (root / "side").write_bytes(b"keep\n")
+                            accepted = run(*opts, "--interactive", script, "first", reply=b"y\n")
+                            assert accepted.returncode == 0, accepted
+                            assert len(json.loads(accepted.stdout)["files"]) == 1
+                            assert (root / "first").read_bytes() == gnu.stdout
+                            assert (root / "side").read_bytes() == expected_side == b"y\n"
+
+            # A large first record makes stdio flush before the script reads its own output.
+            data = b"x" * 10_000 + b"\nlast"
+            for script in (
+                "1w side\n1r alias", "1R side\n1w side", "1w side\n1R side",
+                "2w side\n2s/last/final/\n2w alias",
+            ):
+                (root / "side").write_bytes(b"keep\n")
+                alias = root / "alias"
+                alias.unlink(missing_ok=True)
+                os.link(root / "side", alias)
+                (root / "first").write_bytes(data)
+                reference = run("sed", "-s", script, "first")
+                assert reference.returncode == 0, reference
+                expected_side = (root / "side").read_bytes()
+                (root / "side").write_bytes(b"keep\n")
+                result = run(cli, "-B", "--jobs", "8", "--force", "--no-backup", script, "first")
+                assert result.returncode == 0, result
+                assert (root / "first").read_bytes() == reference.stdout, script
+                assert alias.read_bytes() == (root / "side").read_bytes() == expected_side, script
+
+            (root / "side").unlink()
+            (root / "first").write_bytes(b"x\n")
+            pending = subprocess.Popen(
+                [cli, "-B", "--jobs", "8", "--interactive", "--json",
+                 "--no-backup", "--force", "s/x/y/\nw side", "first"],
+                cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                prompt = bytearray()
+                deadline = time.monotonic() + 10
+                while not prompt.endswith(b"[y/N] "):
+                    ready, _, _ = select.select([pending.stderr], [], [], max(0, deadline - time.monotonic()))
+                    assert ready, prompt
+                    chunk = os.read(pending.stderr.fileno(), 4096)
+                    assert chunk, prompt
+                    prompt.extend(chunk)
+                assert not (root / "side").exists()
+                before = (root / "first").read_bytes()
+                (root / "side").write_bytes(b"new destination\n")
+                report, diagnostic = pending.communicate(b"y\n", timeout=15)
+                assert pending.returncode == 1 and b"appeared" in diagnostic, diagnostic
+                assert len(json.loads(report)["files"]) == 1
+                assert (root / "first").read_bytes() == before
+                assert (root / "side").read_bytes() == b"new destination\n"
+            finally:
+                if pending.poll() is None:
+                    pending.kill()
+                    pending.communicate()
+
+            (root / "side").write_bytes(b"keep\n")
+            side_only = run(cli, "-B", "--jobs", "1", "--interactive", "--json",
+                            "w side", "first", reply=b"n\n")
+            assert side_only.returncode == 0 and b"cancelled" in side_only.stderr, side_only
+            assert (root / "side").read_bytes() == b"keep\n"
+            assert not list((root / "tmp").iterdir())
+        finally:
+            protected.chmod(0o755)
+        print("Script outputs: operand order, preparation failure, decline/accept, one JSON and GNU sed bytes")
+
+
 def check_expanding_replacement(target):
     with tempfile.TemporaryDirectory(prefix="sedx-expanding-") as directory:
         root = Path(directory)
@@ -775,6 +899,24 @@ def check_low_space(target):
             assert not list(root.rglob("operation.json"))
             print(f"{processor}: cumulative scratch shortage leaves all inputs intact")
 
+        scratch = root / "scratch"
+        scratch.mkdir()
+        source = root / "source"
+        data = b"x" * (300 * 1024) + b"\n"
+        source.write_bytes(data)
+        (root / "side").write_bytes(b"keep\n")
+        result = subprocess.run(
+            [target / "sedx", "-B", "--jobs", "8", "--json",
+             "w side\nw other\nW third", "source"],
+            cwd=root, env=dict(env, TMPDIR=str(scratch)), capture_output=True, timeout=15,
+        )
+        assert result.returncode == 1 and b"Insufficient temporary space" in result.stderr, result
+        assert json.loads(result.stdout)["files"] == []
+        assert source.read_bytes() == data and (root / "side").read_bytes() == b"keep\n"
+        assert not (root / "other").exists() and not (root / "third").exists()
+        assert not list(scratch.iterdir())
+        print("Script outputs: shared scratch shortage leaves all destinations intact")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -790,5 +932,6 @@ if __name__ == "__main__":
         check_matrix(target)
         check_source_tree(target)
         check_preparation_errors(target)
+        check_staged_script_outputs(target)
         check_expanding_replacement(target)
         check_short_line_memory(target)

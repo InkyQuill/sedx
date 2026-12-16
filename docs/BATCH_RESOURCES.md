@@ -11,8 +11,10 @@ for confirmation once without holding an open descriptor per input.
 - **Descriptors.** Linux checks the soft `RLIMIT_NOFILE` against the current
   count from `/proc/self/fd` (excluding the enumeration handle), plus one slot
   per distinct persistent `R` source and `w` or `W` destination, plus
-  12 slots for SedX. The allowance covers report files, active processor and
-  verification handles, archive locking, compression and directory traversal.
+  12 slots for SedX. With `--jobs`, each script output also reserves a
+  descriptor for its staging file. The allowance covers report files, active
+  processor and verification handles, archive locking, compression and
+  directory traversal.
   The operating system enforces open-file limits on other platforms and when
   `/proc` is unavailable. At most one prepared source is open for compression
   at any time. The same descriptor allowance applies regardless of batch size.
@@ -66,8 +68,12 @@ still depends on the processor and line lengths. The scratch and metadata
 limits apply across the whole batch.
 
 When an operand fails validation, SedX prepares the preceding inputs to
-report the first failure in operand order. It suppresses commands that write
-separate files during this preparation, leaving their destinations untouched.
+report the first failure in operand order. For file operands with `--jobs`,
+the processor checks script output destinations during preparation and
+buffers their content in the system temporary directory under the same disk
+budget. It discards these files on failure or cancellation. SedX checks the
+destinations again after confirmation and publishes their content after
+applying input edits. Backups and rollback cover the input rewrites.
 
 ## Verification and cleanup
 

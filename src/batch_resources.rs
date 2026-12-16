@@ -110,7 +110,10 @@ fn volume<'a>(
 // directory walks and backup verification in addition to script streams.
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> Result<usize> {
+pub(crate) fn worker_descriptor_limit(
+    commands: &[crate::command::Command],
+    defer_outputs: bool,
+) -> Result<usize> {
     use crate::command::Command;
     use std::collections::HashSet;
     fn collect<'a>(
@@ -144,7 +147,8 @@ pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> R
     let mut reads = HashSet::new();
     let mut writes = HashSet::new();
     collect(commands, &mut reads, &mut writes);
-    let needed = inherited + reads.len() + writes.len() + 12;
+    let output_fds = writes.len() * if defer_outputs { 2 } else { 1 };
+    let needed = inherited + reads.len() + output_fds + 12;
     ensure!(
         needed as u128 <= u128::from(limit),
         "Batch needs room for {needed} open descriptors, but the process limit is {limit}. Raise the open-file limit or simplify the script."
@@ -156,7 +160,10 @@ pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> R
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn worker_descriptor_limit(_commands: &[crate::command::Command]) -> Result<usize> {
+pub(crate) fn worker_descriptor_limit(
+    _commands: &[crate::command::Command],
+    _defer_outputs: bool,
+) -> Result<usize> {
     Ok(usize::MAX)
 }
 
@@ -275,6 +282,15 @@ impl ScratchFile {
 
     fn allocation(&self, bytes: u64) -> u64 {
         bytes.div_ceil(self.block).saturating_mul(self.block)
+    }
+
+    // A buffered writer with its own descriptor can grow this file later.
+    pub(crate) fn reserve_through(&mut self, length: u64) -> io::Result<()> {
+        let length = length.max(self.length);
+        self.reservation
+            .grow(self.allocation(length) - self.allocation(self.length))?;
+        self.length = length;
+        Ok(())
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]

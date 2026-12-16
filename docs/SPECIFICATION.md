@@ -53,11 +53,14 @@ with exit status 2.
 File reports, explicit prints and writes follow operand order. Interactive
 mode asks for confirmation once. SedX verifies the prepared inputs before
 backup and again at each write. With `--jobs`, a missing operand or
-preparation failure stops the batch before applying any input edits, exits
-with status 1 and reports the error on stderr. A declined confirmation
-exits with status 0. If an apply fails after writing begins, SedX reports
-the applied files, the failed file, remaining rewrites and the rollback
-command if a backup exists. JSON output uses one document. An error after
+preparation failure stops the batch before applying input edits or publishing
+script output files, exits with status 1 and reports the error on stderr.
+For file operands, SedX stages `w` and `W` output under the shared scratch
+budget and publishes it after confirmation and successful input edits. An
+interactive run also asks for confirmation when only script outputs will be
+written. A declined confirmation exits with status 0. If an apply fails
+after writing begins, SedX reports the applied files, the failed file,
+remaining rewrites and the rollback command if a backup exists. JSON output uses one document. An error after
 the interactive preview is reported on stderr with the preview intact.
 See [resource limits](BATCH_RESOURCES.md).
 

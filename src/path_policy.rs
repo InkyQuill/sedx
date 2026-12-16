@@ -225,6 +225,26 @@ pub(crate) fn open_untruncated_output(path: &Path, create: bool) -> Result<File>
     open_checked(path, OpenOptions::new().write(true).create(create))
 }
 
+pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
+    let parent = output_parent(path);
+    validate_directory(parent)?;
+    tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Cannot create script output: {}", path.display()))?
+        .close()
+        .with_context(|| format!("Cannot remove output probe for {}", path.display()))
+}
+
+pub(crate) fn create_output(path: &Path) -> Result<File> {
+    validate_operand(path)?;
+    open_checked(path, OpenOptions::new().write(true).create_new(true))
+}
+
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
     // Verify the opened object before truncating, including on Windows.
     file.set_len(0)
