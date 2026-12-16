@@ -1885,6 +1885,66 @@
     "file": "XXZQ\n"
   },
   {
+    "id": "branch-state-after-t-on-success-bre",
+    "streaming_fallback": true,
+    "source": "757ee918-b706-4d2c-89ef-073c2bb07f06",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;t next;:next;t end;s/b/c/;:end",
+    "gnu": {
+      "status": 0,
+      "stdout": "c\n",
+      "stderr": ""
+    },
+    "file": "c\n"
+  },
+  {
+    "id": "branch-state-after-t-on-failure-bre",
+    "streaming_fallback": true,
+    "source": "757ee918-b706-4d2c-89ef-073c2bb07f06",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;t next;:next;T end;s/b/c/;:end",
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
+    "id": "branch-state-after-t-on-success-ere",
+    "streaming_fallback": true,
+    "source": "757ee918-b706-4d2c-89ef-073c2bb07f06",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;t next;:next;t end;s/b/c/;:end",
+    "gnu": {
+      "status": 0,
+      "stdout": "c\n",
+      "stderr": ""
+    },
+    "file": "c\n"
+  },
+  {
+    "id": "branch-state-after-t-on-failure-ere",
+    "streaming_fallback": true,
+    "source": "757ee918-b706-4d2c-89ef-073c2bb07f06",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;t next;:next;T end;s/b/c/;:end",
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
     "id": "transliterate-test-branch-bre",
     "streaming_fallback": true,
     "source": "9d83b7dc-b74d-4a2b-9270-c8af6bc9bb98",

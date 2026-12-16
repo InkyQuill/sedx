@@ -362,11 +362,17 @@ Unconditional branch to label (or end of script if no label).
 .PP
 \fB[range]t\fR [label]
 .br
-Branch to label if substitution was made since last input.
+Branch to label if a substitution has succeeded since the record was cleared.
 .PP
 \fB[range]T\fR [label]
 .br
-Branch to label if NO substitution was made since last input.
+Branch to label if no substitution has succeeded since the record was cleared.
+.PP
+The record starts clear at the beginning of each input cycle.
+An executed \fBt\fR or \fBT\fR clears it after testing, even when execution
+continues without a jump.
+GNU sed also clears it when \fBn\fR or \fBN\fR successfully reads another line
+within the cycle. SedX currently retains it across that read.
 .RE
 .RS
 .EX
@@ -374,6 +380,10 @@ Branch to label if NO substitution was made since last input.
 sedx ':top; s/foo/bar/; t top' file.txt
 # Conditional branching
 sedx 's/foo/bar/; t success; s/baz/qux/; b done; :success; :done' file.txt
+# On input containing one line a, print c
+sedx 's/a/b/;t next;:next;t end;s/b/c/;:end' < file.txt
+# On the same input, jump past the second substitution and print b
+sedx 's/a/b/;t next;:next;T end;s/b/c/;:end' < file.txt
 .EE
 .RE
 .SS File I/O (Phase 5)
