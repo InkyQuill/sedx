@@ -224,6 +224,7 @@ fn execute_command(
     let config_streaming = config.processing.streaming.unwrap_or(false);
 
     let previous_regex = PreviousRegex::default();
+    let mut input_status = ExitCode::SUCCESS;
     let write_outputs = if dry_run {
         file_processor::in_memory::WriteOutputs::default()
     } else {
@@ -240,6 +241,7 @@ fn execute_command(
                     "{}",
                     error_helpers::file_error(file_path, "resolving", &err)
                 );
+                input_status = ExitCode::from(2);
                 continue;
             }
         };
@@ -431,7 +433,7 @@ fn execute_command(
         if !has_changes && !dry_run && !json {
             println!("\nNo changes to apply.");
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(input_status);
     }
 
     if interactive {
@@ -453,7 +455,7 @@ fn execute_command(
         io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
             writeln!(prompt_output, "Operation cancelled.")?;
-            return Ok(ExitCode::SUCCESS);
+            return Ok(input_status);
         }
     }
 
@@ -503,7 +505,7 @@ fn execute_command(
         println!("Rollback with: sedx rollback {}", id);
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(input_status)
 }
 
 fn report_processing_error(

@@ -198,7 +198,8 @@ fn script_outputs_do_not_create_missing_positional_inputs() {
                         .args(["--interactive", "input", "later"])
                         .write_stdin("n\n")
                         .assert()
-                        .success()
+                        .code(2)
+                        .stderr(predicate::str::contains("File not found: 'later'"))
                         .stderr(predicate::str::contains("Operation cancelled"));
                     let report: Value =
                         serde_json::from_slice(&cancelled.get_output().stdout).unwrap();
@@ -209,7 +210,8 @@ fn script_outputs_do_not_create_missing_positional_inputs() {
                     command("1")
                         .args(["--dry-run", "input", "later"])
                         .assert()
-                        .success();
+                        .code(2)
+                        .stderr(predicate::str::contains("File not found: 'later'"));
                     pristine();
                 }
             }

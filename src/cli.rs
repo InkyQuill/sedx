@@ -75,7 +75,7 @@ struct Cli {
     )]
     script_file: Option<String>,
 
-    /// Files to process
+    /// Files to process. Missing inputs are skipped and cause exit status 2
     #[arg(value_name = "FILE")]
     files: Vec<String>,
 
