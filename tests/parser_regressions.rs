@@ -497,7 +497,7 @@ fn closing_brace_ends_a_group_after_a_text_command() {
     assert!(matches!(
         commands.as_slice(),
         [Command::Group { commands, .. }, Command::Print { .. }]
-            if matches!(commands.as_slice(), [Command::Append { text, .. }] if text == "marker")
+            if matches!(commands.as_slice(), [Command::Append { text, .. }] if text.as_bytes() == b"marker")
     ));
     assert!(parse_sed_expression("p}").is_err());
     assert!(parse_sed_expression(r"{a\marker}").is_err());

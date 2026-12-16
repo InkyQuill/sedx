@@ -1252,20 +1252,27 @@ impl FileProcessor {
             }
             Command::Insert { text, .. } => {
                 output_kinds.push(CycleOutput::Insert);
-                state.output_lines.push(text.clone());
+                state.output_lines.push(text.as_str()?.to_owned());
                 Ok(CycleResult::Continue)
             }
-            Command::Append { text, .. } => {
+            Command::Append {
+                text, joins_next, ..
+            } => {
+                let kind = if *joins_next {
+                    CycleOutput::RawInsert
+                } else {
+                    CycleOutput::Insert
+                };
                 state
                     .appended_after
-                    .push(Append::Text(text.clone(), CycleOutput::Insert));
+                    .push(Append::Text(text.as_str()?.to_owned(), kind));
                 Ok(CycleResult::Continue)
             }
             Command::Change { text, .. } => {
                 ranges.discards_pattern = true;
                 if selection == RangeMatch::End {
                     output_kinds.push(CycleOutput::Change);
-                    state.output_lines.push(text.clone());
+                    state.output_lines.push(text.as_str()?.to_owned());
                 }
                 Ok(CycleResult::DeleteLine)
             }

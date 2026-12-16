@@ -291,6 +291,7 @@ pub struct StreamProcessor {
     scratch: ScratchBudget,
     pattern_edits: Option<BufWriter<ScratchFile>>,
     change_records: Option<BufWriter<ScratchFile>>,
+    raw_append_written: bool,
 }
 
 impl StreamProcessor {
@@ -316,6 +317,7 @@ impl StreamProcessor {
             scratch: ScratchBudget::default(),
             pattern_edits: None,
             change_records: None,
+            raw_append_written: false,
         }
     }
 
@@ -382,11 +384,24 @@ impl StreamProcessor {
         &mut self,
         writer: &mut OutputWriter<impl Write>,
         changes: &mut Vec<LineChange>,
-        appended_after: &mut Vec<&str>,
+        appended_after: &mut Vec<(&str, bool)>,
     ) -> Result<()> {
-        for text in appended_after.drain(..) {
-            self.emit_added(writer, changes, text)
-                .context("Failed to write appended text")?;
+        for (text, joins_next) in appended_after.drain(..) {
+            if joins_next {
+                if std::mem::take(&mut writer.pending_lf) {
+                    writer.inner.write_all(b"\n")?;
+                }
+                if writer.byte_mode {
+                    writer.inner.write_all(&sed_regex::bytes(text))?;
+                } else {
+                    writer.inner.write_all(text.as_bytes())?;
+                }
+                self.raw_append_written = true;
+                self.effects.edited = true;
+            } else {
+                self.emit_added(writer, changes, text)
+                    .context("Failed to write appended text")?;
+            }
         }
         Ok(())
     }
@@ -505,6 +520,13 @@ impl StreamProcessor {
         }
         reader.rewind()?;
         output.rewind()?;
+        if self.raw_append_written {
+            // A raw append and the next output can occupy one physical line.
+            // Compare the actual rewrite because cycle positions no longer align.
+            diff.changes.clear();
+            compare_rewrite_lines(reader, output, std::iter::empty(), Some(on_change))?;
+            return Ok((diff, !preserve_input && !self.preview_selection));
+        }
         let mut edits = edits
             .expect("the preview owns its pattern edit spool")
             .into_inner()
@@ -553,6 +575,19 @@ impl StreamProcessor {
         if self.effects.preserves_input(self.no_default_output) {
             diff.changes.clear();
             return Ok((diff, false));
+        }
+        if self.raw_append_written && self.collect_changes {
+            diff.changes.clear();
+            reader.rewind()?;
+            compare_rewrite_lines(
+                &mut reader,
+                BufReader::new(temp_file.reopen()?),
+                std::iter::empty(),
+                Some(&mut |change| {
+                    diff.changes.push(change);
+                    Ok(())
+                }),
+            )?;
         }
         let quit_flush = self.effects.quit_added_lf && !self.no_default_output;
         if (quit_flush || !self.dry_run)
@@ -620,6 +655,7 @@ impl StreamProcessor {
         path_policy::validate_script(&self.commands)?;
         self.sub_engine.validate_patterns(&self.commands)?;
         self.effects = FileEffects::default();
+        self.raw_append_written = false;
         self.context_lines_to_read = 0;
         self.context_buffer.clear();
         let track_edits = self.pattern_edits.is_some();
@@ -742,14 +778,17 @@ impl StreamProcessor {
                         )?;
                     }
                     Command::Insert { text, .. } => {
-                        self.emit_added(&mut writer, &mut changes, text)
+                        self.emit_added(&mut writer, &mut changes, text.as_str()?)
                             .context("Failed to write inserted text")?;
                     }
-                    Command::Append { text, .. } => {
-                        appended_after.push(text.as_str());
+                    Command::Append {
+                        text, joins_next, ..
+                    } => {
+                        appended_after.push((text.as_str()?, *joins_next));
                     }
                     Command::Change { text, .. } => {
                         if selection == RangeMatch::End {
+                            let text = text.as_str()?;
                             replacement_position = writer.next_line;
                             let replacement_line = writer.report_line();
                             writer

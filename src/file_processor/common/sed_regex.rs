@@ -27,10 +27,19 @@ pub(crate) enum TextKind {
     Pattern,
     Replacement,
     Literal,
+    Command,
+    Append,
 }
 
 pub(crate) fn normalize(source: &str, kind: TextKind) -> Result<Vec<u8>> {
-    let mut input = source.bytes().peekable();
+    let literal = matches!(
+        kind,
+        TextKind::Literal | TextKind::Command | TextKind::Append
+    );
+    let mut input = source
+        .bytes()
+        .chain((kind == TextKind::Append).then_some(b'\n'))
+        .peekable();
     let mut out = Vec::with_capacity(source.len());
     while let Some(ch) = input.next() {
         if ch != b'\\' {
@@ -38,7 +47,9 @@ pub(crate) fn normalize(source: &str, kind: TextKind) -> Result<Vec<u8>> {
             continue;
         }
         let Some(escape) = input.next() else {
-            out.push(ch);
+            if kind != TextKind::Command {
+                out.push(ch);
+            }
             break;
         };
         let byte = match escape {
@@ -58,7 +69,7 @@ pub(crate) fn normalize(source: &str, kind: TextKind) -> Result<Vec<u8>> {
                 }
                 control.to_ascii_uppercase() ^ 64
             }
-            b'c' if kind == TextKind::Literal => continue,
+            b'c' if literal => continue,
             b'c' => b'\\',
             b'x' | b'd' | b'o' => {
                 let base = match escape {
@@ -82,7 +93,7 @@ pub(crate) fn normalize(source: &str, kind: TextKind) -> Result<Vec<u8>> {
                 byte
             }
             _ => {
-                if kind != TextKind::Literal {
+                if !literal {
                     out.push(b'\\');
                 }
                 escape

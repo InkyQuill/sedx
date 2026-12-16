@@ -2897,6 +2897,126 @@ fn text_commands_distinguish_script_end_from_empty_line() {
     }
 }
 
+#[test]
+fn command_text_escapes_match_gnu_sed() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    for locale in ["C", "en_US.utf8"] {
+        for command in ['a', 'i', 'c'] {
+            for (encoded, decoded) in [
+                (r"X\a\f\n\r\t\v\cAZ", b"X\x07\x0c\n\r\t\x0b\x01Z".as_slice()),
+                (r"X\d065\o101\x41Z", b"XAAAZ"),
+                (r"X\x414\d2567\o7778", b"XA4\x007\xff8"),
+                (r"X\xG\o8\dQ\q\x", b"XxGo8dQqx"),
+                (r"X\\t\x5ct\c\\Z", b"X\\t\\t\x1cZ"),
+                (r"X\c", b"X"),
+                (r"X\c?", b"X\x7f"),
+                (r"X\cÉ\xc3\xa9", b"X\x83\x89\xc3\xa9"),
+                ("X\\t\\\nY\\x41", b"X\t\nYA"),
+                (r"X\t\", br"X\t"),
+                (r"X\r", b"X\r"),
+                (r"X\n", b"X\n"),
+            ] {
+                let joins_next = command == 'a' && encoded == r"X\c";
+                let rows = [decoded, b"\n"].concat();
+                let expected = match command {
+                    'a' if joins_next => b"1\nXJ2\n".to_vec(),
+                    'a' => [b"1\n", rows.as_slice(), b"2\n"].concat(),
+                    'i' => [rows.as_slice(), b"1\n2\n"].concat(),
+                    _ => [rows.as_slice(), b"2\n"].concat(),
+                };
+                for lead in ["\\", "\\\n"] {
+                    let script = format!("1{command}{lead}{encoded}");
+                    fs::write(dir.join("text.sed"), &script).unwrap();
+                    for source in [["-e", script.as_str()], ["-f", "text.sed"]] {
+                        let preview = if joins_next {
+                            "XJ2".into()
+                        } else {
+                            String::from_utf8_lossy(decoded)
+                        };
+                        check_text_bytes(dir, locale, &source, &expected, Some(&preview));
+                    }
+                }
+            }
+
+            let first = format!("1{command}\\X\\t\\");
+            let second = r"Y\x41";
+            let expected = match command {
+                'a' => "1\nX\t\nYA\n2\n",
+                'i' => "X\t\nYA\n1\n2\n",
+                _ => "X\t\nYA\n2\n",
+            };
+            fs::write(dir.join("first.sed"), &first).unwrap();
+            for source in [
+                ["-e", first.as_str(), "-e", second],
+                ["-f", "first.sed", "-e", second],
+            ] {
+                check_text_bytes(dir, locale, &source, expected.as_bytes(), Some("X\t\nYA"));
+            }
+        }
+    }
+    check_text_sources(dir, r"2a\X\c", "1\n2\nXJ", Some("XJ"));
+}
+
+#[test]
+fn rejects_recursive_control_escape_before_emitting_command_text() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"1\n2\n";
+    for command in ['a', 'i', 'c'] {
+        for encoded in [r"X\c\x", "X\\c\\\nY"] {
+            let script = format!("1{command}\\{encoded}");
+            fs::write(dir.join("text.sed"), &script).unwrap();
+            for source in [["-e", script.as_str()], ["-f", "text.sed"]] {
+                for dialect in ["-B", "-E"] {
+                    for mode in MODES {
+                        let path = dir.join("input");
+                        fs::write(&path, input).unwrap();
+                        let gnu_file = mode.flag().map(|_| "input");
+                        if let Some(output) =
+                            gnu_text_output(dir, "C", dialect, &source, input, gnu_file)
+                        {
+                            assert_control_escape_error(&output, &source);
+                        }
+
+                        let mut args = [&[dialect], source.as_slice()].concat();
+                        if let Some(flag) = mode.flag() {
+                            args.extend([flag, "--force", "--no-backup", "--json"]);
+                        }
+                        let file_args: &[&[&str]] = if mode.flag().is_some() {
+                            &[&["--dry-run", "input"], &["input"]]
+                        } else {
+                            &[&[]]
+                        };
+                        for file_args in file_args {
+                            let args = [args.as_slice(), file_args].concat();
+                            let output = run(
+                                common::sedx_isolated(&dir.join("state")).args(&args),
+                                dir,
+                                "C",
+                                input,
+                            )
+                            .unwrap();
+                            assert_control_escape_error(&output, &args);
+                            assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_control_escape_error(output: &Output, args: &[&str]) {
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(r"recursive escaping after \c not allowed"),
+        "{args:?}: {output:?}"
+    );
+}
+
 fn check_text_sources(dir: &Path, script: &str, expected: &str, text: Option<&str>) {
     fs::write(dir.join("text.sed"), script).unwrap();
     for source in [["-e", script], ["-f", "text.sed"]] {
@@ -2905,21 +3025,47 @@ fn check_text_sources(dir: &Path, script: &str, expected: &str, text: Option<&st
 }
 
 fn check_text_continuation(dir: &Path, source: &[&str], expected: &str, text: Option<&str>) {
+    check_text_bytes(dir, "C", source, expected.as_bytes(), text);
+}
+
+fn check_text_bytes(
+    dir: &Path,
+    locale: &str,
+    source: &[&str],
+    expected: &[u8],
+    text: Option<&str>,
+) {
+    let execute = |args: &[&str], input: &[u8]| {
+        let output = run(
+            common::sedx_isolated(&dir.join("state")).args(args),
+            dir,
+            locale,
+            input,
+        )
+        .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        output
+    };
     let input = b"1\n2\n";
     for dialect in ["-B", "-E"] {
-        check_gnu_side_effect_script(dir, dialect, source, input, expected.as_bytes());
+        let gnu_file = dir.join("gnu-input");
+        fs::write(&gnu_file, input).unwrap();
+        for file in [None, Some("gnu-input")] {
+            if let Some(output) = gnu_text_output(dir, locale, dialect, source, input, file) {
+                assert_eq!(output.status.code(), Some(0), "{source:?}: {output:?}");
+                assert!(output.stderr.is_empty(), "{source:?}: {output:?}");
+                assert_eq!(output.stdout, expected, "{source:?}");
+            }
+        }
+        assert_eq!(fs::read(gnu_file).unwrap(), input, "{source:?}");
         let args = [&[dialect], source].concat();
-        assert_eq!(
-            contract_command_with_input(dir, &args, input).stdout,
-            expected.as_bytes(),
-            "{args:?}",
-        );
+        assert_eq!(execute(&args, input).stdout, expected, "{args:?}",);
         for mode in ["--streaming", "--no-streaming"] {
             let path = dir.join("input");
             fs::write(&path, input).unwrap();
             let args = [args.as_slice(), &[mode, "--force", "--no-backup", "--json"]].concat();
-            let preview =
-                contract_command(dir, &[args.as_slice(), &["--dry-run", "input"]].concat());
+            let preview = execute(&[args.as_slice(), &["--dry-run", "input"]].concat(), b"");
             let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
             let file = &preview["files"][0];
             assert_eq!(file["is_streaming"], mode == "--streaming", "{args:?}");
@@ -2937,10 +3083,29 @@ fn check_text_continuation(dir: &Path, source: &[&str], expected: &str, text: Op
             assert_eq!(changes, expected_changes, "{args:?}");
             assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
 
-            contract_command(dir, &[args.as_slice(), &["input"]].concat());
-            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes(), "{args:?}");
+            execute(&[args.as_slice(), &["input"]].concat(), b"");
+            assert_eq!(fs::read(&path).unwrap(), expected, "{args:?}");
         }
     }
+}
+
+fn gnu_text_output(
+    dir: &Path,
+    locale: &str,
+    dialect: &str,
+    source: &[&str],
+    input: &[u8],
+    file: Option<&str>,
+) -> Option<Output> {
+    std::env::var_os("SEDX_REQUIRE_GNU_SED")?;
+    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+    let mut command = Command::new(program);
+    command
+        .arg("--sandbox")
+        .args((dialect == "-E").then_some("-E"))
+        .args(source)
+        .args(file);
+    Some(run(&mut command, dir, locale, input).unwrap())
 }
 
 #[test]

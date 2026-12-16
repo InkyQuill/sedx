@@ -99,7 +99,7 @@ pub(super) fn parse_insert_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
     let address = parse_address_field(addr_part, sed, false)?.unwrap_or(Address::Any);
 
     Ok(Command::Insert {
-        text: super::decode_command_text(text),
+        text: super::decode_command_text(text, false)?.0,
         address,
     })
 }
@@ -134,8 +134,10 @@ pub(super) fn parse_append_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
 
     let address = parse_address_field(addr_part, sed, false)?.unwrap_or(Address::Any);
 
+    let (text, joins_next) = super::decode_command_text(text, true)?;
     Ok(Command::Append {
-        text: super::decode_command_text(text),
+        text,
+        joins_next,
         address,
     })
 }
@@ -172,7 +174,7 @@ pub(super) fn parse_change_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
     let range = range.unwrap_or((Address::Any, Address::Any));
 
     Ok(Command::Change {
-        text: super::decode_command_text(text),
+        text: super::decode_command_text(text, false)?.0,
         range,
     })
 }

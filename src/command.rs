@@ -6,6 +6,39 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Text emitted by an insert, append or change command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandText {
+    Utf8(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<Vec<u8>> for CommandText {
+    fn from(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Utf8(text),
+            Err(error) => Self::Bytes(error.into_bytes()),
+        }
+    }
+}
+
+impl CommandText {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Utf8(text) => text.as_bytes(),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        match self {
+            Self::Utf8(text) => Ok(text),
+            Self::Bytes(bytes) => std::str::from_utf8(bytes),
+        }
+    }
+}
+
 /// Unified command representation for sed operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -36,17 +69,22 @@ pub enum Command {
     QuitWithoutPrint { address: Option<Address> },
 
     /// Insert text before line (sed: 5i\text)
-    Insert { text: String, address: Address },
+    Insert { text: CommandText, address: Address },
 
     /// Append text after line (sed: 5a\text)
-    Append { text: String, address: Address },
+    Append {
+        text: CommandText,
+        address: Address,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joins_next: bool,
+    },
 
     /// An append or insert whose text introducer reached the end of the script.
     EmptyInsertion { address: Address },
 
     /// Change line (sed: 5c\text, 2,3c\text)
     Change {
-        text: String,
+        text: CommandText,
         range: (Address, Address),
     },
 

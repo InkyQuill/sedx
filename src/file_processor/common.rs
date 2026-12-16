@@ -2,7 +2,9 @@
 pub(crate) mod locale_regex;
 pub(crate) mod sed_regex;
 use crate::cli::RegexFlavor;
-use crate::command::{Address, AddressPattern, Command, CommandAddress, SubstitutionFlags};
+use crate::command::{
+    Address, AddressPattern, Command, CommandAddress, CommandText, SubstitutionFlags,
+};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -244,7 +246,7 @@ pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
             Command::Append { text, .. }
             | Command::Change { text, .. }
             | Command::Insert { text, .. } => {
-                *text = sed_regex::store(text.as_bytes());
+                *text = CommandText::Utf8(sed_regex::store(text.as_bytes()));
             }
             _ => {}
         }
@@ -883,6 +885,12 @@ impl SubstitutionEngine {
                 }
                 Command::Substitution { pattern, flags, .. } => {
                     self.substitution_regex(pattern, flags.case_insensitive)?;
+                }
+                Command::Append { text, .. }
+                | Command::Change { text, .. }
+                | Command::Insert { text, .. } => {
+                    text.as_str()
+                        .context("Command text contains non-UTF-8 bytes; use -B or -E")?;
                 }
                 Command::Group { commands, .. } => self.validate_patterns(commands)?,
                 _ => {}

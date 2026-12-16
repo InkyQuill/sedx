@@ -7,7 +7,7 @@ pub mod io;
 pub mod substitution;
 
 use crate::cli::RegexFlavor;
-use crate::command::{Address, Command};
+use crate::command::{Address, Command, CommandText};
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
 
@@ -90,25 +90,21 @@ fn find_unescaped(input: &str, mut matches: impl FnMut(char) -> bool) -> Option<
     None
 }
 
-fn decode_command_text(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                // Named and numeric escapes require separate decoding.
-                Some(escape @ ('a' | 'c' | 'd' | 'f' | 'n' | 'o' | 'r' | 't' | 'v' | 'x')) => {
-                    result.push(ch);
-                    result.push(escape);
-                }
-                Some(quoted) => result.push(quoted),
-                None => {}
-            }
+fn decode_command_text(text: &str, append: bool) -> Result<(CommandText, bool)> {
+    use crate::file_processor::common::sed_regex::{TextKind, normalize};
+
+    // GNU sed includes the appended record's LF in escape normalization.
+    // A final control escape can consume it and join the next output record.
+    let mut bytes = normalize(
+        text,
+        if append {
+            TextKind::Append
         } else {
-            result.push(ch);
-        }
-    }
-    result
+            TextKind::Command
+        },
+    )?;
+    let joins_next = append && bytes.pop_if(|byte| *byte == b'\n').is_none();
+    Ok((bytes.into(), joins_next))
 }
 
 fn scan_text_fragment(text: &str, lead_len: usize) -> (usize, bool) {
@@ -128,7 +124,8 @@ fn scan_command_text<'a>(
     mut text: &'a str,
     mut lead_len: usize,
     boundaries: &[usize],
-) -> (String, &'a str) {
+    append: bool,
+) -> Result<(CommandText, bool, &'a str)> {
     let mut pending = String::new();
     let first = boundaries.partition_point(|&offset| offset > text.len());
     let mut boundaries = boundaries[first..].iter().copied();
@@ -146,18 +143,17 @@ fn scan_command_text<'a>(
         } else {
             let rest = if escaped_eof { "" } else { &text[end..] };
             if pending.is_empty() && !escaped_eof {
-                return (decode_command_text(&text[..end]), rest);
+                let (text, joins_next) = decode_command_text(&text[..end], append)?;
+                return Ok((text, joins_next, rest));
             }
             pending.push_str(&text[..end]);
             // At final escaped EOF GNU sed emits the pending bytes verbatim.
-            return (
-                if escaped_eof {
-                    pending
-                } else {
-                    decode_command_text(&pending)
-                },
-                rest,
-            );
+            let (text, joins_next) = if escaped_eof {
+                (CommandText::Utf8(pending), false)
+            } else {
+                decode_command_text(&pending, append)?
+            };
+            return Ok((text, joins_next, rest));
         }
     }
 }
@@ -373,7 +369,8 @@ fn parse_commands<'a>(
                 };
                 let boundaries =
                     parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
-                let (text_arg, rest) = scan_command_text(text, lead_len, boundaries);
+                let (text_arg, joins_next, rest) =
+                    scan_command_text(text, lead_len, boundaries, ch == 'a')?;
                 let command = match ch {
                     'c' => Command::Change {
                         text: text_arg,
@@ -382,6 +379,7 @@ fn parse_commands<'a>(
                     },
                     'a' => Command::Append {
                         text: text_arg,
+                        joins_next,
                         address: address::parse_address_field(addr_part, sed, false)?
                             .unwrap_or(Address::Any),
                     },

@@ -98,6 +98,8 @@ A closing brace can also serve as a substitution delimiter inside a group. In `{
 
 For `a`, `i` and `c`, begin the text after the command's backslash, on the same line or on the next line. A backslash before a physical newline includes that newline in the text. A pair of backslashes writes one literal backslash. An unescaped newline ends the text, and semicolons and braces within the text are literal. Put a group's closing brace on a new line after the text.
 
+The text accepts `\a`, `\f`, `\n`, `\r`, `\t` and `\v`, plus `\c` followed by a byte to form a control character. Hexadecimal `\x` takes up to two digits. Decimal `\d` and octal `\o` take up to three digits. Numeric values wrap to one byte. When there are no valid digits or the escape is unrecognized, the backslash quotes the following character. A control escape can consume the final LF of appended text. Use BRE or ERE for text that decodes to non-UTF-8 bytes. Those bytes are preserved in output and file rewrites, and JSON displays invalid UTF-8 with the replacement character.
+
 When the script ends immediately after the command's introducing backslash, `a` and `i` emit no text and `c` removes the addressed lines. When a physical newline follows that backslash and the script ends there, the command emits one empty line.
 
 An unfinished text command can continue into the next script source when using multiple `-e` arguments or `-f` followed by `-e`. A backslash that escapes the end of a source contributes a newline to the pending text. Escape decoding runs after the text is complete, so a series of backslashes at that boundary can produce different bytes from the same series before a physical newline.
