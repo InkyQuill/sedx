@@ -128,6 +128,145 @@ Historical phase reports are available in Git. For current command behavior
 and migration caveats, see the [specification](../docs/SPECIFICATION.md#sed-commands)
 and the [migration guide](../docs/MIGRATION_GUIDE.md#compatibility-limits).
 
+## Manual pre-release fuzzing
+
+The `fuzz/` workspace uses `cargo-fuzz` and libFuzzer. It is separate from the
+root Cargo workspace, CI and `cargo test`. Install the tools once:
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+```
+
+Run both targets for 60 seconds each, one target for five minutes, or the local
+harness tests:
+
+```bash
+bash tests/tools/fuzz.sh all 60
+bash tests/tools/fuzz.sh parser 300
+bash tests/tools/fuzz.sh execution 300
+bash tests/tools/fuzz.sh test
+```
+
+The runner seeds `fuzz/corpus/` from `fuzz/seeds/` and applies the keyword
+dictionary in `fuzz/dictionaries/sed.dict`. Generated corpora, artifacts and
+build output are ignored by Git. The two targets are:
+
+- **Parser** exercises valid and invalid scripts in BRE, ERE and PCRE. A normal
+  parse error is expected for malformed input. Scripts are limited to 512 bytes.
+- **Execution** keeps the dialect, script and input bytes together for replay.
+  Scripts are limited to 128 bytes, eight commands and 512 input bytes. The
+  allowlist contains groups, `s`, `y`, `d`, `z`, `h`, `g`, `x`, `p`, `P`, `=`,
+  `l`, `a`, `i`, `c`, `q`, `Q`, `n`, `N`, `D` and labels. It excludes shell
+  execution, file I/O, branches and combinations that can repeatedly grow hold
+  space. Fresh processors must agree, and literal global substitutions are
+  checked against an independent result on stdin and through both file
+  processors. Temporary copies isolate all file writes.
+
+Every execution input starts with `B`, `E` or `P`, followed by the script, a NUL
+byte and the raw input. Pass generated scripts as arguments or corpus bytes;
+never evaluate them as shell source.
+
+### Compare a fuzz corpus with GNU sed
+
+Run the differential runner with GNU sed 4.10 installed. It checks the seed
+corpus and, when present, the generated execution corpus:
+
+```bash
+bash tests/tools/fuzz.sh differential
+SEDX_FUZZ_LOCALE=en_US.utf8 bash tests/tools/fuzz.sh differential
+```
+
+Set `SEDX_GNU_SED` to an absolute executable path if necessary. The default
+locale is `C`. The runner uses the same decoder and command allowlist as the
+execution target. It compares exit status and stdout on stdin, then exit status
+and exact file bytes through `--no-streaming` and `--streaming` when the file
+channels are equivalent. Explicit output commands and `q`/`Q` are compared on
+stdin: GNU `sed -i` mixes explicit prints into the output file, while SedX reports
+them separately, and SedX has a distinct read-only quit contract. Successful runs
+also compare stderr; status 1 or 2 must produce a diagnostic, although its wording
+may differ. Explicit `q`/`Q` exit codes can be silent. Each external process has
+a five-second timeout. PCRE cases are
+skipped because GNU sed has no matching PCRE mode. Explicit corpus files or
+directories can be supplied after `differential`.
+
+Repeated runs can agree on the same wrong answer. For a confirmed difference,
+keep the artifact and add a small regression with the GNU reference command,
+locale, dialect, expected bytes and exit status.
+
+### Replay and minimize a failure
+
+LibFuzzer writes failures under `fuzz/artifacts/<target>/`. Replay and minimize
+one from the repository root:
+
+```bash
+bash tests/tools/fuzz.sh replay execution fuzz/artifacts/execution/crash-HASH
+cargo +nightly fuzz tmin execution fuzz/artifacts/execution/crash-HASH
+```
+
+### Confirmed sanitizer finding
+
+The committed `fuzz/seeds/execution/ere-literal-global` input replays the
+AddressSanitizer report described below. It represents this ERE substitution:
+
+```bash
+printf 'a\nz\n' | target/debug/sedx -E 's/a/z/g'
+```
+
+`s/a/z/g` replaces every `a` with `z` on each input line, so the expected output
+is `z\nz\n`. GNU sed 4.10 and the ordinary SedX build produce it. The fuzz target
+instead stops in `regexec`, called from `LocaleRegex::search`, with a
+heap-buffer-overflow report. Replay it directly:
+
+```bash
+bash tests/tools/fuzz.sh replay execution fuzz/seeds/execution/ere-literal-global
+```
+
+The cause is still unresolved. Until it is triaged, an `all` or `execution` run
+stops on this seed; run `parser` independently for additional parser coverage.
+To continue checking functional assertions while retaining the ASan finding,
+use:
+
+```bash
+SEDX_FUZZ_SANITIZER=none bash tests/tools/fuzz.sh execution 60
+```
+
+### GNU upstream tests
+
+With a GNU sed checkout, run its table-driven `misc.pl` suite through the manual
+compatibility shim:
+
+```bash
+GNU_SED_SRC=/path/to/sed bash tests/tools/gnu_sed_upstream.sh
+```
+
+The default checkout is `../tmp/sed`. The runner first establishes the GNU
+baseline, then invokes SedX with BRE as the default dialect. The shim maps file
+operands to stdin so that transformed bytes remain on stdout. It rejects `-i`,
+`--posix`, `-z`, `-s` and multi-file inputs where a non-final file lacks LF;
+those cases are not evidence of SedX behavior.
+
+At GNU commit `a179e7a`, the GNU baseline passed all 57 `misc.pl` cases. SedX
+passed 52. Three cases used the rejected `-z` or `--posix` options, and `noeolw`
+hit the multi-file shim boundary. The remaining case is a compatibility gap:
+`s/you/YoU/w subwrite.wout` must replace `you` with `YoU` and write every changed
+line to `subwrite.wout`; SedX rejects the `w` substitution flag during parsing.
+The full upstream `make check` requires bootstrapping the checkout and its empty
+`gnulib` submodule; this runner does not claim to replace it.
+
+### Origin of the suite
+
+On 2026-12-16 we closed Kandev task `c59e6850-8a9b-4884-865b-ce8dea3a74d8`
+without merging the prototype. The current suite reconstructs that experiment
+from Git and adds the planned GNU sed comparison.
+
+The archived implementation session reported saving and replaying a deliberately
+induced test failure. It also reported that AddressSanitizer stopped in `regexec`
+on a BRE example. The cause remained unresolved. Automated safety checks
+interrupted the session before the full corpus runs and GNU sed comparison could
+be verified. The experiment established neither a confirmed SedX defect nor a
+compatibility result.
+
 ## Shell Tools
 
 Performance and profiling tools live in `tests/tools/`:

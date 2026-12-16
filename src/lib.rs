@@ -1,6 +1,6 @@
 //! SedX: Safe, modern replacement for GNU sed
 //!
-//! This library exposes SedX's core functionality for use in property-based tests.
+//! This library exposes SedX's core functionality for integration, property-based and fuzz tests.
 //! The main binary is at src/main.rs.
 
 pub mod backup_manager;
