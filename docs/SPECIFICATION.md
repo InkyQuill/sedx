@@ -6,8 +6,7 @@ This reference describes the current CLI. See the [user guide](USER_GUIDE.md) fo
 
 ```text
 sedx [OPTIONS] EXPRESSION [FILE ...]
-sedx [OPTIONS] -e EXPR [-e EXPR ...] [FILE ...]
-sedx [OPTIONS] -f SCRIPT_FILE [FILE ...]
+sedx [OPTIONS] {-e EXPR | -f SCRIPT_FILE} ... [FILE ...]
 sedx rollback [ID]
 sedx history
 sedx status
@@ -22,7 +21,7 @@ sedx config [--show|--log-path]
 | `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
 | `--context NUM`, `--no-context` | Controls the displayed diff context independently of which files are rewritten. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
-| `-e EXPR`, `-f SCRIPT_FILE` | Supplies expressions in order or reads a script from a file. |
+| `-e EXPR`, `-f SCRIPT_FILE` | Adds an expression or reads a script file. Both options can be repeated and mixed. SedX executes their commands in argument order. |
 | `-B`, `-E` | Selects BRE or ERE syntax. They are mutually exclusive. |
 | `--streaming`, `--no-streaming` | Requests streaming for compatible expressions or forces in-memory processing. |
 | `--backup-dir DIR` | Selects a custom destination when creating a backup. |

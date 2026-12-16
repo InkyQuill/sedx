@@ -10,11 +10,12 @@ use crate::cli::RegexFlavor;
 use crate::command::{Address, Command};
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
+use std::ops::Range;
 
 /// Unified parser that supports sed syntax with configurable regex flavor.
 pub struct Parser {
     regex_flavor: RegexFlavor,
-    script_file_end_from_tail: Option<usize>,
+    script_file_ranges_from_tail: Vec<Range<usize>>,
     script_boundaries_from_tail: Vec<usize>,
 }
 
@@ -24,31 +25,37 @@ impl Parser {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
         Self {
             regex_flavor,
-            script_file_end_from_tail: None,
+            script_file_ranges_from_tail: Vec::new(),
             script_boundaries_from_tail: Vec::new(),
         }
     }
 
-    #[allow(dead_code, reason = "used by CLI script-file parsing")]
-    pub(crate) fn with_script_file_prefix(mut self, expression: &str, file_len: usize) -> Self {
-        if file_len > 0 {
-            self.script_file_end_from_tail = Some(expression.len() - file_len);
+    #[allow(dead_code, reason = "used by CLI script-source parsing")]
+    pub(crate) fn with_script_sources(
+        mut self,
+        expression: &str,
+        mut boundaries: Vec<usize>,
+        mut file_ranges: Vec<Range<usize>>,
+    ) -> Self {
+        // Lookahead and nested groups parse suffixes of the same script.
+        for offset in &mut boundaries {
+            *offset = expression.len() - *offset;
         }
+        for range in &mut file_ranges {
+            *range = expression.len() - range.end..expression.len() - range.start;
+        }
+        file_ranges.reverse();
+        self.script_boundaries_from_tail = boundaries;
+        self.script_file_ranges_from_tail = file_ranges;
         self
     }
 
-    #[allow(dead_code, reason = "used by CLI script-fragment parsing")]
-    pub(crate) fn with_script_boundaries(
-        mut self,
-        expression: &str,
-        mut offsets: Vec<usize>,
-    ) -> Self {
-        // Lookahead and nested groups parse suffixes of the same script.
-        for offset in &mut offsets {
-            *offset = expression.len() - *offset;
-        }
-        self.script_boundaries_from_tail = offsets;
-        self
+    fn is_script_file_byte(&self, offset_from_tail: usize) -> bool {
+        let ranges = &self.script_file_ranges_from_tail;
+        let index = ranges.partition_point(|range| range.end <= offset_from_tail);
+        ranges
+            .get(index)
+            .is_some_and(|range| range.contains(&offset_from_tail))
     }
 
     /// Parse a sed-style expression into a flat list of commands.
@@ -334,9 +341,8 @@ fn parse_commands<'a>(
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
             // The parser and group lookahead always visit suffixes of the script.
-            let in_script_file = parser
-                .and_then(|parser| parser.script_file_end_from_tail)
-                .is_some_and(|tail_len| input.len() > tail_len);
+            let in_script_file =
+                parser.is_some_and(|parser| parser.is_script_file_byte(input.len() - args_start));
             let text_args = args.trim_start_matches([' ', '\t']);
             if matches!(ch, 'a' | 'i' | 'c')
                 && (in_script_file

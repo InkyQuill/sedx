@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use std::ops::Range;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -64,16 +65,16 @@ struct Cli {
     /// Add an expression (can be used multiple times)
     #[arg(short = 'e', long = "expression", value_name = "EXPR")]
     #[arg(
-        help = "Add a sed expression (can be specified multiple times)\nExpressions are applied in the order given\nExample: sedx -e 's/foo/bar/' -e 's/baz/qux/' file.txt"
+        help = "Add a sed expression (can be specified multiple times)\nExpressions and script files are applied in argument order\nExample: sedx -e 's/foo/bar/' -e 's/baz/qux/' file.txt"
     )]
     expressions: Vec<String>,
 
     /// Read script from file
     #[arg(short = 'f', long = "file", value_name = "SCRIPT_FILE")]
     #[arg(
-        help = "Read sed script from a file\nThe file should contain sed commands, one per line\nSupports shebang: #!/usr/bin/sedx -f\nExample: sedx -f script.sed file.txt"
+        help = "Read a sed script file (can be specified multiple times)\nExpressions and script files are applied in argument order\nSupports shebang: #!/usr/bin/sedx -f\nExample: sedx -f script.sed file.txt"
     )]
-    script_file: Option<String>,
+    script_files: Vec<String>,
 
     /// Files to process. Missing inputs are skipped and cause exit status 2
     #[arg(value_name = "FILE")]
@@ -378,20 +379,24 @@ pub enum ScheduleAction {
     Status,
 }
 
-fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> (String, Vec<usize>) {
-    let mut fragments = fragments.into_iter();
-    let mut script = fragments.next().unwrap_or_default();
-    let mut script_boundaries = Vec::new();
-    for fragment in fragments {
-        script_boundaries.push(script.len());
-        script.push('\n');
-        script.push_str(&fragment);
-    }
-    (script, script_boundaries)
+enum ScriptSource {
+    Expression(String),
+    File(String),
 }
 
 pub fn parse_args() -> Result<Args> {
-    let cli = Cli::parse();
+    let mut matches = Cli::command().get_matches();
+    let expression_indices: Vec<_> = matches
+        .indices_of("expressions")
+        .into_iter()
+        .flatten()
+        .collect();
+    let file_indices: Vec<_> = matches
+        .indices_of("script_files")
+        .into_iter()
+        .flatten()
+        .collect();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
 
     match cli.command {
         Some(Commands::Rollback { id }) => Ok(Args::Rollback {
@@ -410,43 +415,49 @@ pub fn parse_args() -> Result<Args> {
             backup_dir: cli.backup_dir,
         }),
         None => {
-            // With -e or -f, the first positional argument is the first file.
-            let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
-            // Combine expressions from script file (-f), -e flags, and/or positional argument
-            let (script, files, script_file_len) = if let Some(script_path) = &cli.script_file {
-                let script = std::fs::read_to_string(script_path)
-                    .with_context(|| format!("Failed to read script file: {}", script_path))?;
-                if cli.expressions.is_empty()
-                    && script.lines().all(|line| {
-                        let line = line.trim();
-                        line.is_empty() || line.starts_with('#')
-                    })
-                {
-                    anyhow::bail!(
-                        "Script file '{}' is empty or contains no valid commands",
-                        script_path
-                    );
-                }
-                let script_file_len = script.len();
-                (
-                    join_script_fragments(std::iter::once(script).chain(cli.expressions.clone())),
-                    file_operands(),
-                    script_file_len,
+            let mut sources: Vec<_> = expression_indices
+                .into_iter()
+                .zip(cli.expressions.into_iter().map(ScriptSource::Expression))
+                .chain(
+                    file_indices
+                        .into_iter()
+                        .zip(cli.script_files.into_iter().map(ScriptSource::File)),
                 )
-            } else if !cli.expressions.is_empty() {
-                (
-                    join_script_fragments(cli.expressions.clone()),
-                    file_operands(),
-                    0,
-                )
-            } else {
-                // No -e or -f flags, use positional expression
-                let expr = cli.expression
-                    .context("Missing sed expression. Usage: sedx 's/old/new/g' file.txt or sedx -f script.sed file.txt")?;
-                ((expr, Vec::new()), cli.files.clone(), 0)
-            };
+                .collect();
+            sources.sort_unstable_by_key(|(index, _)| *index);
 
-            let (expression, script_boundaries) = script;
+            let mut script_file_ranges = Vec::new();
+            let mut script_boundaries = Vec::new();
+            let (expression, files) = if sources.is_empty() {
+                let expression = cli.expression
+                    .context("Missing sed expression. Usage: sedx 's/old/new/g' file.txt or sedx -f script.sed file.txt")?;
+                (expression, cli.files)
+            } else {
+                let mut expression = String::new();
+                for (index, (_, source)) in sources.into_iter().enumerate() {
+                    if index != 0 {
+                        script_boundaries.push(expression.len());
+                        expression.push('\n');
+                    }
+                    match source {
+                        ScriptSource::Expression(fragment) => expression.push_str(&fragment),
+                        ScriptSource::File(path) => {
+                            let fragment = std::fs::read_to_string(&path)
+                                .with_context(|| format!("Failed to read script file: {path}"))?;
+                            let start = expression.len();
+                            expression.push_str(&fragment);
+                            if start != expression.len() {
+                                script_file_ranges.push(start..expression.len());
+                            }
+                        }
+                    }
+                }
+                // With -e or -f, the first positional argument is the first input file.
+                (
+                    expression,
+                    cli.expression.into_iter().chain(cli.files).collect(),
+                )
+            };
 
             // Note: Empty files vector means read from stdin (like sed)
 
@@ -477,7 +488,7 @@ pub fn parse_args() -> Result<Args> {
 
             Ok(Args::Execute {
                 expression,
-                script_file_len,
+                script_file_ranges,
                 script_boundaries,
                 files,
                 dry_run: cli.dry_run,
@@ -511,7 +522,7 @@ pub enum RegexFlavor {
 pub enum Args {
     Execute {
         expression: String,
-        script_file_len: usize,
+        script_file_ranges: Vec<Range<usize>>,
         script_boundaries: Vec<usize>,
         files: Vec<String>,
         dry_run: bool,

@@ -2602,6 +2602,144 @@ fn comments_after_group_closes_match_gnu_sed() {
 }
 
 #[test]
+fn script_sources_execute_in_argument_order() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"X\n";
+    for (name, script) in [
+        ("one.sed", "s/X/Y/\n"),
+        ("two.sed", "s/Y/Z/\n"),
+        ("four.sed", "s/Q/R/"),
+        ("repeat.sed", "s/X/XX/"),
+        ("empty.sed", ""),
+        ("comment.sed", "# no final newline"),
+    ] {
+        fs::write(dir.join(name), script).unwrap();
+    }
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["-e", "s/X/Y/", "-f", "two.sed"], "Z"),
+        (&["-f", "one.sed", "-e", "s/Y/Z/"], "Z"),
+        (&["-e", "s/X/Y/", "-e", "s/Y/Z/"], "Z"),
+        (&["-f", "one.sed", "-f", "two.sed"], "Z"),
+        (&["-f", "two.sed", "-e", "s/X/Y/"], "Y"),
+        (&["-f", "two.sed", "-f", "one.sed"], "Y"),
+        (
+            &[
+                "-e", "s/X/Y/", "-f", "two.sed", "-e", "s/Z/Q/", "-f", "four.sed",
+            ],
+            "R",
+        ),
+        (&["-f", "repeat.sed", "-f", "repeat.sed"], "XXX"),
+        (&["--expression=s/X/Y/", "--file=two.sed"], "Z"),
+        (&["-e", "s/X/Y/", "-ftwo.sed"], "Z"),
+        (
+            &[
+                "-e",
+                "s/X/Y/",
+                "-e",
+                "",
+                "-f",
+                "empty.sed",
+                "-f",
+                "comment.sed",
+                "-f",
+                "two.sed",
+            ],
+            "Z",
+        ),
+        (&["-f", "comment.sed", "-f", "empty.sed"], "X"),
+        (&["-f", "four.sed", "-e", "s/X/Q/"], "Q"),
+        (&["-e", "s/X/Q/", "-f", "four.sed", "-e", "s/R/Z/"], "Z"),
+        (&["-e", "s/X/Y/"], "Y"),
+        (&["-f", "one.sed"], "Y"),
+        (&["s/X/Y/"], "Y"),
+    ];
+
+    for dialect in ["-B", "-E"] {
+        for &(sources, expected) in cases {
+            let expected_bytes = format!("{expected}\n");
+            let expected_bytes = expected_bytes.as_bytes();
+            check_gnu_side_effect_script(dir, dialect, sources, input, expected_bytes);
+            let args = [&[dialect], sources].concat();
+            assert_eq!(
+                contract_command_with_input(dir, &args, input).stdout,
+                expected_bytes,
+                "{args:?}"
+            );
+            for mode in ["--streaming", "--no-streaming"] {
+                let path = dir.join("input");
+                fs::write(&path, input).unwrap();
+                let flags = [mode, "--force", "--no-backup", "--json"];
+                if expected != "X" {
+                    let preview = contract_command(
+                        dir,
+                        &[&flags[..], &["--dry-run"], &args, &["input"]].concat(),
+                    );
+                    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+                    let file = &report["files"][0];
+                    assert_eq!(file["is_streaming"], mode == "--streaming", "{args:?}");
+                    assert_eq!(file["changes"][0]["content"], expected, "{args:?}");
+                    assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
+                }
+                contract_command(dir, &[&flags[..], &args, &["input"]].concat());
+                assert_eq!(fs::read(&path).unwrap(), expected_bytes, "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unreadable_script_source_stops_before_processing_input() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"X\n";
+    fs::write(dir.join("one.sed"), b"s/X/Y/\n").unwrap();
+    for sources in [
+        ["-f", "missing.sed", "-e", "s/X/Y/", "-f", "one.sed"],
+        ["-e", "s/X/Y/", "-f", "missing.sed", "-f", "one.sed"],
+        ["-f", "one.sed", "-e", "s/Y/Z/", "-f", "missing.sed"],
+    ] {
+        for dialect in [Dialect::Bre, Dialect::Ere] {
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let output = run(
+                    Command::new(program).args(dialect.gnu_flag()).args(sources),
+                    dir,
+                    "C",
+                    input,
+                )
+                .unwrap();
+                assert_eq!(output.status.code(), Some(4), "{sources:?}");
+                assert!(output.stdout.is_empty(), "{sources:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("missing.sed"),
+                    "{sources:?}"
+                );
+            }
+            for mode in MODES {
+                let path = dir.join("input");
+                fs::write(&path, input).unwrap();
+                let mut cmd = common::sedx_isolated(&dir.join("state"));
+                cmd.arg(dialect.sedx_flag()).args(sources);
+                if let Some(flag) = mode.flag() {
+                    cmd.args([flag, "input"]);
+                }
+                let output = run(&mut cmd, dir, "C", input).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{sources:?} {mode:?}");
+                assert!(output.stdout.is_empty(), "{sources:?} {mode:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("Failed to read script file: missing.sed"),
+                    "{sources:?} {mode:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), input, "{sources:?} {mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn script_file_text_stops_before_the_next_command() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
@@ -2853,9 +2991,12 @@ fn text_continuations_distinguish_source_boundaries_from_physical_newlines() {
                     output
                 };
                 fs::write(dir.join("first.sed"), &first).unwrap();
+                fs::write(dir.join("second.sed"), second).unwrap();
                 for source in [
                     ["-e", first.as_str(), "-e", second],
                     ["-f", "first.sed", "-e", second],
+                    ["-e", first.as_str(), "-f", "second.sed"],
+                    ["-f", "first.sed", "-f", "second.sed"],
                 ] {
                     check_text_continuation(
                         dir,
@@ -2871,6 +3012,43 @@ fn text_continuations_distinguish_source_boundaries_from_physical_newlines() {
                     Some(physical_text),
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn text_commands_keep_source_boundaries_after_mixed_prefixes() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("prefix.sed"), b"s/1/1/\n").unwrap();
+    fs::write(dir.join("delete.sed"), b"2d\n").unwrap();
+    fs::write(dir.join("text.sed"), b"1a X;d").unwrap();
+    check_text_continuation(
+        dir,
+        &[
+            "-f",
+            "prefix.sed",
+            "-e",
+            "s/2/2/",
+            "-f",
+            "text.sed",
+            "-f",
+            "delete.sed",
+        ],
+        "1\nX;d\n",
+        Some("X;d"),
+    );
+
+    for (script, expected, text) in [
+        ("1a\\X\\", "1\nX\n2d\n2\n", "X\n2d"),
+        ("1a\\X\\\n", "1\nX\n\n", "X\n"),
+    ] {
+        fs::write(dir.join("text.sed"), script).unwrap();
+        for sources in [
+            ["-f", "prefix.sed", "-e", script, "-f", "delete.sed"],
+            ["-e", "s/1/1/", "-f", "text.sed", "-f", "delete.sed"],
+        ] {
+            check_text_continuation(dir, &sources, expected, Some(text));
         }
     }
 }
