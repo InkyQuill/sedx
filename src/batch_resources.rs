@@ -127,7 +127,7 @@ pub(crate) fn worker_descriptor_limit(
                 Command::ReadLine { filename, .. } => {
                     reads.insert(filename);
                 }
-                Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+                command if let Some(filename) = command.output_filename() => {
                     writes.insert(filename);
                 }
                 _ => {}

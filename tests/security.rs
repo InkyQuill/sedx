@@ -363,13 +363,13 @@ fn rejects_links_before_edits_backups_or_script_output() {
             reject(&[mode, "--dry-run", "--json", "s/.*/changed/", path]);
         }
         for command in ["r", "R", "w", "W"] {
-            let expr = format!("{{ {{ {command} {path} }} }}");
+            let expr = format!("{{ {{ {command} {path}\n}} }}");
             reject(&[&expr, "input"]);
             reject(&["--dry-run", "--json", &expr, "input"]);
             reject(&[&format!("{command} {path}")]);
         }
     }
-    reject(&["w early;99{ { r link } }"]);
+    reject(&["w early\n99{ { r link } }"]);
 }
 
 #[test]
@@ -382,12 +382,12 @@ fn safe_parent_paths_and_dry_run_writes() {
     let out = write_file(&root, "out", "original\n");
     sedx_isolated(&root)
         .current_dir(&work)
-        .args(["--dry-run", "w ../out;W new", "../input"])
+        .args(["--dry-run", "w ../out\nW new", "../input"])
         .assert()
         .success();
     sedx_isolated(&root)
         .current_dir(&work)
-        .args(["--dry-run", "W ../out;w new"])
+        .args(["--dry-run", "W ../out\nw new"])
         .write_stdin("line\n")
         .assert()
         .success()
@@ -396,7 +396,7 @@ fn safe_parent_paths_and_dry_run_writes() {
     assert!(!work.join("new").exists());
     sedx_isolated(&root)
         .current_dir(&work)
-        .args(["{ s/safe/ok/;w ../out }", "../input"])
+        .args(["{ s/safe/ok/;w ../out\n}", "../input"])
         .assert()
         .success();
     assert_eq!(fs::read(&out).unwrap(), b"ok\n");

@@ -12,9 +12,10 @@ use crate::file_processor::common::{
     deleted_line, flatten_commands, original_line_text, output_line_text, source_line_content,
     write_record,
 };
+use crate::file_processor::in_memory::WriteOutputs;
 use crate::path_policy;
 use anyhow::{Context, Result};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
@@ -318,6 +319,7 @@ pub struct StreamProcessor {
     context_lines_to_read: usize,
     // Dry run mode: if true, don't persist changes to disk
     dry_run: bool,
+    write_outputs: Option<WriteOutputs>,
     // Substitution engine for centralized escape processing
     sub_engine: SubstitutionEngine,
     // Suppress automatic output (-n flag)
@@ -346,6 +348,7 @@ impl StreamProcessor {
             context_size: 2,
             context_lines_to_read: 0,
             dry_run: false,
+            write_outputs: None,
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
             print_line_to_stdout: true,
@@ -385,6 +388,12 @@ impl StreamProcessor {
 
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
+        self
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn with_write_outputs(mut self, outputs: WriteOutputs) -> Self {
+        self.write_outputs = Some(outputs);
         self
     }
 
@@ -471,7 +480,10 @@ impl StreamProcessor {
         file_path: &Path,
         mut on_change: impl FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, bool)> {
-        self.process_streaming_internal(file_path, Some(&mut on_change))
+        let dry_run = std::mem::replace(&mut self.dry_run, true);
+        let preview = self.process_streaming_internal(file_path, Some(&mut on_change));
+        self.dry_run = dry_run;
+        preview
     }
 
     pub fn prepare_file_rewrite(
@@ -487,8 +499,13 @@ impl StreamProcessor {
         drop(input);
         original.rewind()?;
         let mut rewritten = ScratchFile::new(directory.path(), &self.scratch)?;
-        let (diff, changed) =
-            self.compare_file_rewrite(path, &mut original, &mut rewritten, &mut on_change)?;
+        let (diff, changed) = self.compare_file_rewrite(
+            path,
+            &mut original,
+            input_identity,
+            &mut rewritten,
+            &mut on_change,
+        )?;
         let prepared = if changed {
             Some(PreparedRewrite {
                 original: original.seal()?,
@@ -519,6 +536,7 @@ impl StreamProcessor {
         &mut self,
         path: &Path,
         input: impl io::Read + Seek,
+        input_identity: path_policy::FileIdentity,
         rewritten: &mut ScratchFile,
         on_change: &mut dyn FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, bool)> {
@@ -535,6 +553,7 @@ impl StreamProcessor {
             writer,
             &path.to_string_lossy(),
             !self.no_default_output,
+            Some(input_identity),
         );
         let edits = self.pattern_edits.take();
         let changes = self.change_records.take();
@@ -602,17 +621,30 @@ impl StreamProcessor {
         on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
         let input_file = path_policy::open_input(file_path)?;
+        let input_identity = path_policy::FileIdentity::of(&input_file)?;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         if let Some(on_change) = on_change {
             let mut scratch = ScratchFile::new(parent_dir, &self.scratch)?;
-            return self.compare_file_rewrite(file_path, input_file, &mut scratch, on_change);
+            return self.compare_file_rewrite(
+                file_path,
+                input_file,
+                input_identity,
+                &mut scratch,
+                on_change,
+            );
         }
         let temp_file = NamedTempFile::new_in(parent_dir)
             .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(temp_file.as_file());
         let source_name = file_path.to_string_lossy();
-        let mut diff = self.process_reader_to_writer(&mut reader, writer, &source_name)?;
+        let mut diff = self.process_stream(
+            &mut reader,
+            writer,
+            &source_name,
+            self.collect_changes,
+            Some(input_identity),
+        )?;
 
         if self
             .effects
@@ -682,7 +714,7 @@ impl StreamProcessor {
         writer: W,
         source_name: &str,
     ) -> Result<FileDiff> {
-        self.process_stream(reader, writer, source_name, self.collect_changes)
+        self.process_stream(reader, writer, source_name, self.collect_changes, None)
     }
 
     fn spool_changes(&mut self, changes: &mut Vec<LineChange>) -> Result<()> {
@@ -703,6 +735,7 @@ impl StreamProcessor {
         writer: W,
         source_name: &str,
         collect_changes: bool,
+        input_identity: Option<path_policy::FileIdentity>,
     ) -> Result<FileDiff> {
         path_policy::validate_script(&self.commands)?;
         self.sub_engine.validate_patterns(&self.commands)?;
@@ -729,6 +762,20 @@ impl StreamProcessor {
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
         let mut range_states = vec![RangeState::default(); entries.len()];
+        let outputs = self.write_outputs.clone();
+        let local_outputs = WriteOutputs::default();
+        let write_outputs = outputs.as_ref().unwrap_or(&local_outputs);
+        let mut input_outputs = HashSet::new();
+        if !self.dry_run {
+            for (command, _) in &entries {
+                if let Command::Substitution { flags, .. } = command
+                    && let Some(filename) = flags.write_filename.as_deref()
+                    && write_outputs.prepare(filename, input_identity)?
+                {
+                    input_outputs.insert(filename);
+                }
+            }
+        }
 
         let mut lines = std::iter::from_fn(|| read_source_line(&mut reader, byte_mode)).peekable();
         let mut reported_filename = false;
@@ -806,6 +853,22 @@ impl StreamProcessor {
                                     terminated: pattern_terminated,
                                 },
                                 &pattern_origins,
+                            )?;
+                        }
+                        if matched
+                            && !self.dry_run
+                            && let Some(filename) = flags.write_filename.as_deref()
+                        {
+                            if input_outputs.contains(filename) {
+                                anyhow::bail!("Script output refers to an input file: {filename}");
+                            }
+                            write_outputs.write(
+                                filename,
+                                Record {
+                                    text: &processed_line,
+                                    terminated: pattern_terminated,
+                                },
+                                byte_mode,
                             )?;
                         }
                     }
@@ -1205,6 +1268,7 @@ impl StreamProcessor {
             .inner
             .flush()
             .with_context(|| "Failed to flush writer")?;
+        local_outputs.flush()?;
         self.preserve_filename_only_input = self.no_default_output
             && reported_filename
             && unchanged_cycles

@@ -213,6 +213,16 @@ impl<'a> CommandAddress<'a> {
 }
 
 impl Command {
+    pub(crate) fn output_filename(&self) -> Option<&str> {
+        match self {
+            Self::WriteFile { filename, .. } | Self::WriteFirstLine { filename, .. } => {
+                Some(filename)
+            }
+            Self::Substitution { flags, .. } => flags.write_filename.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn address(&self) -> CommandAddress<'_> {
         use CommandAddress::{Any, Range, Single};
         let pair = match self {
@@ -280,6 +290,10 @@ pub struct SubstitutionFlags {
 
     /// N selects the Nth occurrence and Ng starts there. Default mode also accepts 0.
     pub nth: Option<usize>,
+
+    /// w - write the pattern space after each successful substitution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_filename: Option<String>,
 }
 
 /// Execution identity carried by clones of a parsed regex address.
@@ -453,6 +467,7 @@ mod tests {
             case_insensitive: true,
             multiline: false,
             nth: Some(3),
+            write_filename: None,
         };
         assert!(flags.global);
         assert!(!flags.print);

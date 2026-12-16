@@ -428,9 +428,10 @@ fn parse_commands<'a>(
                 input = rest;
                 continue;
             }
-            if comma.is_some() && matches!(ch, 'r' | 'R' | 'w' | 'W') {
-                // GNU treats semicolons and braces in these filenames as data.
-                let end = args_start + args.find('\n').unwrap_or(args.len());
+            if matches!(ch, 'w' | 'W') || comma.is_some() && matches!(ch, 'r' | 'R') {
+                // GNU reads the filename to LF or the end of the source.
+                let operand = &source[args_start..];
+                let end = args_start + operand.find('\n').unwrap_or(operand.len());
                 commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
                 input = &input[end..];
                 continue;
@@ -442,7 +443,7 @@ fn parse_commands<'a>(
                 input = &args[source_args.len() - rest.len()..];
                 continue;
             }
-            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
+            let has_literal_braces = matches!(ch, 'r' | 'R' | ':' | 'b' | 't' | 'T');
             // A trailing backslash in a label or filename cannot escape
             // the synthetic LF and absorb the next source's command.
             let trailing_end = if has_literal_braces {
@@ -454,7 +455,14 @@ fn parse_commands<'a>(
                 's' => {
                     let source_args = &source[args_start..];
                     let (_, _, field_tail) = substitution::substitution_fields(source_args, sed)?;
-                    let tail = &args[source_args.len() - field_tail.len()..];
+                    let tail_start = source.len() - field_tail.len();
+                    if substitution::write_flag_offset(field_tail).is_some() {
+                        let end = tail_start + field_tail.find('\n').unwrap_or(field_tail.len());
+                        commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
+                        input = &input[end..];
+                        continue;
+                    }
+                    let tail = &input[tail_start..];
                     substitution::check_substitution_tail(
                         tail,
                         depth,
@@ -552,8 +560,8 @@ fn parse_command_at(
     {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
-    // A substitution delimiter may be whitespace, including at the end of the command.
-    let cmd = if matches!(char_at_pos, 's' | 'l') {
+    // Whitespace can be a substitution delimiter or part of a write filename.
+    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W') {
         cmd
     } else {
         cmd.trim_end()

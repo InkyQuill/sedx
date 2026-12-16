@@ -500,6 +500,117 @@ impl WriteOutputs {
         Ok(())
     }
 
+    /// Returns true for an output that aliases an input and must stay untouched.
+    pub(super) fn prepare(
+        &self,
+        filename: &str,
+        current_input: Option<path_policy::FileIdentity>,
+    ) -> Result<bool> {
+        let path = Path::new(filename);
+        let output_context = || ScriptOutputContext::new("prepare", path);
+        if !self.input_locations.is_empty()
+            && path_policy::file_location(path)
+                .with_context(output_context)?
+                .is_some_and(|location| self.input_locations.contains(&location))
+        {
+            return Ok(true);
+        }
+        let is_input =
+            |identity| current_input == Some(identity) || self.inputs.contains(&identity);
+        let mut outputs = self.outputs.lock().expect("script outputs lock");
+        let open_order = outputs.len();
+        match outputs.entry(filename.to_owned()) {
+            Entry::Occupied(entry) => {
+                return Ok(entry.get().identity.is_some_and(is_input));
+            }
+            Entry::Vacant(entry) => {
+                let deferred = self.staged.as_ref();
+                let file = if deferred.is_some() {
+                    (|| -> Result<Option<File>> {
+                        if path_policy::validate_operand(path)?.is_some() {
+                            Ok(Some(path_policy::open_untruncated_output(path, false)?))
+                        } else {
+                            Ok(None)
+                        }
+                    })()
+                    .with_context(output_context)?
+                } else {
+                    Some(
+                        path_policy::open_untruncated_output(path, true)
+                            .with_context(output_context)?,
+                    )
+                };
+                let identity = file
+                    .as_ref()
+                    .map(path_policy::FileIdentity::of)
+                    .transpose()
+                    .with_context(output_context)?;
+                if identity.is_some_and(is_input) {
+                    return Ok(true);
+                }
+                let (file, staged_position) = if let Some(staged) = deferred {
+                    let (file, index) = staged
+                        .lock()
+                        .expect("staged outputs lock")
+                        .open(path, file.as_ref().zip(identity))
+                        .with_context(output_context)?;
+                    (file, Some((index, 0)))
+                } else {
+                    let file = file.expect("opened script output");
+                    path_policy::truncate_output(&file, path).with_context(output_context)?;
+                    (file, None)
+                };
+                entry.insert(WriteOutput {
+                    identity,
+                    open_order,
+                    staged_position,
+                    #[cfg(unix)]
+                    writer: SideWriter::new(file).with_context(output_context)?,
+                    #[cfg(not(unix))]
+                    writer: SideWriter::with_capacity(4096, file),
+                    pending_lf: false,
+                });
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn write(
+        &self,
+        filename: &str,
+        record: Record<&str>,
+        byte_mode: bool,
+    ) -> Result<()> {
+        let bytes;
+        let text = if byte_mode {
+            bytes = sed_regex::bytes(record.text);
+            &bytes
+        } else {
+            record.text.as_bytes()
+        };
+        let mut outputs = self.outputs.lock().expect("script outputs lock");
+        let output = outputs.get_mut(filename).expect("prepared script output");
+        if let Some((index, position)) = &mut output.staged_position {
+            *position +=
+                text.len() as u64 + u64::from(output.pending_lf) + u64::from(record.terminated);
+            self.staged
+                .as_ref()
+                .expect("staged output")
+                .lock()
+                .expect("staged outputs lock")
+                .reserve_through(*index, *position)?;
+        }
+        write_record(
+            &mut output.writer,
+            &mut output.pending_lf,
+            Record {
+                text,
+                terminated: record.terminated,
+            },
+        )
+        .with_context(|| ScriptOutputContext::new("write to", Path::new(filename)))
+    }
+
     fn staged_reader(&self, path: &Path) -> Result<Option<File>> {
         match &self.staged {
             Some(staged) => staged.lock().expect("staged outputs lock").reader(path),
@@ -509,24 +620,14 @@ impl WriteOutputs {
 
     pub(crate) fn flush(&self) -> Result<()> {
         let mut outputs = self.outputs.lock().expect("script outputs lock");
-        if let Some(staged) = &self.staged {
-            // GNU sed closes the latest opened output first. Aliases can share an inode.
-            for path in staged.lock().expect("staged outputs lock").names().rev() {
-                let name = path.to_str().expect("UTF-8 script output");
-                outputs
-                    .get_mut(name)
-                    .expect("prepared script output")
-                    .writer
-                    .flush()
-                    .with_context(|| format!("Cannot finish script output {}", path.display()))?;
-            }
-        } else {
-            for (name, output) in outputs.iter_mut() {
-                output
-                    .writer
-                    .flush()
-                    .with_context(|| ScriptOutputContext::new("finish", Path::new(name)))?;
-            }
+        // GNU sed closes the latest opened output first. Aliases can share an inode.
+        let mut ordered: Vec<_> = outputs.iter_mut().collect();
+        ordered.sort_unstable_by_key(|(_, output)| std::cmp::Reverse(output.open_order));
+        for (name, output) in ordered {
+            output
+                .writer
+                .flush()
+                .with_context(|| ScriptOutputContext::new("finish", Path::new(name)))?;
         }
         Ok(())
     }
@@ -534,6 +635,7 @@ impl WriteOutputs {
 
 struct WriteOutput {
     identity: Option<path_policy::FileIdentity>,
+    open_order: usize,
     staged_position: Option<(usize, u64)>,
     #[cfg(unix)]
     writer: SideWriter,
@@ -857,11 +959,6 @@ impl FileProcessor {
         let mut input_outputs = HashSet::new();
         let mut readers = HashMap::new();
         {
-            let mut outputs = self
-                .write_outputs
-                .outputs
-                .lock()
-                .expect("script outputs lock");
             let mut read_sources = self
                 .write_outputs
                 .read_sources
@@ -898,85 +995,14 @@ impl FileProcessor {
                 if self.dry_run {
                     continue;
                 }
-                if let Command::WriteFile { filename, .. }
-                | Command::WriteFirstLine { filename, .. } = cmd
-                {
-                    let path = Path::new(filename);
-                    let output_context = || ScriptOutputContext::new("prepare", path);
-                    if !self.write_outputs.input_locations.is_empty()
-                        && path_policy::file_location(path)
-                            .with_context(output_context)?
-                            .is_some_and(|location| {
-                                self.write_outputs.input_locations.contains(&location)
-                            })
-                    {
-                        input_outputs.insert(filename.as_str());
-                        continue;
-                    }
+                if let Some(filename) = cmd.output_filename() {
                     if current_input.is_none()
                         && let Some((_, file)) = input
                     {
                         current_input = Some(path_policy::FileIdentity::of(file)?);
                     }
-                    let is_input = |identity| {
-                        current_input == Some(identity)
-                            || self.write_outputs.inputs.contains(&identity)
-                    };
-                    match outputs.entry(filename.clone()) {
-                        Entry::Occupied(entry) => {
-                            if entry.get().identity.is_some_and(is_input) {
-                                input_outputs.insert(filename.as_str());
-                            }
-                        }
-                        Entry::Vacant(entry) => {
-                            let deferred = self.write_outputs.staged.as_ref();
-                            let file = if deferred.is_some() {
-                                (|| -> Result<Option<File>> {
-                                    if path_policy::validate_operand(path)?.is_some() {
-                                        Ok(Some(path_policy::open_untruncated_output(path, false)?))
-                                    } else {
-                                        Ok(None)
-                                    }
-                                })()
-                                .with_context(output_context)?
-                            } else {
-                                Some(
-                                    path_policy::open_untruncated_output(path, true)
-                                        .with_context(output_context)?,
-                                )
-                            };
-                            let identity = file
-                                .as_ref()
-                                .map(path_policy::FileIdentity::of)
-                                .transpose()
-                                .with_context(output_context)?;
-                            if identity.is_some_and(is_input) {
-                                input_outputs.insert(filename.as_str());
-                                continue;
-                            }
-                            let (file, staged_position) = if let Some(staged) = deferred {
-                                let (file, index) = staged
-                                    .lock()
-                                    .expect("staged outputs lock")
-                                    .open(path, file.as_ref().zip(identity))
-                                    .with_context(output_context)?;
-                                (file, Some((index, 0)))
-                            } else {
-                                let file = file.expect("opened script output");
-                                path_policy::truncate_output(&file, path)
-                                    .with_context(output_context)?;
-                                (file, None)
-                            };
-                            entry.insert(WriteOutput {
-                                identity,
-                                staged_position,
-                                #[cfg(unix)]
-                                writer: SideWriter::new(file).with_context(output_context)?,
-                                #[cfg(not(unix))]
-                                writer: SideWriter::with_capacity(4096, file),
-                                pending_lf: false,
-                            });
-                        }
+                    if self.write_outputs.prepare(filename, current_input)? {
+                        input_outputs.insert(filename);
                     }
                 }
             }
@@ -1074,18 +1100,13 @@ impl FileProcessor {
                         }
                         CycleResult::Continue
                     }
-                    Command::WriteFile { filename, .. }
-                    | Command::WriteFirstLine { filename, .. }
-                        if input_outputs.contains(filename.as_str()) =>
-                    {
-                        anyhow::bail!("Script output refers to an input file: {filename}");
-                    }
                     _ => self.apply_command_to_cycle(
                         cmd,
                         &mut state,
                         &mut ranges,
                         selection,
                         &mut output_kinds,
+                        &input_outputs,
                     )?,
                 };
 
@@ -1373,6 +1394,7 @@ impl FileProcessor {
         ranges: &mut CommandRanges,
         selection: RangeMatch,
         output_kinds: &mut Vec<CycleOutput>,
+        input_outputs: &HashSet<&str>,
     ) -> Result<CycleResult> {
         match cmd {
             Command::Next { .. } => self.apply_next_cycle(state, ranges, output_kinds),
@@ -1395,7 +1417,20 @@ impl FileProcessor {
                 replacement,
                 flags,
                 ..
-            } => self.apply_substitution_cycle(state, pattern, replacement, flags, output_kinds),
+            } => {
+                let blocked_output = flags
+                    .write_filename
+                    .as_deref()
+                    .filter(|name| input_outputs.contains(name));
+                self.apply_substitution_cycle(
+                    state,
+                    pattern,
+                    replacement,
+                    flags,
+                    output_kinds,
+                    blocked_output,
+                )
+            }
             Command::Transliterate { table, .. } => {
                 self.sub_engine.transliterate(
                     &mut state.pattern_space,
@@ -1489,6 +1524,9 @@ impl FileProcessor {
                 if self.dry_run {
                     return Ok(CycleResult::Continue);
                 }
+                if input_outputs.contains(filename.as_str()) {
+                    anyhow::bail!("Script output refers to an input file: {filename}");
+                }
                 let pattern = Record {
                     text: state.pattern_space.as_str(),
                     terminated: state.pattern_terminated,
@@ -1498,40 +1536,8 @@ impl FileProcessor {
                 } else {
                     pattern
                 };
-                let bytes;
-                let text = if self.sub_engine.byte_mode() {
-                    bytes = sed_regex::bytes(record.text);
-                    &bytes
-                } else {
-                    record.text.as_bytes()
-                };
-                let mut outputs = self
-                    .write_outputs
-                    .outputs
-                    .lock()
-                    .expect("script outputs lock");
-                let output = outputs.get_mut(filename).expect("prepared script output");
-                if let Some((index, position)) = &mut output.staged_position {
-                    *position += text.len() as u64
-                        + u64::from(output.pending_lf)
-                        + u64::from(record.terminated);
-                    self.write_outputs
-                        .staged
-                        .as_ref()
-                        .expect("staged output")
-                        .lock()
-                        .expect("staged outputs lock")
-                        .reserve_through(*index, *position)?;
-                }
-                write_record(
-                    &mut output.writer,
-                    &mut output.pending_lf,
-                    Record {
-                        text,
-                        terminated: record.terminated,
-                    },
-                )
-                .with_context(|| ScriptOutputContext::new("write to", Path::new(filename)))?;
+                self.write_outputs
+                    .write(filename, record, self.sub_engine.byte_mode())?;
                 Ok(CycleResult::Continue)
             }
             Command::ReadFile { filename, range } => {
@@ -1717,6 +1723,7 @@ impl FileProcessor {
         replacement: &str,
         flags: &SubstitutionFlags,
         output_kinds: &mut Vec<CycleOutput>,
+        blocked_output: Option<&str>,
     ) -> Result<CycleResult> {
         let (result, matched) = self.sub_engine.apply_with_origins(
             &state.pattern_space,
@@ -1732,6 +1739,21 @@ impl FileProcessor {
             if flags.print {
                 output_kinds.push(CycleOutput::Print(state.pattern_terminated));
                 state.emit_pattern(false);
+            }
+            if !self.dry_run
+                && let Some(filename) = &flags.write_filename
+            {
+                if let Some(filename) = blocked_output {
+                    anyhow::bail!("Script output refers to an input file: {filename}");
+                }
+                self.write_outputs.write(
+                    filename,
+                    Record {
+                        text: &state.pattern_space,
+                        terminated: state.pattern_terminated,
+                    },
+                    self.sub_engine.byte_mode(),
+                )?;
             }
         }
         Ok(CycleResult::Continue)

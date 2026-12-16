@@ -39,7 +39,9 @@ Older SedX releases could treat bare BRE punctuation as operators. Update affect
 
 ## Compatibility limits
 
-SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), the substitution `w` flag (`s/pattern/replacement/w file`), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+
+Use `s/pattern/replacement/w file` to also write the result of each successful substitution to a separate file. Put the next command on a new script line.
 
 Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and in both file processing modes, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
 

@@ -358,9 +358,8 @@ fn contains_explicit_print(commands: &[Command]) -> bool {
 #[allow(dead_code, reason = "used by the CLI build of this module")]
 pub(crate) fn contains_external_write(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
-        Command::WriteFile { .. } | Command::WriteFirstLine { .. } => true,
         Command::Group { commands, .. } => contains_external_write(commands),
-        _ => false,
+        command => command.output_filename().is_some(),
     })
 }
 

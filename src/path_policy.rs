@@ -118,7 +118,7 @@ pub(crate) fn validate_script(commands: &[crate::command::Command]) -> Result<()
             Command::ReadFile { filename, .. } => {
                 validate_operand(Path::new(filename))?;
             }
-            Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+            command if let Some(filename) = command.output_filename() => {
                 let path = Path::new(filename);
                 validate_operand(path)
                     .with_context(|| ScriptOutputContext::new("prepare", path))?;

@@ -21,6 +21,7 @@ trap 'rm -rf -- "$SCRATCH"' EXIT
 mkdir -p "$SCRATCH/bin" "$SCRATCH/home"
 ln -s "$ROOT/tests/tools/gnu_sed_compat.py" "$SCRATCH/bin/sed"
 cargo build --locked --manifest-path "$ROOT/Cargo.toml"
+SEDX_BIN="$(cd -- "${CARGO_TARGET_DIR:-$ROOT/target}" && pwd -P)/debug/sedx"
 
 run_misc() {
     local -r label="$1"
@@ -30,7 +31,7 @@ run_misc() {
         LC_ALL=C \
         LANGUAGE= \
         PATH="$path" \
-        SEDX="$ROOT/target/debug/sedx" \
+        SEDX="$SEDX_BIN" \
         SEDX_HOME="$SCRATCH/home" \
         srcdir="$GNU_SED_SRC" \
         perl -w -I"$GNU_SED_SRC/testsuite" \
