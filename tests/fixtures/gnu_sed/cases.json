@@ -2051,5 +2051,158 @@
     "gnu_script": "1{\ni\\\nM\na\\\nW\n}",
     "gnu": {"status": 0, "stdout": "M\naa\nW\nbb\n", "stderr": ""},
     "file": "M\naa\nW\nbb\n"
+  },
+  {
+    "id": "flow-range-bare-b-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\nend\nx",
+    "gnu_script": "/start/,/end/b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nstart\nx\nend\nX", "stderr": ""},
+    "file": "X\nstart\nx\nend\nX"
+  },
+  {
+    "id": "flow-range-bare-b-ere",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "x\nstart\nx\nend\nx",
+    "gnu_script": "/start/,/end/b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nstart\nx\nend\nX", "stderr": ""},
+    "file": "X\nstart\nx\nend\nX"
+  },
+  {
+    "id": "flow-range-labeled-b-adjacent-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\nend\nstart\nend\nx",
+    "gnu_script": "/start/,/end/b keep;s/x/X/;:keep",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nstart\nx\nend\nstart\nend\nX", "stderr": ""},
+    "file": "X\nstart\nx\nend\nstart\nend\nX"
+  },
+  {
+    "id": "flow-range-conditional-t-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\ny\nend\nx",
+    "gnu_script": "s/x/z/;/start/,/end/t keep;s/./!/;:keep",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "!\n!tart\nz\n!\n!nd\n!", "stderr": ""},
+    "file": "!\n!tart\nz\n!\n!nd\n!"
+  },
+  {
+    "id": "flow-range-conditional-T-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\ny\nend\nx",
+    "gnu_script": "s/x/z/;/start/,/end/T keep;s/./!/;:keep",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "!\nstart\n!\ny\nend\n!", "stderr": ""},
+    "file": "!\nstart\n!\ny\nend\n!"
+  },
+  {
+    "id": "flow-range-conditional-T-ere",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "x\nstart\nx\ny\nend\nx",
+    "gnu_script": "s/x/z/;/start/,/end/T keep;s/./!/;:keep",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "!\nstart\n!\ny\nend\n!", "stderr": ""},
+    "file": "!\nstart\n!\ny\nend\n!"
+  },
+  {
+    "id": "flow-range-missing-start-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nend\nx",
+    "gnu_script": "/start/,/end/b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nend\nX", "stderr": ""},
+    "file": "X\nend\nX"
+  },
+  {
+    "id": "flow-range-missing-end-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx",
+    "gnu_script": "/start/,/end/b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nstart\nx", "stderr": ""},
+    "file": "X\nstart\nx"
+  },
+  {
+    "id": "flow-range-same-boundaries-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nmark\nx\nmark\nx",
+    "gnu_script": "/mark/,/mark/b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "X\nmark\nx\nmark\nX", "stderr": ""},
+    "file": "X\nmark\nx\nmark\nX"
+  },
+  {
+    "id": "flow-range-negated-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\nend\nx",
+    "gnu_script": "/start/,/end/!b;s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "x\nstart\nX\nend\nx", "stderr": ""},
+    "file": "x\nstart\nX\nend\nx"
+  },
+  {
+    "id": "flow-range-skipped-open-and-close-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "start skip\nx\nstart\nx\nend skip\nx\nend\nx",
+    "gnu_script": "/skip/b;/start/,/end/s/x/X/",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "start skip\nx\nstart\nX\nend skip\nX\nend\nx", "stderr": ""},
+    "file": "start skip\nx\nstart\nX\nend skip\nX\nend\nx"
+  },
+  {
+    "id": "flow-range-same-line-reentry-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "mark\nx\nmark\nx",
+    "gnu_script": ":again;/mark/,/MARK/b change;s/x/X/;b;:change;s/mark/MARK/;t again",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "MARK\nX\nMARK\nX", "stderr": ""},
+    "file": "MARK\nX\nMARK\nX"
+  },
+  {
+    "id": "flow-range-same-line-reentry-ere",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "mark\nx\nmark\nx",
+    "gnu_script": ":again;/mark/,/MARK/b change;s/x/X/;b;:change;s/mark/MARK/;t again",
+    "streaming_fallback": true,
+    "gnu": {"status": 0, "stdout": "MARK\nX\nMARK\nX", "stderr": ""},
+    "file": "MARK\nX\nMARK\nX"
+  },
+  {
+    "id": "flow-range-streaming-control-bre",
+    "source": "e1c7f845-a423-4208-9d38-b7371807ee54",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "x\nstart\nx\nend\nx",
+    "gnu_script": "/start/,/end/s/x/X/",
+    "gnu": {"status": 0, "stdout": "x\nstart\nX\nend\nx", "stderr": ""},
+    "file": "x\nstart\nX\nend\nx"
   }
 ]
