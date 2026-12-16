@@ -94,17 +94,27 @@ fn standalone_and_substitution_writes_share_the_exact_filename() {
     // GNU sed 4.10 preserves the suffix on all three forms of write.
     for dialect in ["-B", "-E"] {
         for command in ["w", "W"] {
-            for suffix in ["", " ", "\t"] {
-                for mode in [None, Some("--streaming"), Some("--no-streaming")] {
+            for suffix in ["", " ", "\t", ";p", "}", "\\", "\r", "#p"] {
+                for (mode, jobs) in [
+                    (None, false),
+                    (Some("--streaming"), false),
+                    (Some("--no-streaming"), false),
+                    (Some("--streaming"), true),
+                    (Some("--no-streaming"), true),
+                ] {
                     let dir = TempDir::new().unwrap();
                     let name = format!("side{suffix}");
                     let neighbor = write_file(dir.path(), "side", "old\n");
-                    let script = format!("{command}\t {name}\ns/a/b/w {name}");
+                    let script = format!("{{\n{command}\t {name}\ns/a/b/w {name}\n}}");
                     let mut cmd = sedx_isolated(dir.path());
                     cmd.current_dir(dir.path()).args([dialect, "-e", &script]);
                     if let Some(mode) = mode {
                         let input = write_file(dir.path(), "input", "a\n");
                         cmd.args([mode, "--force", "--no-backup"]).arg(&input);
+                        if jobs {
+                            let control = write_file(dir.path(), "control", "");
+                            cmd.arg("--jobs=2").arg(control);
+                        }
                         cmd.assert().success().stderr("");
                         assert_eq!(read_file(&input), "b\n");
                     } else {

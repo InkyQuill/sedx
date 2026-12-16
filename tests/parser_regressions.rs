@@ -372,7 +372,7 @@ fn file_commands_preserve_braces_in_filenames() {
             ("{R {source;two}.txt};:done", "foo\nextra\n"),
             ("w {one;two}.txt", "foo\n"),
             ("w {written}.txt", "foo\n"),
-            ("W {first}.txt;:done", "foo\n"),
+            ("W {first}.txt\n:done", "foo\n"),
         ] {
             let mut sedx = common::sedx_isolated(home.path());
             sedx.current_dir(home.path()).args(mode).arg(script);

@@ -428,9 +428,10 @@ fn parse_commands<'a>(
                 input = rest;
                 continue;
             }
-            if comma.is_some() && matches!(ch, 'r' | 'R' | 'w' | 'W') {
-                // GNU treats semicolons and braces in these filenames as data.
-                let end = args_start + args.find('\n').unwrap_or(args.len());
+            if matches!(ch, 'w' | 'W') || comma.is_some() && matches!(ch, 'r' | 'R') {
+                // GNU reads the filename to LF or the end of the source.
+                let operand = &source[args_start..];
+                let end = args_start + operand.find('\n').unwrap_or(operand.len());
                 commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
                 input = &input[end..];
                 continue;
@@ -442,7 +443,7 @@ fn parse_commands<'a>(
                 input = &args[source_args.len() - rest.len()..];
                 continue;
             }
-            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
+            let has_literal_braces = matches!(ch, 'r' | 'R' | ':' | 'b' | 't' | 'T');
             // A trailing backslash in a label or filename cannot escape
             // the synthetic LF and absorb the next source's command.
             let trailing_end = if has_literal_braces {
@@ -494,15 +495,7 @@ fn parse_commands<'a>(
                 && rest.starts_with('\n')
                 && !parser.is_some_and(|p| p.script_boundaries_from_tail.contains(&rest.len()));
             let command_end = end + usize::from(has_substitution_crlf);
-            let command = &input[..command_end];
-            // Standalone writes also support inline separators. Whitespace
-            // before those separators belongs to the surrounding script.
-            let command = if matches!(ch, 'w' | 'W') && rest.starts_with([';', '}']) {
-                command.trim_end()
-            } else {
-                command
-            };
-            commands.push(parse_command_at(command, pos, ch, parser)?);
+            commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
             input = rest;
         }
     }
