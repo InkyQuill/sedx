@@ -15,6 +15,7 @@ pub use errors::format_parse_error;
 pub struct Parser {
     regex_flavor: RegexFlavor,
     script_file_end_from_tail: Option<usize>,
+    synthetic_lf_after_cr_from_tail: Vec<usize>,
 }
 
 impl Parser {
@@ -24,6 +25,7 @@ impl Parser {
         Self {
             regex_flavor,
             script_file_end_from_tail: None,
+            synthetic_lf_after_cr_from_tail: Vec::new(),
         }
     }
 
@@ -32,6 +34,20 @@ impl Parser {
         if file_len > 0 {
             self.script_file_end_from_tail = Some(expression.len() - file_len);
         }
+        self
+    }
+
+    #[allow(dead_code, reason = "used by CLI script-fragment parsing")]
+    pub(crate) fn with_synthetic_lf_after_cr(
+        mut self,
+        expression: &str,
+        mut offsets: Vec<usize>,
+    ) -> Self {
+        // Lookahead and nested groups parse suffixes of the same script.
+        for offset in &mut offsets {
+            *offset = expression.len() - *offset;
+        }
+        self.synthetic_lf_after_cr_from_tail = offsets;
         self
     }
 
@@ -327,8 +343,14 @@ fn parse_commands<'a>(
                 false
             });
             let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
-            commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
-            input = &input[end..];
+            let rest = &input[end..];
+            let has_substitution_crlf = ch == 's'
+                && input[..end].ends_with('\r')
+                && rest.starts_with('\n')
+                && !parser.is_some_and(|p| p.synthetic_lf_after_cr_from_tail.contains(&rest.len()));
+            let command_end = end + usize::from(has_substitution_crlf);
+            commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
+            input = rest;
         }
     }
 }

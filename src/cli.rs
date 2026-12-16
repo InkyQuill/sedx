@@ -378,10 +378,14 @@ pub enum ScheduleAction {
     Status,
 }
 
-fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> String {
+fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> (String, Vec<usize>) {
     let mut fragments = fragments.into_iter();
     let mut script = fragments.next().unwrap_or_default();
+    let mut synthetic_lf_after_cr = Vec::new();
     for fragment in fragments {
+        if script.ends_with('\r') {
+            synthetic_lf_after_cr.push(script.len());
+        }
         let trailing_slashes = script.bytes().rev().take_while(|&b| b == b'\\').count();
         script.push('\n');
         if trailing_slashes % 2 == 0 {
@@ -390,7 +394,7 @@ fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> String 
         }
         script.push_str(&fragment);
     }
-    script
+    (script, synthetic_lf_after_cr)
 }
 
 pub fn parse_args() -> Result<Args> {
@@ -416,7 +420,7 @@ pub fn parse_args() -> Result<Args> {
             // With -e or -f, the first positional argument is the first file.
             let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
             // Combine expressions from script file (-f), -e flags, and/or positional argument
-            let (expression, files, script_file_len) = if let Some(script_path) = &cli.script_file {
+            let (script, files, script_file_len) = if let Some(script_path) = &cli.script_file {
                 let script = std::fs::read_to_string(script_path)
                     .with_context(|| format!("Failed to read script file: {}", script_path))?;
                 if cli.expressions.is_empty()
@@ -446,8 +450,10 @@ pub fn parse_args() -> Result<Args> {
                 // No -e or -f flags, use positional expression
                 let expr = cli.expression
                     .context("Missing sed expression. Usage: sedx 's/old/new/g' file.txt or sedx -f script.sed file.txt")?;
-                (expr, cli.files.clone(), 0)
+                ((expr, Vec::new()), cli.files.clone(), 0)
             };
+
+            let (expression, synthetic_lf_after_cr) = script;
 
             // Note: Empty files vector means read from stdin (like sed)
 
@@ -479,6 +485,7 @@ pub fn parse_args() -> Result<Args> {
             Ok(Args::Execute {
                 expression,
                 script_file_len,
+                synthetic_lf_after_cr,
                 files,
                 dry_run: cli.dry_run,
                 interactive: cli.interactive,
@@ -512,6 +519,7 @@ pub enum Args {
     Execute {
         expression: String,
         script_file_len: usize,
+        synthetic_lf_after_cr: Vec<usize>,
         files: Vec<String>,
         dry_run: bool,
         interactive: bool,

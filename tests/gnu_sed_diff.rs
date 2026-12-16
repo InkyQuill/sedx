@@ -2936,3 +2936,107 @@ fn transliteration_preview_apply_and_rollback_preserve_source_bytes() {
         assert_eq!(fs::read(&file).unwrap(), input);
     }
 }
+
+#[test]
+fn substitution_distinguishes_bare_cr_from_crlf() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"11\n2\n3\n";
+    fs::write(dir.join("bare-cr.sed"), b"s/1/X/\r").unwrap();
+    fs::write(dir.join("crlf.sed"), b"s/1/X/\r\n").unwrap();
+
+    let first = Some(b"X1\n2\n3\n".as_slice());
+    let all = Some(b"XX\n2\n3\n".as_slice());
+    let cases: &[(&[&str], Option<&[u8]>)] = &[
+        (&["-e", "s/1/X/"], first),
+        (&["-e", "s/1/X/\n"], first),
+        (&["-e", "s/1/X/g \t"], all),
+        (&["-e", "s/1/X/\r\n"], first),
+        (&["-e", "s/1/X/g \t\r\n"], all),
+        (&["-e", "{s/1/X/\r\n};s/2/Y/"], Some(b"X1\nY\n3\n")),
+        (&["-e", "s/1/X/\r\n", "-e", "s/2/Y/"], Some(b"X1\nY\n3\n")),
+        (&["-f", "crlf.sed", "-e", "s/2/Y/"], Some(b"X1\nY\n3\n")),
+        (&["-e", "s/1/X\r/"], Some(b"X\r1\n2\n3\n")),
+        (&["-e", "s\r1\rX\r\n"], first),
+        (&["-e", "s/1/X/\r"], None),
+        (&["-e", "s/1/X/g\r"], None),
+        (&["-e", "s/1/X/\r \n"], None),
+        (&["-e", "s/1/X/\r\r\n"], None),
+        (&["-e", "{s/1/X/\r}"], None),
+        (&["-e", "s/1/X/;s/2/Y/\r"], None),
+        (&["-e", "s/1/X/\r", "-e", "s/2/Y/"], None),
+        (&["-f", "bare-cr.sed", "-e", "s/2/Y/"], None),
+    ];
+
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        for &(args, expected) in cases {
+            let code = if expected.is_some() { 0 } else { 1 };
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                let output = run(
+                    Command::new(program)
+                        .args(dialect.gnu_flag())
+                        .arg("--sandbox")
+                        .args(args),
+                    dir,
+                    "C",
+                    input,
+                )
+                .unwrap();
+                assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+                assert_eq!(output.stdout, expected.unwrap_or_default(), "{args:?}");
+                if expected.is_none() {
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains("unknown option to 's'")
+                    );
+                } else {
+                    assert!(output.stderr.is_empty(), "{output:?}");
+                }
+            }
+
+            for mode in MODES {
+                let mut command = common::sedx_isolated(&dir.join("state"));
+                command.arg(dialect.sedx_flag()).args(args);
+                let file = dir.join("input");
+                let stdin = if let Some(flag) = mode.flag() {
+                    fs::write(&file, input).unwrap();
+                    command.args([flag, "--force", "--no-backup", "--json", "input"]);
+                    b"".as_slice()
+                } else {
+                    input
+                };
+                let output = run(&mut command, dir, "C", stdin).unwrap();
+                let label = format!("{dialect:?} {mode:?} {args:?}");
+                assert_eq!(output.status.code(), Some(code), "{label}: {output:?}");
+                if expected.is_none() {
+                    assert!(output.stdout.is_empty(), "{label}");
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr)
+                            .contains(r"unknown substitution flag '\r'"),
+                        "{label}: {output:?}"
+                    );
+                } else {
+                    assert!(output.stderr.is_empty(), "{label}: {output:?}");
+                }
+                if mode.flag().is_some() {
+                    assert_eq!(
+                        fs::read(&file).unwrap(),
+                        expected.unwrap_or(input),
+                        "{label}"
+                    );
+                    if expected.is_some() {
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        assert_eq!(
+                            report["files"][0]["is_streaming"],
+                            matches!(mode, Mode::Streaming),
+                            "{label}"
+                        );
+                    }
+                    fs::remove_file(file).unwrap();
+                } else {
+                    assert_eq!(output.stdout, expected.unwrap_or_default(), "{label}");
+                }
+            }
+        }
+    }
+}
