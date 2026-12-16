@@ -814,6 +814,126 @@
     "file": "]\n[\n/\n3\nb\nX\n"
   },
   {
+    "id": "ere-literal-bracket-opening-substitute-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "s/[[/]/X/",
+    "gnu": {"status": 0, "stdout": "X\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nz\n"
+  },
+  {
+    "id": "ere-literal-bracket-opening-address-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "/[[/]/d",
+    "gnu": {"status": 0, "stdout": "z\n", "stderr": ""},
+    "file": "z\n"
+  },
+  {
+    "id": "ere-literal-bracket-opening-substitute-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "s#[[/]#X#",
+    "gnu": {"status": 0, "stdout": "X\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nz\n"
+  },
+  {
+    "id": "ere-literal-bracket-opening-address-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "\\#[[/]#d",
+    "gnu": {"status": 0, "stdout": "z\n", "stderr": ""},
+    "file": "z\n"
+  },
+  {
+    "id": "ere-literal-bracket-posix-range-substitute-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "s/[][/[:digit:]a-c]/X/g",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\n`\nX\nX\nX\nd\nXX\nz", "stderr": ""},
+    "file": "X\nX\nX\nX\n`\nX\nX\nX\nd\nXX\nz"
+  },
+  {
+    "id": "ere-literal-bracket-posix-range-address-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "/[][/[:digit:]a-c]/d",
+    "gnu": {"status": 0, "stdout": "`\nd\nz", "stderr": ""},
+    "file": "`\nd\nz"
+  },
+  {
+    "id": "ere-literal-bracket-posix-range-substitute-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "s#[][/[:digit:]a-c]#X#g",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\n`\nX\nX\nX\nd\nXX\nz", "stderr": ""},
+    "file": "X\nX\nX\nX\n`\nX\nX\nX\nd\nXX\nz"
+  },
+  {
+    "id": "ere-literal-bracket-posix-range-address-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "\\#[][/[:digit:]a-c]#d",
+    "gnu": {"status": 0, "stdout": "`\nd\nz", "stderr": ""},
+    "file": "`\nd\nz"
+  },
+  {
+    "id": "ere-literal-bracket-negated-posix-range-substitute-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "s/[^][/[:digit:]a-c]/X/g",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\nX\na\nb\nc\nX\n[/\nX", "stderr": ""},
+    "file": "]\n[\n/\n3\nX\na\nb\nc\nX\n[/\nX"
+  },
+  {
+    "id": "ere-literal-bracket-negated-posix-range-address-slash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "/[^][/[:digit:]a-c]/d",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\na\nb\nc\n[/\n", "stderr": ""},
+    "file": "]\n[\n/\n3\na\nb\nc\n[/\n"
+  },
+  {
+    "id": "ere-literal-bracket-negated-posix-range-substitute-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "s#[^][/[:digit:]a-c]#X#g",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\nX\na\nb\nc\nX\n[/\nX", "stderr": ""},
+    "file": "]\n[\n/\n3\nX\na\nb\nc\nX\n[/\nX"
+  },
+  {
+    "id": "ere-literal-bracket-negated-posix-range-address-hash",
+    "source": "40f819a0-6e7e-4bf8-9ac3-5012902fa946",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "]\n[\n/\n3\n`\na\nb\nc\nd\n[/\nz",
+    "gnu_script": "\\#[^][/[:digit:]a-c]#d",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\na\nb\nc\n[/\n", "stderr": ""},
+    "file": "]\n[\n/\n3\na\nb\nc\n[/\n"
+  },
+  {
     "id": "ere-parentheses",
     "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
     "locale": "C",

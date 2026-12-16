@@ -1941,6 +1941,10 @@ fn rejects_malformed_addresses_before_writing() {
         "1\u{b}p",
         "1\u{a0}p",
         "1,2q",
+        "/[[//d",
+        r"\#[[/#d",
+        "/[[/[:digit]/d",
+        r"\#[[/[:digit]#d",
     ] {
         let script = format!("s/1/X/;{address}");
         for dialect in [Dialect::Bre, Dialect::Ere] {
