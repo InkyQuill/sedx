@@ -597,26 +597,82 @@ fn assert_bre_substitution(scripts: [&str; 2], input: &str, expected: &str) {
     for script in scripts {
         common::sedx_isolated(&home)
             .env("LC_ALL", "C")
-            .args(["-B", script])
+            .args(["-B", "-e", script])
             .write_stdin(input)
             .assert()
             .success()
-            .stdout(expected.to_owned());
+            .stdout(expected.to_owned())
+            .stderr("");
 
         for mode in ["--no-streaming", "--streaming"] {
             let file = common::write_file(dir.path(), "input.txt", input);
             let result = common::sedx_isolated(&home)
                 .env("LC_ALL", "C")
-                .args(["-B", mode, "--json", "--force", "--no-backup", script])
+                .args(["-B", "-e", script, mode, "--json", "--force", "--no-backup"])
                 .arg(&file)
                 .assert()
-                .success();
+                .success()
+                .stderr("");
             let report: serde_json::Value =
                 serde_json::from_slice(&result.get_output().stdout).unwrap();
-            assert!(report["files"].is_array(), "{mode} {script}: {report}");
+            assert_eq!(
+                report["files"][0]["is_streaming"],
+                mode == "--streaming",
+                "{mode} {script}: {report}"
+            );
             assert_eq!(
                 std::fs::read(&file).unwrap(),
                 expected.as_bytes(),
+                "{mode} {script}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bre_literal_opening_bracket_preserves_class_syntax() {
+    assert_bre_substitution(["s#[[/]#X#", "s/[[/]/X/"], "[\n/\nz\n", "X\nX\nz\n");
+    let input = "]\n[\n/\n3\nb\nz\n";
+    assert_bre_substitution(
+        ["s#[][/[:digit:]a-c]#X#", "s/[][/[:digit:]a-c]/X/"],
+        input,
+        "X\nX\nX\nX\nX\nz\n",
+    );
+    assert_bre_substitution(
+        ["s#[^][/[:digit:]a-c]#X#", "s/[^][/[:digit:]a-c]/X/"],
+        input,
+        "]\n[\n/\n3\nb\nX\n",
+    );
+}
+
+#[test]
+fn bre_unclosed_class_with_literal_opening_bracket_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("sedx-home");
+    let input = "[\n/\nz\n";
+    for script in ["s#[[/#X#", "s/[[//X/"] {
+        common::sedx_isolated(&home)
+            .env("LC_ALL", "C")
+            .args(["-B", "-e", script])
+            .write_stdin(input)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("missing closing delimiter"));
+
+        for mode in ["--no-streaming", "--streaming"] {
+            let file = common::write_file(dir.path(), "input.txt", input);
+            common::sedx_isolated(&home)
+                .env("LC_ALL", "C")
+                .args(["-B", "-e", script, mode, "--json", "--force", "--no-backup"])
+                .arg(&file)
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains("missing closing delimiter"));
+            assert_eq!(
+                std::fs::read(file).unwrap(),
+                input.as_bytes(),
                 "{mode} {script}"
             );
         }

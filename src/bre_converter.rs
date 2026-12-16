@@ -82,20 +82,25 @@ pub(crate) fn bracket_len(input: &str) -> Option<usize> {
             // GNU sed reads backslashes as ordinary bracket members here.
             // Numeric and control escapes expand after field scanning.
             '[' => {
-                let terminator = match body.as_bytes().first() {
-                    Some(b':') => ":]",
-                    Some(b'.') => ".]",
-                    Some(b'=') => "=]",
-                    _ => continue,
-                };
-                if let Some(end) = body.find(terminator) {
-                    body = &body[end + 2..];
+                if let Some(width) = posix_element_tail_len(body) {
+                    body = &body[width..];
                 }
             }
             _ => (),
         }
     }
     None
+}
+
+// Length of a POSIX bracket element after its opening '['.
+pub(crate) fn posix_element_tail_len(tail: &str) -> Option<usize> {
+    let terminator = match tail.as_bytes().first()? {
+        b':' => ":]",
+        b'.' => ".]",
+        b'=' => "=]",
+        _ => return None,
+    };
+    tail.find(terminator).map(|end| end + terminator.len())
 }
 
 /// Convert sed-style backreferences in replacement string to Rust regex style

@@ -759,6 +759,66 @@
     "file": "ab\nX\n"
   },
   {
+    "id": "bre-literal-opening-bracket-hash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "s#[[/]#X#",
+    "gnu": {"status": 0, "stdout": "X\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nz\n"
+  },
+  {
+    "id": "bre-literal-opening-bracket-slash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "[\n/\nz\n",
+    "gnu_script": "s/[[/]/X/",
+    "gnu": {"status": 0, "stdout": "X\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nz\n"
+  },
+  {
+    "id": "bre-literal-brackets-posix-range-hash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "]\n[\n/\n3\nb\nz\n",
+    "gnu_script": "s#[][/[:digit:]a-c]#X#",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nz\n"
+  },
+  {
+    "id": "bre-literal-brackets-posix-range-slash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "]\n[\n/\n3\nb\nz\n",
+    "gnu_script": "s/[][/[:digit:]a-c]/X/",
+    "gnu": {"status": 0, "stdout": "X\nX\nX\nX\nX\nz\n", "stderr": ""},
+    "file": "X\nX\nX\nX\nX\nz\n"
+  },
+  {
+    "id": "bre-negated-literal-brackets-posix-range-hash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "]\n[\n/\n3\nb\nz\n",
+    "gnu_script": "s#[^][/[:digit:]a-c]#X#",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\nb\nX\n", "stderr": ""},
+    "file": "]\n[\n/\n3\nb\nX\n"
+  },
+  {
+    "id": "bre-negated-literal-brackets-posix-range-slash",
+    "source": "64e2a178-27bb-428a-a082-6bff1e01fc4a",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "]\n[\n/\n3\nb\nz\n",
+    "gnu_script": "s/[^][/[:digit:]a-c]/X/",
+    "gnu": {"status": 0, "stdout": "]\n[\n/\n3\nb\nX\n", "stderr": ""},
+    "file": "]\n[\n/\n3\nb\nX\n"
+  },
+  {
     "id": "ere-parentheses",
     "source": "1cbd6dc9-1381-4555-b71f-90f7b37ca488",
     "locale": "C",

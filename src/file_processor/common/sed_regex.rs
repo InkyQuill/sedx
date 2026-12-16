@@ -512,15 +512,34 @@ impl Backend {
         } else {
             crate::bre_converter::convert_bre_to_pcre(source)
         };
-        // A backslash inside a GNU bracket expression is a member of
-        // the class. Quote it for Rust, which otherwise escapes the next byte.
         let mut converted = String::new();
         let mut rest = pattern.as_str();
         while let Some(ch) = rest.chars().next() {
             if ch == '['
                 && let Some(width) = crate::bre_converter::bracket_len(rest)
             {
-                converted.push_str(&rest[..width].replace('\\', r"\\"));
+                converted.push('[');
+                let mut members = &rest[1..width];
+                while let Some(member) = members.chars().next() {
+                    members = &members[member.len_utf8()..];
+                    match member {
+                        // GNU treats a backslash as a member of the class.
+                        '\\' => converted.push_str(r"\\"),
+                        '[' if !extended => {
+                            if let Some(width) =
+                                crate::bre_converter::posix_element_tail_len(members)
+                            {
+                                converted.push('[');
+                                converted.push_str(&members[..width].replace('\\', r"\\"));
+                                members = &members[width..];
+                            } else {
+                                // Rust reads an unquoted '[' as a nested class.
+                                converted.push_str(r"\[");
+                            }
+                        }
+                        _ => converted.push(member),
+                    }
+                }
                 rest = &rest[width..];
                 continue;
             }
