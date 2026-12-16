@@ -54,7 +54,7 @@ fn main() -> Result<ExitCode> {
         Args::Execute {
             expression,
             script_file_len,
-            synthetic_lf_after_cr,
+            script_boundaries,
             files,
             dry_run,
             interactive,
@@ -69,7 +69,7 @@ fn main() -> Result<ExitCode> {
         } => {
             let parser = Parser::new(regex_flavor)
                 .with_script_file_prefix(&expression, script_file_len)
-                .with_synthetic_lf_after_cr(&expression, synthetic_lf_after_cr);
+                .with_script_boundaries(&expression, script_boundaries);
             if files.is_empty() {
                 execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {

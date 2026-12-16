@@ -2678,6 +2678,57 @@ fn text_continuations_match_gnu_sed() {
 }
 
 #[test]
+fn text_continuations_distinguish_source_boundaries_from_physical_newlines() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    for command in ['a', 'i', 'c'] {
+        for (slashes, boundary_text, physical_text, deletes_second) in [
+            (2, "", "", true),
+            (3, "\n2d", "\\\n2d", false),
+            (4, "\\", "\\", true),
+            (5, "\\\n2d", "\\\\\n2d", false),
+        ] {
+            for group in [false, true] {
+                let mut first = format!("1{command}{}", "\\".repeat(slashes));
+                let second = if group { "2d\n}" } else { "2d" };
+                if group {
+                    first.insert_str(0, "{\n");
+                }
+                let expected = |text| {
+                    let mut output = match command {
+                        'a' => format!("1\n{text}\n"),
+                        'i' => format!("{text}\n1\n"),
+                        _ => format!("{text}\n"),
+                    };
+                    if !deletes_second {
+                        output.push_str("2\n");
+                    }
+                    output
+                };
+                fs::write(dir.join("first.sed"), &first).unwrap();
+                for source in [
+                    ["-e", first.as_str(), "-e", second],
+                    ["-f", "first.sed", "-e", second],
+                ] {
+                    check_text_continuation(
+                        dir,
+                        &source,
+                        &expected(boundary_text),
+                        Some(boundary_text),
+                    );
+                }
+                check_text_sources(
+                    dir,
+                    &format!("{first}\n{second}"),
+                    &expected(physical_text),
+                    Some(physical_text),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn text_commands_distinguish_script_end_from_empty_line() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

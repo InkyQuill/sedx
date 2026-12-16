@@ -15,7 +15,7 @@ pub use errors::format_parse_error;
 pub struct Parser {
     regex_flavor: RegexFlavor,
     script_file_end_from_tail: Option<usize>,
-    synthetic_lf_after_cr_from_tail: Vec<usize>,
+    script_boundaries_from_tail: Vec<usize>,
 }
 
 impl Parser {
@@ -25,7 +25,7 @@ impl Parser {
         Self {
             regex_flavor,
             script_file_end_from_tail: None,
-            synthetic_lf_after_cr_from_tail: Vec::new(),
+            script_boundaries_from_tail: Vec::new(),
         }
     }
 
@@ -38,7 +38,7 @@ impl Parser {
     }
 
     #[allow(dead_code, reason = "used by CLI script-fragment parsing")]
-    pub(crate) fn with_synthetic_lf_after_cr(
+    pub(crate) fn with_script_boundaries(
         mut self,
         expression: &str,
         mut offsets: Vec<usize>,
@@ -47,7 +47,7 @@ impl Parser {
         for offset in &mut offsets {
             *offset = expression.len() - *offset;
         }
-        self.synthetic_lf_after_cr_from_tail = offsets;
+        self.script_boundaries_from_tail = offsets;
         self
     }
 
@@ -111,18 +111,55 @@ fn decode_command_text(text: &str) -> String {
     result
 }
 
-fn scan_command_text(text: &str, lead_len: usize) -> (String, &str) {
+fn scan_text_fragment(text: &str, lead_len: usize) -> (usize, bool) {
     let mut chars = text[lead_len..].char_indices();
     while let Some((pos, ch)) = chars.next() {
         let end = lead_len + pos;
         match ch {
-            '\n' => return (decode_command_text(&text[..end]), &text[end..]),
-            // GNU sed keeps the pending bytes verbatim at an escaped EOF.
-            '\\' if chars.next().is_none() => return (text[..end].to_owned(), ""),
+            '\n' => return (end, false),
+            '\\' if chars.next().is_none() => return (end, true),
             _ => {}
         }
     }
-    (decode_command_text(text), "")
+    (text.len(), false)
+}
+
+fn scan_command_text<'a>(
+    mut text: &'a str,
+    mut lead_len: usize,
+    boundaries: &[usize],
+) -> (String, &'a str) {
+    let mut pending = String::new();
+    let first = boundaries.partition_point(|&offset| offset > text.len());
+    let mut boundaries = boundaries[first..].iter().copied();
+    loop {
+        let boundary = boundaries.next();
+        let fragment_end = boundary.map_or(text.len(), |offset| text.len() - offset);
+        let (end, escaped_eof) = scan_text_fragment(&text[..fragment_end], lead_len);
+        if escaped_eof && boundary.is_some() {
+            // GNU sed drops the escape at source EOF, adds LF to the pending
+            // text, and resumes scanning at the next source's first byte.
+            pending.push_str(&text[..end]);
+            pending.push('\n');
+            text = &text[fragment_end + 1..];
+            lead_len = 0;
+        } else {
+            let rest = if escaped_eof { "" } else { &text[end..] };
+            if pending.is_empty() && !escaped_eof {
+                return (decode_command_text(&text[..end]), rest);
+            }
+            pending.push_str(&text[..end]);
+            // At final escaped EOF GNU sed emits the pending bytes verbatim.
+            return (
+                if escaped_eof {
+                    pending
+                } else {
+                    decode_command_text(&pending)
+                },
+                rest,
+            );
+        }
+    }
 }
 
 // The delimiter is structural only outside bracket expressions. Keep the
@@ -302,7 +339,9 @@ fn parse_commands<'a>(
                     Some(text) => (text, text.chars().next().map_or(0, char::len_utf8)),
                     None => (text_args, 0),
                 };
-                let (text_arg, rest) = scan_command_text(text, lead_len);
+                let boundaries =
+                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
+                let (text_arg, rest) = scan_command_text(text, lead_len, boundaries);
                 let command = match ch {
                     'c' => Command::Change {
                         text: text_arg,
@@ -369,7 +408,7 @@ fn parse_commands<'a>(
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
                 && rest.starts_with('\n')
-                && !parser.is_some_and(|p| p.synthetic_lf_after_cr_from_tail.contains(&rest.len()));
+                && !parser.is_some_and(|p| p.script_boundaries_from_tail.contains(&rest.len()));
             let command_end = end + usize::from(has_substitution_crlf);
             commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
             input = rest;

@@ -100,6 +100,8 @@ For `a`, `i` and `c`, begin the text after the command's backslash, on the same 
 
 When the script ends immediately after the command's introducing backslash, `a` and `i` emit no text and `c` removes the addressed lines. When a physical newline follows that backslash and the script ends there, the command emits one empty line.
 
+An unfinished text command can continue into the next script source when using multiple `-e` arguments or `-f` followed by `-e`. A backslash that escapes the end of a source contributes a newline to the pending text. Escape decoding runs after the text is complete, so a series of backslashes at that boundary can produce different bytes from the same series before a physical newline.
+
 In `r`, `R`, `w` and `W` filenames and branch labels, brace pairs and the semicolons they enclose are literal. For example, `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
 
 For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
