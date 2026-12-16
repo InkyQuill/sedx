@@ -95,13 +95,18 @@ Recommended only for files under version control.
 .TP
 \fB--backup-dir\fR=\fIDIR\fR
 Use custom directory for backups instead of \fI~/.sedx/backups/\fP.
-.SS Streaming Options
+.SS File Preparation Options
 .TP
 \fB--streaming\fR
 Enable streaming mode for large files (auto-detects at 100MB).
 .TP
 \fB--no-streaming\fR
 Disable auto-detection and force in-memory processing.
+.TP
+\fB--jobs\fR \fIN\fR
+Prepare independent files with up to N workers. N must be a positive integer.
+The default is sequential. A value of 1 enables the batch failure policy
+without starting worker threads. Resource limits can reduce concurrency.
 .SS Expression Options
 .TP
 \fB-e\fR \fIEXPR\fR, \fB--expression\fR=\fIEXPR\fR

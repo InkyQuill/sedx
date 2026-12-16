@@ -46,6 +46,18 @@ for confirmation once without holding an open descriptor per input.
   The filesystem can still report a quota, inode or space failure after a
   check.
 
+## Concurrent preparation
+
+When `--jobs` is eligible, all workers share the same scratch budget and
+the coordinator still retains an ordered report. Linux reserves 12
+additional descriptor slots for each additional worker. CPU availability
+also caps the worker count. SedX admits a window of files whose estimated
+working set fits within `processing.max_memory_mb`. The estimate charges
+2 MiB plus 16 times the input size per file. A file that exceeds this estimate
+is processed on its own. Actual memory depends on line lengths, replacement
+expansion and the processor. The scratch and metadata limits continue to
+apply across the whole batch.
+
 ## Verification and cleanup
 
 Reopening a prepared file checks its regular-file type, identity and content.
@@ -63,7 +75,7 @@ leave temporary directory entries behind.
 ## Linux checks
 
 ```sh
-cargo build --release --locked --bin sedx --example parallel_prepare
+cargo build --release --locked --bin sedx
 python3 scripts/check-parallel-prepare.py
 bwrap --ro-bind / / --size 1048576 --tmpfs /tmp --dev /dev --proc /proc \
   env TMPDIR=/tmp python3 scripts/check-parallel-prepare.py --low-space-only

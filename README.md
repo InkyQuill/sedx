@@ -51,6 +51,10 @@ sedx 's/foo/bar/' < sample.txt
 
 Use regular files for edits and for `r`, `R`, `w`, and `W`. SedX rejects symbolic links anywhere in these paths, including parent directories. Pass the real path explicitly if you intend to edit the target. See [file path rules](docs/SPECIFICATION.md#file-paths).
 
+Files are prepared sequentially by default. For independent substitutions,
+`--jobs N` permits preparation of up to N files at once with ordered
+preview, confirmation and apply. See [parallel file preparation](docs/SPECIFICATION.md#parallel-file-preparation).
+
 ## Documentation
 
 - [User guide](docs/USER_GUIDE.md) for editing, previewing, and recovering files.

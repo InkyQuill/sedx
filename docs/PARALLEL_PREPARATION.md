@@ -1,25 +1,123 @@
 # Parallel preparation of independent input files
 
-Parallel preparation is worth pursuing as an opt-in follow-up. On the priority
-workload of 100 source files of 1 MiB, four workers cut median time with a
-backup by 55% compared with the current streaming CLI. That clears the agreed
-20% threshold. For 1,000 files of 4 KiB, the best tested result with a backup
-cut only 16%. Keep the default sequential. Before shipping an explicit
-`--jobs`, confirm the gain on the default in-memory path and bound descriptor,
-memory and scratch-space use across the whole operation.
+The original streaming prototype cut median time with gzip backup by 55%
+on 100 source files of 1 MiB with four workers. On 1,000 files of 4 KiB
+the best backed-up result saved 16%. The production CLI keeps sequential
+preparation by default and exposes parallel preparation through `--jobs`.
 
-## Reproduce
-
-From the repository root on Linux, using Python 3.11+ and GNU sed 4.10:
+## Measure the production CLI
 
 ```sh
-cargo build --release --locked --bin sedx --example parallel_prepare
+cargo build --release --locked --bin sedx
 python3 scripts/check-parallel-prepare.py
-python3 scripts/bench-parallel-prepare.py --sets medium small mixed single --scratch target > target/dense.jsonl
-python3 scripts/bench-parallel-prepare.py --sets medium --density none rare --profile literal regex --modes preview apply --jobs 1 4 --scratch target > target/density.jsonl
-python3 scripts/bench-parallel-prepare.py --sets large --density rare --jobs 1 4 --scratch target > target/large.jsonl
-python3 scripts/bench-parallel-prepare.py --sets medium small mixed --in-memory-baseline --scratch target > target/in-memory.jsonl
+python3 scripts/bench-parallel-prepare.py --sets medium tree --processors auto streaming memory --scratch target
+python3 scripts/bench-parallel-prepare.py --sets medium --modes backup --processors auto --scratch target
+python3 scripts/bench-parallel-prepare.py --sets small --scratch target
+python3 scripts/bench-parallel-prepare.py --sets small mixed single --processors streaming auto memory --scratch /dev/shm
+python3 scripts/bench-parallel-prepare.py --sets medium --density none rare --profile literal regex --modes preview apply --jobs 1 4 --scratch /dev/shm
+python3 scripts/bench-parallel-prepare.py --sets large --density rare --processors streaming --scratch /dev/shm
 ```
+
+Each benchmark uses fresh inputs and compares the complete JSON digest to the
+sequential CLI. The backup runs use the configured default zstd format. The
+tree workload copies the Rust source files under `--tree` (default `src`).
+See [the specification](SPECIFICATION.md#parallel-file-preparation) for the CLI contract.
+
+## Production results with zstd
+
+Linux 7.3.8, Ryzen 9 9950X3D, 32 logical CPUs, Rust 1.100.1, Btrfs on
+NVMe and a descriptor limit of 1,048,576. The feature branch started from
+`ba1355e09e6c57a8f214fba188fec54c82ac2cb6`. The default configuration
+requests streaming for supported scripts. The tree workload copied 33
+Rust sources from this repository (about 634 KiB). It uses
+`s/pattern/search_pattern/g`, which replaces every occurrence of the plain
+text `pattern` on each line. For example, `let pattern = value;\n`
+becomes `let search_pattern = value;\n`. The tree check matched GNU sed's
+bytes and restored all originals using the published zstd backup.
+
+Median seconds [min–max], three runs per variant, with fresh inputs,
+rotating order and normal host activity, including concurrent verification runs.
+
+| Workload | Sequential | Jobs 1 | Jobs 2 | Jobs 4 | Jobs 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 × 1 MiB, default | 3.328 [2.575–4.447] | 2.860 [2.852–2.927] | 2.642 [2.244–2.840] | 1.970 [1.681–2.771] | 2.034 [1.989–2.354] |
+| 100 × 1 MiB, default, priority-only run | 2.560 [2.550–2.895] | 2.784 [2.674–3.180] | 2.688 [2.433–2.890] | 1.942 [1.813–2.063] | 3.716 [1.590–3.981] |
+| 100 × 1 MiB, streaming | 2.718 [2.654–3.082] | 2.530 [2.379–2.945] | 1.988 [1.908–2.518] | 1.677 [1.658–1.678] | 1.547 [1.535–2.710] |
+| 100 × 1 MiB, in memory | 2.550 [2.349–2.656] | 2.621 [2.242–3.087] | 1.958 [1.842–2.015] | 1.691 [1.513–1.980] | 1.815 [1.528–2.012] |
+| 1,000 × 4 KiB, streaming | 8.938 [8.323–9.338] | 8.932 [8.703–10.989] | 9.713 [4.590–10.095] | 8.559 [4.983–11.368] | 8.246 [7.179–8.701] |
+| Source tree, default | 0.251 [0.216–0.304] | 0.212 [0.208–0.230] | 0.201 [0.199–0.204] | 0.203 [0.187–0.213] | 0.195 [0.192–0.197] |
+| Source tree, streaming | 0.208 [0.207–0.214] | 0.212 [0.193–0.214] | 0.205 [0.199–0.286] | 0.184 [0.182–0.197] | 0.183 [0.176–0.188] |
+| Source tree, in memory | 0.274 [0.271–0.283] | 0.266 [0.230–0.289] | 0.255 [0.232–0.303] | 0.257 [0.233–0.287] | 0.253 [0.222–0.426] |
+
+Resources for the sequential CLI and four workers. RSS is the maximum
+reported by Linux `wait4`. Descriptor counts and allocated blocks are
+sampled every 50 ms. Block counts include open temporary files, retained
+scratch files and backup files. The thread count includes the coordinator.
+Sampling can miss brief activity.
+
+| Workload | CPU median (s) | RSS (MiB) | Open descriptors | Temporary and archive (MiB) | Sampled threads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 100 × 1 MiB, default | 1.815 → 1.762 | 19.6 → 19.6 | 9 → 24 | 307.64 → 307.64 | 1 → 5 |
+| 100 × 1 MiB, default, priority-only run | 1.661 → 1.822 | 20.9 → 20.9 | 9 → 24 | 307.64 → 307.64 | 1 → 5 |
+| 100 × 1 MiB, streaming | 1.705 → 1.770 | 19.6 → 19.6 | 9 → 21 | 307.64 → 307.64 | 1 → 5 |
+| 100 × 1 MiB, in memory | 1.558 → 1.676 | 19.6 → 41.6 | 8 → 8 | 307.64 → 307.64 | 1 → 5 |
+| 1,000 × 4 KiB, streaming | 0.558 → 0.661 | 20.2 → 20.2 | 8 → 20 | 16.60 → 16.60 | 1 → 5 |
+| Source tree, default | 0.036 → 0.040 | 19.8 → 19.8 | 7 → 7 | 1.34 → 1.34 | 1 → 1 |
+| Source tree, streaming | 0.033 → 0.036 | 19.8 → 19.8 | 7 → 7 | 1.34 → 1.33 | 1 → 1 |
+| Source tree, in memory | 0.035 → 0.039 | 19.8 → 19.8 | 8 → 7 | 1.34 → 1.34 | 1 → 1 |
+
+Four workers reduced the default-path median for the 100 MiB workload
+by 41% in the matrix and 24% in the priority-only run. Throughput rose from
+30 to 51 MiB/s and from 39 to 51 MiB/s, respectively. Four workers also
+saved 34% when forcing the in-memory processor. The native small-file
+backup results stayed below the 20% threshold at every tested worker count.
+The source tree operations were short and backed-up timings varied by
+processor and repeat.
+
+### Supplemental tmpfs measurements
+
+The supplemental matrix used Linux tmpfs to reduce the time spent syncing
+small backups on disk. It covered preview, application without a backup and
+application with zstd in all three processor selections for the dense
+inputs. These are median seconds [min–max].
+
+| Dense workload, default processor with zstd | Sequential | Jobs 1 | Jobs 2 | Jobs 4 | Jobs 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 1 MiB | 0.017 [0.017–0.018] | 0.018 [0.017–0.018] | 0.017 [0.017–0.018] | 0.018 [0.017–0.018] | 0.017 [0.017–0.018] |
+| 1,000 × 4 KiB | 0.236 [0.233–0.237] | 0.235 [0.233–0.237] | 0.229 [0.227–0.233] | 0.194 [0.191–0.195] | 0.175 [0.173–0.177] |
+| 32 mixed-size files | 1.167 [1.166–1.175] | 1.147 [1.138–1.166] | 1.155 [1.150–1.185] | 1.132 [1.131–1.173] | 1.134 [1.123–1.154] |
+
+The no-match and rare-match runs used streaming with no backup. The
+literal and BRE pattern profiles are described in the prototype section.
+
+| 100 × 1 MiB, streaming | Sequential | Jobs 1 | Jobs 4 |
+| --- | ---: | ---: | ---: |
+| No matches, literal, preview | 0.786 [0.782–0.788] | 0.780 [0.774–0.787] | 0.218 [0.215–0.219] |
+| No matches, literal, apply | 0.807 [0.792–0.833] | 0.810 [0.804–0.823] | 0.236 [0.234–0.238] |
+| No matches, regex, preview | 0.783 [0.782–0.795] | 0.819 [0.797–0.857] | 0.216 [0.215–0.220] |
+| No matches, regex, apply | 0.832 [0.822–0.841] | 0.820 [0.801–0.824] | 0.234 [0.224–0.235] |
+| Rare matches, literal, preview | 0.773 [0.773–0.774] | 0.788 [0.784–0.802] | 0.214 [0.212–0.220] |
+| Rare matches, literal, apply | 1.044 [1.013–1.071] | 1.007 [1.000–1.018] | 0.391 [0.389–0.393] |
+| Rare matches, regex, preview | 0.798 [0.796–0.817] | 0.815 [0.790–0.844] | 0.226 [0.218–0.233] |
+| Rare matches, regex, apply | 1.021 [1.014–1.024] | 1.023 [1.007–1.045] | 0.401 [0.398–0.405] |
+
+The 128 MiB inputs exceeded the per-window working-set estimate, so
+the streaming CLI prepared one file at a time for every requested worker
+count. The large tmpfs mode runs overlapped. Each mode used fresh inputs
+and rotated the starting variant across repeats. Sampled peaks during
+apply with zstd were nine descriptors and 2.02 GiB of scratch and archive
+blocks for both the sequential CLI and four requested workers.
+
+| 8 × 128 MiB, rare matches | Sequential | Jobs 1 | Jobs 2 | Jobs 4 | Jobs 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Preview | 8.252 [8.218–9.213] | 8.427 [8.239–8.860] | 8.363 [8.180–8.363] | 8.105 [8.056–8.173] | 8.215 [8.172–8.612] |
+| Apply | 10.642 [10.640–10.758] | 10.744 [10.640–11.071] | 10.734 [10.604–11.329] | 10.643 [10.616–10.904] | 10.714 [10.613–11.153] |
+| Backup | 12.263 [12.040–12.872] | 12.048 [11.920–12.210] | 12.408 [12.166–12.575] | 12.263 [12.246–12.412] | 12.290 [12.133–12.777] |
+
+The production measurements include 912 complete trials. All variants
+within each comparison produced identical JSON digests.
+
+## Prototype research
 
 Measured base was `ba9454b2a9cbce27c31aea5dd965dd0930490561` on Linux
 7.3.8, Ryzen 9 9950X3D (32 logical CPUs), Btrfs on NVMe, Rust 1.100.1,

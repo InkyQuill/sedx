@@ -226,6 +226,19 @@ pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileIdentity(u64, u64);
 
+#[cfg(unix)]
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn operand_identity(_path: &Path, metadata: &Metadata) -> Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(FileIdentity(metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn operand_identity(path: &Path, _metadata: &Metadata) -> Result<FileIdentity> {
+    FileIdentity::of(&open_input(path)?)
+}
+
 impl FileIdentity {
     #[cfg(windows)]
     pub(crate) fn volume(self) -> u64 {

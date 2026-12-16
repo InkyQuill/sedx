@@ -24,6 +24,7 @@ sedx config [--show|--log-path]
 | `-e EXPR`, `-f SCRIPT_FILE` | Adds an expression or reads a script file. Both options can be repeated and mixed. SedX executes their commands in argument order. |
 | `-B`, `-E` | Selects BRE or ERE syntax. They are mutually exclusive. |
 | `--streaming`, `--no-streaming` | Requests streaming for compatible expressions or forces in-memory processing. |
+| `--jobs N` | Prepares eligible files with up to N workers. Requires a positive integer. |
 | `--backup-dir DIR` | Selects a custom destination when creating a backup. |
 | `--no-backup --force` | Applies without saving a backup. Both flags are required. |
 
@@ -31,9 +32,37 @@ The default invocation with positional input files is apply. It computes a diff,
 
 Streaming uses a separate processor for supported scripts. Scripts with branching, file I/O, or other unsupported streaming operations use the in-memory processor. The automatic size threshold is `processing.max_memory_mb` in MiB. Treat this value as a selection threshold when sizing a workload.
 
+## Parallel file preparation
+
+File preparation is sequential by default. With `--jobs N`, eligible
+scripts contain only unaddressed substitutions with explicit, nonempty
+patterns. SedX checks the entire script and input list first. Stdin,
+addressed commands, reuse of a previous regular expression, file I/O and
+batches containing multiple names for one inode use the sequential path.
+Canonical duplicates still count once. The existing streaming selection
+rules apply to each file.
+
+`--jobs 1` prepares eligible files without starting worker threads and
+uses the same failure policy as other values of N. SedX can use fewer
+workers according to the number and size of remaining files, CPU
+availability and descriptor limits. Zero, negative numbers, fractions,
+missing values, and integers too large for the platform are CLI errors
+with exit status 2.
+
+File reports, explicit prints and writes follow operand order. Interactive
+mode asks for confirmation once. SedX verifies the prepared inputs before
+backup and again at each write. With `--jobs`, a missing operand or
+preparation failure stops the batch before applying any input edits, exits
+with status 1 and reports the error on stderr. A declined confirmation
+exits with status 0. If an apply fails after writing begins, SedX reports
+the applied files, the failed file, remaining rewrites and the rollback
+command if a backup exists. JSON output uses one document. An error after
+the interactive preview is reported on stderr with the preview intact.
+See [resource limits](BATCH_RESOURCES.md).
+
 ## File paths
 
-SedX reports missing positional inputs on stderr and continues with the remaining files. After completing the preview or applying the available edits, it exits with status 2. File reports include the inputs that were processed.
+Without `--jobs`, SedX reports missing positional inputs on stderr and continues with the remaining files. After completing the preview or applying the available edits, it exits with status 2. File reports include the inputs that were processed.
 
 SedX checks all input paths before resolving them and checks `r`, `R`, `w`, and `W` operands even inside unselected groups. A symbolic link in any component, including a dangling final link, causes an error before processing starts. Use regular files. Output commands can create a new file in an existing directory.
 

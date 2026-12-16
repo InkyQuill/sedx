@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the release CLI and parallel_prepare example on fresh source fixtures."""
+"""Compare sequential and parallel preparation in the release CLI."""
 import argparse
 import hashlib
 import itertools
@@ -53,23 +53,32 @@ def fixtures(directory, sizes, density, profile):
     return paths
 
 
-def sample_descriptors(pid, inputs):
+def sample_resources(pid, root, inputs):
     descriptors = list(Path(f"/proc/{pid}/fd").iterdir())
+    threads = len(list(Path(f"/proc/{pid}/task").iterdir()))
     scratch = {}
-    for descriptor in descriptors:
+
+    def record(path):
+        info = path.stat()
+        if stat.S_ISREG(info.st_mode):
+            scratch[info.st_dev, info.st_ino] = info.st_blocks * 512
+
+    excluded = {*inputs, root / "out.json", root / "err"}
+    for path in itertools.chain(root.rglob("*"), descriptors):
         try:
-            target = os.readlink(descriptor)
-            if not target.startswith(str(inputs) + "/") or target.endswith(".rs"):
+            if path in excluded:
                 continue
-            info = descriptor.stat()
-            if stat.S_ISREG(info.st_mode):
-                scratch[info.st_dev, info.st_ino] = info.st_blocks * 512
+            if path.parent == Path(f"/proc/{pid}/fd"):
+                target = os.readlink(path).removesuffix(" (deleted)")
+                if Path(target) in excluded or not target.startswith(str(root) + "/"):
+                    continue
+            record(path)
         except FileNotFoundError:
             continue
-    return len(descriptors), sum(scratch.values())
+    return len(descriptors), sum(scratch.values()), threads
 
 
-def measure(command, env, root):
+def measure(command, env, root, files):
     with (root / "out.json").open("wb") as stdout, (root / "err").open("wb") as stderr:
         start = time.perf_counter()
         proc = subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr)
@@ -83,12 +92,13 @@ def measure(command, env, root):
 
         waiter = threading.Thread(target=collect)
         waiter.start()
-        peak_fds = peak_scratch = 0
+        peak_fds = peak_scratch = peak_threads = 0
         while not done.is_set():
             try:
-                fds, scratch = sample_descriptors(proc.pid, root / "inputs")
+                fds, scratch, threads = sample_resources(proc.pid, root, files)
                 peak_fds = max(peak_fds, fds)
                 peak_scratch = max(peak_scratch, scratch)
+                peak_threads = max(peak_threads, threads)
             except FileNotFoundError:
                 pass
             done.wait(0.05)
@@ -99,14 +109,13 @@ def measure(command, env, root):
         raise RuntimeError(f"{command[:8]} exited {proc.returncode}\n{errors}")
     with (root / "out.json").open("rb") as output:
         digest = hashlib.file_digest(output, "sha256").hexdigest()
-    phase_line = next((line for line in errors.splitlines() if line.startswith("phases_ms ")), "")
     return {
         "elapsed_s": end - start,
         "cpu_s": usage.ru_utime + usage.ru_stime,
         "max_rss_kib": usage.ru_maxrss,
         "sampled_fds": peak_fds,
         "sampled_scratch_bytes": peak_scratch,
-        "phase_ms": list(map(float, phase_line.split()[1:])),
+        "sampled_threads": peak_threads,
         "json_sha256": digest,
     }
 
@@ -115,25 +124,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=Path("target/release"))
     parser.add_argument("--scratch", type=Path, default=Path.cwd())
-    parser.add_argument("--sets", nargs="+", choices=SIZES, default=["medium"])
+    parser.add_argument("--sets", nargs="+", choices=[*SIZES, "tree"], default=["medium"])
     parser.add_argument("--density", nargs="+", choices=OCCURRENCE, default=["dense"])
     parser.add_argument("--profile", nargs="+", choices=SCRIPTS, default=["literal"])
     modes = ["preview", "apply", "backup"]
     parser.add_argument("--modes", nargs="+", choices=modes, default=modes)
     parser.add_argument("--jobs", nargs="+", type=int, default=[1, 2, 4, 8])
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--in-memory-baseline", action="store_true",
-                        help="measure only the CLI with --no-streaming (jobs=-1)")
+    processors = {"streaming": ["--streaming"], "memory": ["--no-streaming"], "auto": []}
+    parser.add_argument("--processors", nargs="+", choices=processors, default=["streaming"])
+    parser.add_argument("--tree", type=Path, default=Path("src"),
+                        help="copy Rust sources from this directory for the tree dataset")
     args = parser.parse_args()
     if args.repeats < 1 or any(jobs < 1 for jobs in args.jobs):
         parser.error("repeats and jobs must be positive")
 
     target = args.target.resolve()
-    variants = [-1] if args.in_memory_baseline else [0, *args.jobs]
+    variants = [0, *args.jobs]
     with tempfile.TemporaryDirectory(prefix="sedx-bench-", dir=args.scratch.resolve()) as directory:
         root = Path(directory)
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
-        for dataset, density, profile, mode in itertools.product(args.sets, args.density, args.profile, args.modes):
+        matrix = itertools.product(args.sets, args.density, args.profile, args.modes, args.processors)
+        for dataset, density, profile, mode, processor in matrix:
+            if dataset == "tree" and (density, profile) != ("dense", "literal"):
+                continue
             expected_digest = None
             for repeat in range(args.repeats):
                 order = variants[repeat % len(variants):] + variants[:repeat % len(variants)]
@@ -141,29 +155,42 @@ def main():
                     run = root / "trial"
                     run.mkdir()
                     try:
-                        files = fixtures(run / "inputs", SIZES[dataset], density, profile)
-                        backup = run / "backup"
-                        if jobs <= 0:
-                            processor = "--streaming" if jobs == 0 else "--no-streaming"
-                            command = [target / "sedx", "-B", processor, "--json", "--context=0"]
-                            if mode == "preview":
-                                command.append("--dry-run")
-                            elif mode == "apply":
-                                command.extend(["--no-backup", "--force"])
-                            else:
-                                command.extend(["--backup-dir", backup])
-                            command.append(SCRIPTS[profile])
+                        if dataset == "tree":
+                            source = args.tree.resolve()
+                            files = []
+                            for original in sorted(source.rglob("*.rs")):
+                                if original.is_symlink() or not original.is_file():
+                                    continue
+                                path = run / "inputs" / original.relative_to(source)
+                                path.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copyfile(original, path)
+                                files.append(path)
+                            if not files:
+                                raise RuntimeError(f"No Rust sources found in {source}")
+                            script = "s/pattern/search_pattern/g"
                         else:
-                            command = [target / "examples/parallel_prepare", str(jobs), mode, profile, backup]
-                        result = measure(command + files, env, run)
+                            files = fixtures(run / "inputs", SIZES[dataset], density, profile)
+                            script = SCRIPTS[profile]
+                        input_bytes = sum(path.stat().st_size for path in files)
+                        command = [target / "sedx", "-B", *processors[processor], "--json", "--context=0"]
+                        if jobs:
+                            command.extend(["--jobs", str(jobs)])
+                        if mode == "preview":
+                            command.append("--dry-run")
+                        elif mode == "apply":
+                            command.extend(["--no-backup", "--force"])
+                        else:
+                            command.extend(["--backup-dir", run / "backup"])
+                        command.append(script)
+                        result = measure(command + files, dict(env, TMPDIR=str(run)), run, files)
                         digest = result["json_sha256"]
                         if expected_digest is None:
                             expected_digest = digest
                         if digest != expected_digest:
                             raise RuntimeError(f"JSON differs for {dataset}/{density}/{profile}/{mode} jobs={jobs}")
                         print(json.dumps(dict(dataset=dataset, density=density, profile=profile,
-                                              mode=mode, jobs=jobs, repeat=repeat,
-                                              input_bytes=sum(SIZES[dataset]), **result)), flush=True)
+                                              mode=mode, processor=processor, jobs=jobs, repeat=repeat,
+                                              input_bytes=input_bytes, **result)), flush=True)
                     finally:
                         shutil.rmtree(run)
 

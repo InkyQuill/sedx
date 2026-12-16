@@ -110,7 +110,7 @@ fn volume<'a>(
 // directory walks and backup verification in addition to script streams.
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn check_descriptors(commands: &[crate::command::Command]) -> Result<()> {
+pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> Result<usize> {
     use crate::command::Command;
     use std::collections::HashSet;
     fn collect<'a>(
@@ -132,7 +132,7 @@ pub(crate) fn check_descriptors(commands: &[crate::command::Command]) -> Result<
         }
     }
     let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
-        return Ok(());
+        return Ok(usize::MAX);
     };
     let inherited = fds.count().saturating_sub(1);
     let mut limit = std::mem::MaybeUninit::uninit();
@@ -149,13 +149,15 @@ pub(crate) fn check_descriptors(commands: &[crate::command::Command]) -> Result<
         needed as u128 <= u128::from(limit),
         "Batch needs room for {needed} open descriptors, but the process limit is {limit}. Raise the open-file limit or simplify the script."
     );
-    Ok(())
+    // Reserve the same allowance for each additional active processor.
+    let extra = (u128::from(limit) - needed as u128) / 12;
+    Ok(1 + extra.min((usize::MAX - 1) as u128) as usize)
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn check_descriptors(_commands: &[crate::command::Command]) -> Result<()> {
-    Ok(())
+pub(crate) fn worker_descriptor_limit(_commands: &[crate::command::Command]) -> Result<usize> {
+    Ok(usize::MAX)
 }
 
 /// Verify enough space for the sum of in-place rewrites on each volume. The

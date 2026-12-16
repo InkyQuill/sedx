@@ -10,6 +10,7 @@ mod ere_converter;
 mod error_helpers;
 mod file_processor;
 mod logger;
+mod parallel_prepare;
 mod parser;
 mod path_policy;
 mod regex_error;
@@ -22,14 +23,19 @@ use cli::{Args, BackupAction, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
+use file_processor::FileDiff;
 use file_processor::common::PreviousRegex;
+use file_processor::in_memory::WriteOutputs;
+use file_processor::streaming::PreparedRewrite;
 use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
+use std::thread;
 
 fn main() -> Result<ExitCode> {
     let args = parse_args()?;
@@ -63,6 +69,7 @@ fn main() -> Result<ExitCode> {
             context,
             streaming,
             no_streaming,
+            jobs,
             regex_flavor,
             no_backup,
             backup_dir,
@@ -86,6 +93,7 @@ fn main() -> Result<ExitCode> {
                     context,
                     streaming,
                     no_streaming,
+                    jobs,
                     regex_flavor,
                     no_backup,
                     backup_dir,
@@ -182,6 +190,7 @@ fn execute_command(
     context: usize,
     streaming: bool,
     no_streaming: bool,
+    jobs: Option<NonZeroUsize>,
     regex_flavor: RegexFlavor,
     no_backup: bool,
     backup_dir: Option<String>,
@@ -191,11 +200,28 @@ fn execute_command(
     let config = load_config()?;
     let backup_dir = backup_dir.or_else(|| config.backup.backup_dir.clone());
     emit_compatibility_warnings(expression, regex_flavor, &config);
-    let commands = parser
+    let commands = match parser
         .parse(expression)
-        .context("Failed to parse expression")?;
+        .context("Failed to parse expression")
+    {
+        Ok(commands) => commands,
+        Err(error) if jobs.is_some() => {
+            eprintln!("{error:#}");
+            return report_empty_failure(expression, json);
+        }
+        Err(error) => return Err(error),
+    };
 
-    path_policy::validate_script(&commands)?;
+    if let Err(error) = path_policy::validate_script(&commands) {
+        if jobs.is_some() {
+            eprintln!("{error:#}");
+            return report_empty_failure(expression, json);
+        }
+        return Err(error);
+    }
+    let mut independent = jobs.is_some() && commands.iter().all(|command| {
+        matches!(command, Command::Substitution { pattern, range: None, .. } if !pattern.is_empty())
+    });
     let can_rewrite =
         commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
     let has_quit = contains_quit(&commands);
@@ -207,17 +233,46 @@ fn execute_command(
     let report_changes = can_rewrite || preview_selection;
     let supports_streaming = can_use_streaming(&commands);
 
-    if let Err(error) = batch_resources::check_descriptors(&commands) {
-        return report_processing_error(std::path::Path::new(&files[0]), &error, expression, json);
-    }
+    let descriptor_limit = match batch_resources::worker_descriptor_limit(&commands) {
+        Ok(limit) => limit,
+        Err(error) => {
+            return report_processing_error(Path::new(&files[0]), &error, expression, json);
+        }
+    };
     let scratch = ScratchBudget::default();
     let mut retained_paths = 0usize;
     let mut seen = HashSet::new();
     let mut file_paths = Vec::new();
+    let mut identities = HashSet::new();
+    let mut sizes = Vec::new();
     for f in files {
         let path = PathBuf::from(f);
-        path_policy::validate_operand(&path)?;
-        let path = fs::canonicalize(&path).unwrap_or(path);
+        let metadata = match path_policy::validate_operand(&path) {
+            Ok(Some(metadata)) => Some(metadata),
+            Ok(None) if jobs.is_none() => None,
+            Ok(None) => {
+                return report_processing_error(
+                    &path,
+                    &io::Error::from(io::ErrorKind::NotFound).into(),
+                    expression,
+                    json,
+                );
+            }
+            Err(error) if jobs.is_some() => {
+                return report_processing_error(&path, &error, expression, json);
+            }
+            Err(error) => return Err(error),
+        };
+        let path = if jobs.is_some() {
+            match fs::canonicalize(&path) {
+                Ok(path) => path,
+                Err(error) => {
+                    return report_processing_error(&path, &error.into(), expression, json);
+                }
+            }
+        } else {
+            fs::canonicalize(&path).unwrap_or(path)
+        };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
             retained_paths = retained_paths.saturating_add(2048 + 16 * path.as_os_str().len());
@@ -231,11 +286,20 @@ fn execute_command(
                     json,
                 );
             }
+            if independent && let Some(metadata) = metadata {
+                let identity = path_policy::operand_identity(&path, &metadata);
+                match identity {
+                    Ok(identity) => independent = identities.insert(identity),
+                    Err(error) => return report_processing_error(&path, &error, expression, json),
+                }
+                sizes.push(metadata.len());
+            }
             file_paths.push(path);
         }
     }
 
     drop(seen);
+    drop(identities);
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
     let temp_dir = std::env::temp_dir();
@@ -261,7 +325,8 @@ fn execute_command(
     }
     let mut output_spool: Option<ScratchFile> = None;
 
-    let max_mem_bytes = config.processing.max_memory_mb.unwrap_or(100) as u64 * 1024 * 1024;
+    let max_mem_bytes =
+        (config.processing.max_memory_mb.unwrap_or(100) as u64).saturating_mul(1024 * 1024);
     let config_streaming = config.processing.streaming.unwrap_or(false);
 
     let previous_regex = PreviousRegex::default();
@@ -274,188 +339,131 @@ fn execute_command(
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }
     };
-    for file_path in &file_paths {
-        let metadata = match fs::metadata(file_path) {
-            Ok(metadata) => metadata,
-            Err(err) => {
-                eprintln!(
-                    "{}",
-                    error_helpers::file_error(file_path, "resolving", &err)
-                );
-                input_status = ExitCode::from(2);
-                continue;
+    let preparation = Preparation {
+        commands: &commands,
+        regex_flavor,
+        quiet,
+        dry_run,
+        context,
+        json,
+        report_changes,
+        can_rewrite,
+        has_quit,
+        preview_selection,
+        scratch: &scratch,
+        temp_dir: &temp_dir,
+    };
+    let mut append_report = |index: usize,
+                             preview: Result<FilePreview>,
+                             output_spool: &mut Option<ScratchFile>|
+     -> Result<()> {
+        let file_path = &file_paths[index];
+        let (diff, changed, mut json_changes, prepared) = preview?;
+        if let Some(prepared) = prepared {
+            prepared_rewrites.insert(file_path, prepared);
+        }
+        if changed {
+            files_to_apply.push(file_path.clone());
+        }
+        if json {
+            if report_count > 0 {
+                report.write_all(b",")?;
             }
-        };
-        let use_streaming = supports_streaming
-            && !no_streaming
-            && (streaming || config_streaming || metadata.len() >= max_mem_bytes);
-
-        let preview = if !report_changes {
-            (|| {
-                if !json && has_quit && output_spool.is_none() {
-                    output_spool = Some(ScratchFile::new(&temp_dir, &scratch)?);
-                }
-                let mut sink = io::sink();
-                let mut writer = BufWriter::new(match &mut output_spool {
-                    Some(file) => file as &mut dyn Write,
-                    None => &mut sink,
-                });
-                let diff = if use_streaming {
-                    file_processor::StreamProcessor::with_regex_flavor(
-                        commands.clone(),
-                        regex_flavor,
-                    )
-                    .with_scratch_budget(scratch.clone())
-                    .with_previous_regex(previous_regex.clone())
-                    .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(false)
-                    .without_changes()
-                    .process_reader_to_writer(
-                        BufReader::new(path_policy::open_input(file_path)?),
-                        &mut writer,
-                        &file_path.to_string_lossy(),
-                    )?
-                } else {
-                    let mut fp = file_processor::FileProcessor::with_regex_flavor(
-                        commands.clone(),
-                        regex_flavor,
-                    );
-                    fp.set_previous_regex(previous_regex.clone());
-                    fp.set_write_outputs(write_outputs.clone());
-                    fp.set_no_default_output(quiet);
-                    fp.set_dry_run(dry_run);
-                    fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
-                        .0
-                };
-                writer.flush()?;
-                drop(writer);
-                Ok((diff, false, None))
-            })()
-        } else if use_streaming {
-            let mut sp =
-                file_processor::StreamProcessor::with_regex_flavor(commands.clone(), regex_flavor)
-                    .with_scratch_budget(scratch.clone())
-                    .with_previous_regex(previous_regex.clone())
-                    .with_context_size(context)
-                    .with_print_line_to_stdout(false)
-                    .with_no_default_output(quiet)
-                    .with_dry_run(true);
-            if can_rewrite {
-                (|| {
-                    let prepare = !dry_run;
-                    if !(prepare || quiet && json) {
-                        let (diff, changed) = sp.preview_file_rewrite(file_path)?;
-                        return Ok((diff, changed, None));
-                    }
-                    let mut json_changes = (quiet && json)
-                        .then(|| JsonChanges::with_budget(&scratch))
-                        .transpose()?;
-                    let mut text_changes = Vec::new();
-                    let record = |change| {
-                        if let Some(changes) = &mut json_changes {
-                            changes.push(&change)?;
-                        } else {
-                            text_changes.push(change);
-                        }
-                        Ok(())
-                    };
-                    let (mut diff, changed) = if prepare {
-                        let (diff, prepared) = sp.prepare_file_rewrite(file_path, record)?;
-                        let changed = prepared.is_some();
-                        if let Some(prepared) = prepared {
-                            prepared_rewrites.insert(file_path, prepared);
-                        }
-                        (diff, changed)
-                    } else {
-                        sp.visit_file_rewrite(file_path, record)?
-                    };
-                    if let Some(changes) = &mut json_changes {
-                        changes.finish()?;
-                    }
-                    diff.changes.extend(text_changes);
-                    Ok((diff, changed, json_changes))
-                })()
-            } else if json {
-                let mut sp = sp.with_read_only_selection_preview();
-                (|| {
-                    let mut changes = JsonChanges::with_budget(&scratch)?;
-                    let (diff, _) =
-                        sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))?;
-                    changes.finish()?;
-                    Ok((diff, false, Some(changes)))
-                })()
-            } else {
-                sp.with_read_only_selection_preview()
-                    .preview_file_rewrite(file_path)
-                    .map(|(diff, _)| (diff, false, None))
-            }
+            DiffFormatter::write_json_file(&mut report, &diff, json_changes.as_mut())?;
         } else {
-            let mut fp =
-                file_processor::FileProcessor::with_regex_flavor(commands.clone(), regex_flavor);
-            fp.set_previous_regex(previous_regex.clone());
-            fp.set_write_outputs(write_outputs.clone());
-            fp.set_no_default_output(quiet);
-            fp.set_dry_run(dry_run);
-            fp.preview_file_rewrite(file_path, None, preview_selection)
-                .and_then(|(diff, rewrite)| {
-                    let rewrite = rewrite.filter(|_| can_rewrite);
-                    let changed = rewrite.is_some();
-                    if !dry_run && let Some((before, after, identity)) = rewrite {
-                        let prepared = file_processor::streaming::PreparedRewrite::from_snapshot(
-                            file_path, &before, &after, identity, &scratch,
-                        )?;
-                        prepared_rewrites.insert(file_path, prepared);
-                    }
-                    Ok((diff, changed, None))
-                })
-        };
-
-        let append_report = || -> Result<()> {
-            let (diff, changed, mut json_changes) = preview?;
-            if changed {
-                files_to_apply.push(file_path.clone());
-            }
-            if json {
-                if report_count > 0 {
-                    report.write_all(b",")?;
-                }
-                DiffFormatter::write_json_file(&mut report, &diff, json_changes.as_mut())?;
-            } else {
-                if let Some(output) = &mut output_spool {
-                    if diff.printed_lines.is_empty() && output.stream_position()? > 0 {
-                        output.rewind()?;
-                        io::copy(output, &mut report)?;
-                        writeln!(report)?;
-                    }
-                    output.set_len(0)?;
+            if let Some(output) = output_spool {
+                if diff.printed_lines.is_empty() && output.stream_position()? > 0 {
                     output.rewind()?;
+                    io::copy(output, &mut report)?;
+                    writeln!(report)?;
                 }
-                if preview_header && report_changes && !diff.changes.is_empty() {
-                    for line in &diff.printed_lines {
-                        writeln!(report, "{line}")?;
-                    }
-                    write!(
-                        report,
-                        "{}",
-                        DiffFormatter::format_file_changes(&diff, context)
-                    )?;
-                } else {
-                    write!(
-                        report,
-                        "{}",
-                        DiffFormatter::format_diff_with_context(&diff, context, expression)
-                    )?;
-                }
+                output.set_len(0)?;
+                output.rewind()?;
             }
-            report_count += 1;
-            Ok(())
-        };
-        if let Err(error) = append_report() {
-            return report_processing_error(file_path, &error, expression, json);
+            if preview_header && report_changes && !diff.changes.is_empty() {
+                for line in &diff.printed_lines {
+                    writeln!(report, "{line}")?;
+                }
+                write!(
+                    report,
+                    "{}",
+                    DiffFormatter::format_file_changes(&diff, context)
+                )?;
+            } else {
+                write!(
+                    report,
+                    "{}",
+                    DiffFormatter::format_diff_with_context(&diff, context, expression)
+                )?;
+            }
+        }
+        report_count += 1;
+        Ok(())
+    };
+    let use_streaming = |size| {
+        supports_streaming
+            && !no_streaming
+            && (streaming || config_streaming || size >= max_mem_bytes)
+    };
+
+    if independent {
+        let workers = jobs
+            .map_or(1, NonZeroUsize::get)
+            .min(descriptor_limit)
+            .min(thread::available_parallelism().map_or(1, NonZeroUsize::get));
+        let result = parallel_prepare::prepare_in_order(
+            &file_paths,
+            &sizes,
+            workers,
+            max_mem_bytes,
+            |path, size| {
+                preparation.file(
+                    path,
+                    use_streaming(size),
+                    &PreviousRegex::default(),
+                    &WriteOutputs::default(),
+                    &mut None,
+                )
+            },
+            |index, preview| append_report(index, Ok(preview), &mut None),
+        );
+        if let Err((path, error)) = result {
+            return report_processing_error(path, &error, expression, json);
+        }
+    } else {
+        for (index, file_path) in file_paths.iter().enumerate() {
+            let metadata = match fs::metadata(file_path) {
+                Ok(metadata) => metadata,
+                Err(err) if jobs.is_some() => {
+                    return report_processing_error(file_path, &err.into(), expression, json);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "{}",
+                        error_helpers::file_error(file_path, "resolving", &err)
+                    );
+                    input_status = ExitCode::from(2);
+                    continue;
+                }
+            };
+            let use_streaming = use_streaming(metadata.len());
+
+            let preview = preparation.file(
+                file_path,
+                use_streaming,
+                &previous_regex,
+                &write_outputs,
+                &mut output_spool,
+            );
+            if let Err(error) = append_report(index, preview, &mut output_spool) {
+                return report_processing_error(file_path, &error, expression, json);
+            }
         }
     }
 
-    write_outputs.flush()?;
+    if let Err(error) = write_outputs.flush() {
+        return report_apply_error(error, expression, json, jobs.is_some(), false);
+    }
     drop(write_outputs);
     drop(output_spool);
     let has_changes = !files_to_apply.is_empty();
@@ -507,7 +515,9 @@ fn execute_command(
     }
 
     // Paths can change while the user is reviewing the preview.
-    path_policy::validate_script(&commands)?;
+    if let Err(error) = path_policy::validate_script(&commands) {
+        return report_apply_error(error, expression, json, jobs.is_some(), interactive);
+    }
     let mut apply_space = batch_resources::ApplySpace::default();
     for path in &files_to_apply {
         let mut verify = || -> Result<()> {
@@ -531,12 +541,22 @@ fn execute_command(
         }
     }
 
-    let backup_id = if no_backup {
-        backup_manager::apply_prepared(&files_to_apply, &mut prepared_rewrites, None)?;
-        None
-    } else {
-        let manager = backup_manager::BackupManager::configured(backup_dir)?;
-        Some(manager.edit_with_backup(expression, &files_to_apply, &mut prepared_rewrites)?)
+    let apply = || -> Result<Option<String>> {
+        if no_backup {
+            backup_manager::apply_prepared(&files_to_apply, &mut prepared_rewrites, None)?;
+            Ok(None)
+        } else {
+            let manager = backup_manager::BackupManager::configured(backup_dir)?;
+            manager
+                .edit_with_backup(expression, &files_to_apply, &mut prepared_rewrites)
+                .map(Some)
+        }
+    };
+    let backup_id = match apply() {
+        Ok(id) => id,
+        Err(error) => {
+            return report_apply_error(error, expression, json, jobs.is_some(), interactive);
+        }
     };
 
     if !interactive {
@@ -551,6 +571,184 @@ fn execute_command(
     }
 
     Ok(input_status)
+}
+
+type FilePreview = (FileDiff, bool, Option<JsonChanges>, Option<PreparedRewrite>);
+
+struct Preparation<'a> {
+    commands: &'a [Command],
+    regex_flavor: RegexFlavor,
+    quiet: bool,
+    dry_run: bool,
+    context: usize,
+    json: bool,
+    report_changes: bool,
+    can_rewrite: bool,
+    has_quit: bool,
+    preview_selection: bool,
+    scratch: &'a ScratchBudget,
+    temp_dir: &'a Path,
+}
+
+impl Preparation<'_> {
+    fn file(
+        &self,
+        file_path: &Path,
+        use_streaming: bool,
+        previous_regex: &PreviousRegex,
+        write_outputs: &WriteOutputs,
+        output_spool: &mut Option<ScratchFile>,
+    ) -> Result<FilePreview> {
+        let Self {
+            commands,
+            regex_flavor,
+            quiet,
+            dry_run,
+            context,
+            json,
+            report_changes,
+            can_rewrite,
+            has_quit,
+            preview_selection,
+            scratch,
+            temp_dir,
+            ..
+        } = *self;
+        if !report_changes {
+            (|| {
+                if !json && has_quit && output_spool.is_none() {
+                    *output_spool = Some(ScratchFile::new(temp_dir, scratch)?);
+                }
+                let mut sink = io::sink();
+                let mut writer = BufWriter::new(match output_spool {
+                    Some(file) => file as &mut dyn Write,
+                    None => &mut sink,
+                });
+                let diff = if use_streaming {
+                    file_processor::StreamProcessor::with_regex_flavor(
+                        commands.to_vec(),
+                        regex_flavor,
+                    )
+                    .with_scratch_budget(scratch.clone())
+                    .with_previous_regex(previous_regex.clone())
+                    .with_no_default_output(quiet)
+                    .with_print_line_to_stdout(false)
+                    .without_changes()
+                    .process_reader_to_writer(
+                        BufReader::new(path_policy::open_input(file_path)?),
+                        &mut writer,
+                        &file_path.to_string_lossy(),
+                    )?
+                } else {
+                    let mut fp = file_processor::FileProcessor::with_regex_flavor(
+                        commands.to_vec(),
+                        regex_flavor,
+                    );
+                    fp.set_previous_regex(previous_regex.clone());
+                    fp.set_write_outputs(write_outputs.clone());
+                    fp.set_no_default_output(quiet);
+                    fp.set_dry_run(dry_run);
+                    fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
+                        .0
+                };
+                writer.flush()?;
+                drop(writer);
+                Ok((diff, false, None, None))
+            })()
+        } else if use_streaming {
+            let mut sp =
+                file_processor::StreamProcessor::with_regex_flavor(commands.to_vec(), regex_flavor)
+                    .with_scratch_budget(scratch.clone())
+                    .with_previous_regex(previous_regex.clone())
+                    .with_context_size(context)
+                    .with_print_line_to_stdout(false)
+                    .with_no_default_output(quiet)
+                    .with_dry_run(true);
+            if can_rewrite {
+                (|| {
+                    let prepare = !dry_run;
+                    if !(prepare || quiet && json) {
+                        let (diff, changed) = sp.preview_file_rewrite(file_path)?;
+                        return Ok((diff, changed, None, None));
+                    }
+                    let mut json_changes = (quiet && json)
+                        .then(|| JsonChanges::with_budget(scratch))
+                        .transpose()?;
+                    let mut text_changes = Vec::new();
+                    let record = |change| {
+                        if let Some(changes) = &mut json_changes {
+                            changes.push(&change)?;
+                        } else {
+                            text_changes.push(change);
+                        }
+                        Ok(())
+                    };
+                    let (mut diff, changed, rewrite) = if prepare {
+                        let (diff, prepared) = sp.prepare_file_rewrite(file_path, record)?;
+                        let changed = prepared.is_some();
+                        (diff, changed, prepared)
+                    } else {
+                        let (diff, changed) = sp.visit_file_rewrite(file_path, record)?;
+                        (diff, changed, None)
+                    };
+                    if let Some(changes) = &mut json_changes {
+                        changes.finish()?;
+                    }
+                    diff.changes.extend(text_changes);
+                    Ok((diff, changed, json_changes, rewrite))
+                })()
+            } else if json {
+                let mut sp = sp.with_read_only_selection_preview();
+                (|| {
+                    let mut changes = JsonChanges::with_budget(scratch)?;
+                    let (diff, _) =
+                        sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))?;
+                    changes.finish()?;
+                    Ok((diff, false, Some(changes), None))
+                })()
+            } else {
+                sp.with_read_only_selection_preview()
+                    .preview_file_rewrite(file_path)
+                    .map(|(diff, _)| (diff, false, None, None))
+            }
+        } else {
+            let mut fp =
+                file_processor::FileProcessor::with_regex_flavor(commands.to_vec(), regex_flavor);
+            fp.set_previous_regex(previous_regex.clone());
+            fp.set_write_outputs(write_outputs.clone());
+            fp.set_no_default_output(quiet);
+            fp.set_dry_run(dry_run);
+            fp.preview_file_rewrite(file_path, None, preview_selection)
+                .and_then(|(diff, rewrite)| {
+                    let rewrite = rewrite.filter(|_| can_rewrite);
+                    let changed = rewrite.is_some();
+                    let prepared = rewrite
+                        .filter(|_| !dry_run)
+                        .map(|(before, after, identity)| {
+                            PreparedRewrite::from_snapshot(
+                                file_path, &before, &after, identity, scratch,
+                            )
+                        })
+                        .transpose()?;
+                    Ok((diff, changed, None, prepared))
+                })
+        }
+    }
+}
+
+fn report_apply_error(
+    error: anyhow::Error,
+    expression: &str,
+    json: bool,
+    new_batch: bool,
+    preview_shown: bool,
+) -> Result<ExitCode> {
+    if new_batch && !preview_shown {
+        eprintln!("{error:#}");
+        report_empty_failure(expression, json)
+    } else {
+        Err(error)
+    }
 }
 
 fn report_processing_error(

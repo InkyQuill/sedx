@@ -123,6 +123,10 @@ struct Cli {
     #[arg(help = "Disable auto-detection and force in-memory processing")]
     no_streaming: bool,
 
+    /// Prepare independent files concurrently, up to N workers (a positive integer)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    jobs: Option<std::num::NonZeroUsize>,
+
     /// Use Basic Regular Expressions (BRE) - GNU sed compatible
     #[arg(short = 'B', long, conflicts_with = "ere")]
     #[arg(
@@ -498,6 +502,7 @@ pub fn parse_args() -> Result<Args> {
                 context,
                 streaming,
                 no_streaming: cli.no_streaming,
+                jobs: cli.jobs,
                 regex_flavor,
                 no_backup: cli.no_backup,
                 backup_dir: cli.backup_dir,
@@ -532,6 +537,7 @@ pub enum Args {
         context: usize,
         streaming: bool,
         no_streaming: bool,
+        jobs: Option<std::num::NonZeroUsize>,
         regex_flavor: RegexFlavor,
         no_backup: bool,
         backup_dir: Option<String>,

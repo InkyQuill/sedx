@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import resource
 import select
+import shutil
 import subprocess
 import tempfile
 import time
@@ -73,19 +74,23 @@ def check_setgid_parents(root, cli, run, published_backups):
     print(f"setgid parents ({first_group}/{second_group}): GNU sed, both processors/orders, backup/no backup and rollback")
 
 
-def check(target):
+def check(target, jobs):
     with tempfile.TemporaryDirectory(prefix="sedx-parallel-check-") as directory:
         root = Path(directory).resolve()
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
         inputs = [root / "a.rs", root / "sub/b.rs"]
         inputs[1].parent.mkdir()
-        driver = target / "examples/parallel_prepare"
         cli = target / "sedx"
         backup = root / "home/.sedx/backups"
 
+        def with_jobs(command):
+            if jobs and command[0] == cli and command[1] in ("-B", "-E"):
+                return (cli, "--jobs", str(jobs), *command[1:])
+            return command
+
         def run(*command, reply=None, **kwargs):
-            return subprocess.run(command, env=env, input=reply, capture_output=True,
-                                  timeout=15, **kwargs)
+            return subprocess.run(with_jobs(command), env=env, input=reply, capture_output=True,
+                                  timeout=120, **kwargs)
 
         def put(contents=BEFORE):
             for path, data in zip(inputs, contents, strict=True):
@@ -105,7 +110,7 @@ def check(target):
             assert preview.returncode == 0 and not preview.stderr
             assert paths(preview.stdout) == list(map(str, files))
             result = subprocess.Popen(
-                [*common, "--json", "-i", *options, SCRIPT, *files], env=env,
+                with_jobs([*common, "--json", "-i", *options, SCRIPT, *files]), env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             output, prompt = bytearray(), bytearray()
@@ -198,10 +203,10 @@ def check(target):
             gnu = run("sed", "-s", SCRIPT, inputs[0], missing, inputs[1])
             assert (gnu.returncode, gnu.stdout) == (2, b"".join(AFTER)) and gnu.stderr
             sedx = run(*common, "--json", "--no-backup", "--force", SCRIPT, inputs[0], missing, inputs[1])
-            assert sedx.returncode == 2 and os.fsencode(missing) in sedx.stderr
-            assert paths(sedx.stdout) == list(map(str, inputs))
-            expect(AFTER)
-            print(f"{processor}: missing middle operand GNU=2, SedX=2; both transform surviving files")
+            assert sedx.returncode == (1 if jobs else 2) and os.fsencode(missing) in sedx.stderr
+            assert paths(sedx.stdout) == ([] if jobs else list(map(str, inputs)))
+            expect(BEFORE if jobs else AFTER)
+            print(f"{processor}: missing operand GNU=2, SedX={sedx.returncode}")
 
             put()
             invalid_script = "s/[z-a]/X/"
@@ -211,7 +216,8 @@ def check(target):
             assert invalid.returncode == 1 and invalid.stderr and paths(invalid.stdout) == []
             expect(BEFORE)
             bad_backup = run(*common, "--json", "--backup-dir", inputs[0], SCRIPT, *inputs)
-            assert bad_backup.returncode == 1 and not bad_backup.stdout and bad_backup.stderr
+            assert bad_backup.returncode == 1 and bad_backup.stderr
+            assert paths(bad_backup.stdout) == [] if jobs else not bad_backup.stdout
             expect(BEFORE)
             if os.geteuid() != 0:
                 try:
@@ -238,7 +244,8 @@ def check(target):
             symlink.symlink_to(inputs[0])
             hardlink.hardlink_to(inputs[0])
             denied = run(*common, "--json", "--dry-run", SCRIPT, inputs[0], symlink)
-            assert denied.returncode == 1 and not denied.stdout and denied.stderr
+            assert denied.returncode == 1 and denied.stderr
+            assert paths(denied.stdout) == [] if jobs else not denied.stdout
             allowed = run(*common, "--json", "--dry-run", SCRIPT, inputs[0], hardlink)
             assert allowed.returncode == 0 and paths(allowed.stdout) == list(map(str, (inputs[0], hardlink)))
             expect(expected)
@@ -293,25 +300,6 @@ def check(target):
             assert not list(root.rglob(".sedx-rewrite-*"))
             print(f"{processor}: JSON before prompt reply; decline, backup failure, changed and missing input")
 
-        short = root / "isolated"
-        reports = {}
-        for jobs in (1, 2, 4, 8):
-            put()
-            for mode in ("preview", "backup"):
-                result = run(driver, str(jobs), mode, "literal", backup, *reversed(inputs))
-                assert result.returncode == 0, result.stderr
-                assert paths(result.stdout) == list(map(str, reversed(inputs)))
-                assert result.stdout == reports.setdefault(mode, result.stdout)
-                expect(BEFORE if mode == "preview" else AFTER)
-            assert run(cli, "rollback").returncode == 0
-            expect(BEFORE)
-            previous_backups = sorted(backup.glob("*/operation.json"))
-            failure = run(driver, str(jobs), "backup", "literal", backup, inputs[0], short, inputs[1])
-            assert failure.returncode == 1 and not failure.stdout and os.fsencode(short) in failure.stderr
-            assert sorted(backup.glob("*/operation.json")) == previous_backups
-            expect(BEFORE)
-        print("prototype: ordered JSON, exact edits and rollback, no writes on missing input (1/2/4/8)")
-
         last = root / "last.rs"
         last.write_bytes(BEFORE[0])
         if os.geteuid() != 0:
@@ -333,7 +321,8 @@ def check(target):
             for scratch in path.glob(".sedx-rewrite-*"):
                 scratch.rmdir()
             manifest, = published_backups() - previous_backups
-            assert os.fsencode(manifest.parent.name) in err
+            assert b"sedx rollback " + os.fsencode(manifest.parent.name) in err
+            assert all(os.fsencode(file) in err for file in (*inputs, last))
             assert run(cli, "rollback", manifest.parent.name).returncode == 0
             expect(BEFORE)
             print("--streaming: second write fails, third untouched, rollback restores originals")
@@ -412,6 +401,152 @@ def check(target):
             assert not result.stderr
 
 
+def check_matrix(target):
+    cli = target / "sedx"
+    with tempfile.TemporaryDirectory(prefix="sedx-jobs-matrix-") as directory:
+        root = Path(directory).resolve()
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
+        inputs = [root / name for name in ("slow", "fast", "unchanged")]
+        original = [BEFORE[0] * 12000, BEFORE[1], b"unchanged\n"]
+
+        def run(*args, reply=None):
+            return subprocess.run([cli, *args], input=reply, env=env, capture_output=True, timeout=30)
+
+        def fresh():
+            for path, data in zip(inputs, original, strict=True):
+                path.write_bytes(data)
+
+        fresh()
+        for value in ("0", "-1", "x", "2.5", str(2**128)):
+            invalid = run("--jobs", value, "-B", SCRIPT, *inputs)
+            assert invalid.returncode == 2 and b"--jobs" in invalid.stderr
+        assert run("--jobs").returncode == 2
+        jobs_options = [(), *(("--jobs", str(count)) for count in (1, 2, 4, 8))]
+        for dialect in ("-B", "-E"):
+            gnu_flags = [] if dialect == "-B" else ["-E"]
+            expected = []
+            for source in original:
+                gnu = subprocess.run(["sed", *gnu_flags, SCRIPT], input=source, env=env,
+                                     capture_output=True, check=True, timeout=10)
+                expected.append(gnu.stdout)
+            for processor in ((), ("--streaming",), ("--no-streaming",)):
+                common = (dialect, *processor, "--context=0")
+                for order in (inputs, inputs[::-1]):
+                    operands = (*order, order[0])
+                    for report in ((), ("--json",)):
+                        reports = []
+                        for option in jobs_options:
+                            fresh()
+                            result = run(*common, *option, *report, "-i", SCRIPT, *operands, reply=b"n\n")
+                            assert result.returncode == 0, result.stderr
+                            reports.append((result.stdout, result.stderr))
+                            assert [path.read_bytes() for path in inputs] == original
+                            applied = run(*common, *option, *report, "--no-backup", "--force", SCRIPT, *operands)
+                            assert applied.returncode == 0, applied.stderr
+                            assert [path.read_bytes() for path in inputs] == expected
+                        assert all(report == reports[0] for report in reports)
+
+        fresh()
+        for option in jobs_options[1:]:
+            first, second = root / "missing-first", root / "missing-second"
+            rejected = run("-B", *option, "--json", SCRIPT, inputs[0], first, second)
+            assert rejected.returncode == 1 and os.fsencode(first) in rejected.stderr
+            assert os.fsencode(second) not in rejected.stderr
+            assert json.loads(rejected.stdout)["files"] == []
+            assert [path.read_bytes() for path in inputs] == original
+
+        if os.geteuid() != 0:
+            try:
+                for path in inputs[1:]:
+                    path.chmod(0)
+                rejected = run("-B", "--jobs", "8", "--json", SCRIPT, *inputs)
+                assert rejected.returncode == 1 and os.fsencode(inputs[1]) in rejected.stderr
+                assert os.fsencode(inputs[2]) not in rejected.stderr
+                assert json.loads(rejected.stdout)["files"] == []
+            finally:
+                for path in inputs[1:]:
+                    path.chmod(0o644)
+            assert [path.read_bytes() for path in inputs] == original
+
+        script_file = root / "second.sed"
+        script_file.write_text("s/new_name/final_name/gp\n")
+        for processor in ((), ("--streaming",), ("--no-streaming",)):
+            common = ("-B", *processor, "--dry-run", "--json", "-e", SCRIPT, "-f", script_file)
+            sequential = run(*common, *inputs)
+            parallel = run("--jobs", "8", *common, *inputs)
+            assert (parallel.returncode, parallel.stdout, parallel.stderr) == (0, sequential.stdout, b"")
+            files = json.loads(parallel.stdout)["files"]
+            assert files[0]["printed_lines"] == ["final_name final_name"] * 12000
+            assert files[1]["printed_lines"] == ["final_name"]
+            assert files[2]["printed_lines"] == []
+
+        # A file-writing command always uses the sequential route. The
+        # destination must contain one copy per input, in operand order.
+        output = root / "effect"
+        selected = inputs[:2]
+        script = f"w {output}"
+        result = run("-B", "--jobs", "8", "--no-backup", "--force", script, *selected)
+        assert result.returncode == 0, result.stderr
+        assert output.read_bytes() == original[0] + original[1]
+        sentinel = b"existing output"
+        output.write_bytes(sentinel)
+        failed = run("-B", "--jobs", "8", "--json", script, selected[0], root / "missing")
+        assert failed.returncode == 1 and json.loads(failed.stdout)["files"] == []
+        assert output.read_bytes() == sentinel
+        baseline = run("-B", SCRIPT, reply=original[0])
+        parallel = run("-B", "--jobs", "8", SCRIPT, reply=original[0])
+        assert (baseline.returncode, baseline.stdout, baseline.stderr) == (
+            parallel.returncode, parallel.stdout, parallel.stderr,
+        )
+        assert not list(root.rglob(".sedx-rewrite-*"))
+        print("CLI jobs 1/2/4/8: auto/memory/streaming, GNU BRE/ERE, text/JSON, order, effects, and validation")
+
+
+def check_source_tree(target):
+    cli = target / "sedx"
+    source = Path(__file__).resolve().parents[1] / "src"
+    script = "s/pattern/search_pattern/g"
+    with tempfile.TemporaryDirectory(prefix="sedx-source-tree-") as directory:
+        root = Path(directory).resolve()
+        tree = root / "src"
+        shutil.copytree(source, tree)
+        files = sorted(tree.rglob("*.rs"))
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
+        backups = root / "home" / ".sedx" / "backups"
+
+        def run(*command, reply=None):
+            return subprocess.run(command, env=env, input=reply, capture_output=True,
+                                  check=True, timeout=120).stdout
+
+        def state():
+            return [(file.read_bytes(), file.stat().st_mode) for file in files]
+
+        before = state()
+        expected = [(run("sed", script, reply=data), mode) for data, mode in before]
+        changed = [file for file, old, new in zip(files, before, expected, strict=True) if old != new]
+        assert changed
+        common = ("-B", "--json", "--context=0")
+        for processor in ((), ("--streaming",), ("--no-streaming",)):
+            previous = set(backups.glob("*/operation.json"))
+            baseline = run(cli, *common, *processor, "--dry-run", script, *files)
+            parallel = (cli, *common, *processor, "--jobs", "4")
+            assert run(*parallel, "--dry-run", script, *files) == baseline
+            assert run(*parallel, "-i", script, *files, reply=b"n\n") == baseline
+            assert state() == before
+            assert set(backups.glob("*/operation.json")) == previous
+            assert run(*parallel, "-i", script, *files, reply=b"y\n") == baseline
+            assert state() == expected
+            manifest, = set(backups.glob("*/operation.json")) - previous
+            operation = json.loads(manifest.read_text())
+            assert operation["format_version"] == 2
+            assert [entry["original_path"] for entry in operation["files"]] == list(map(str, changed))
+            assert all(entry["codec"] == "zstd" for entry in operation["files"])
+            run(cli, "rollback", operation["id"])
+            assert state() == before
+        assert not list(tree.rglob(".sedx-rewrite-*"))
+        print(f"Source tree: {len(files)} Rust files, {len(changed)} changed, GNU bytes and zstd rollback")
+
+
 def check_low_space(target):
     """Run on a new 1 MiB scratch filesystem for each processor."""
     with tempfile.TemporaryDirectory(prefix="sedx-batch-space-") as directory:
@@ -423,7 +558,7 @@ def check_low_space(target):
             path.parent.mkdir()
             path.write_bytes(data)
         for processor in ("--streaming", "--no-streaming"):
-            common = [target / "sedx", "-B", processor, "--json"]
+            common = [target / "sedx", "-B", processor, "--json", "--jobs", "8"]
             one = subprocess.run([*common, "--dry-run", SCRIPT, inputs[0]],
                                  env=env, capture_output=True, timeout=15)
             assert one.returncode == 0, one.stderr
@@ -444,4 +579,11 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=Path, default=Path("target/release"))
     parser.add_argument("--low-space-only", action="store_true")
     args = parser.parse_args()
-    (check_low_space if args.low_space_only else check)(args.target.resolve())
+    target = args.target.resolve()
+    if args.low_space_only:
+        check_low_space(target)
+    else:
+        check(target, jobs=0)
+        check(target, jobs=8)
+        check_matrix(target)
+        check_source_tree(target)
