@@ -218,7 +218,10 @@ fn execute_command(
     let write_outputs = if dry_run {
         file_processor::in_memory::WriteOutputs::default()
     } else {
-        file_processor::in_memory::WriteOutputs::for_files(&commands, &file_paths)?
+        match file_processor::in_memory::WriteOutputs::for_files(&commands, &file_paths) {
+            Ok(outputs) => outputs,
+            Err((path, error)) => return report_processing_error(path, &error, expression, json),
+        }
     };
     for file_path in &file_paths {
         let metadata = match fs::metadata(file_path) {
@@ -374,11 +377,7 @@ fn execute_command(
                 diffs.push((diff, json_changes));
             }
             Err(error) => {
-                eprintln!("{}", format_processing_error(file_path, &error));
-                if json {
-                    DiffFormatter::write_json(io::stdout().lock(), &mut [], expression)?;
-                }
-                return Ok(ExitCode::FAILURE);
+                return report_processing_error(file_path, &error, expression, json);
             }
         }
     }
@@ -501,6 +500,19 @@ fn execute_command(
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+fn report_processing_error(
+    file_path: &std::path::Path,
+    error: &anyhow::Error,
+    expression: &str,
+    json: bool,
+) -> Result<ExitCode> {
+    eprintln!("{}", format_processing_error(file_path, error));
+    if json {
+        DiffFormatter::write_json(io::stdout().lock(), &mut [], expression)?;
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 fn format_processing_error(file_path: &std::path::Path, error: &anyhow::Error) -> String {

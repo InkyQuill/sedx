@@ -152,6 +152,62 @@ fn unreadable_input_file_surfaces_permission_error() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_input_with_script_writes_reports_json_before_any_write() {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().unwrap();
+    let dir = temp.path();
+    let home = dir.join("home");
+    let first = write_file(dir, "first", "1\n2\n");
+    let denied = write_file(dir, "denied", "1\n3\n");
+    let out = write_file(dir, "out", "old\n");
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    match fs::File::open(&denied) {
+        Ok(_) => {
+            eprintln!("skipping: the process can read a mode-000 file");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+    }
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for script in ["1w out", "9w out", "1,2W out", "9,10W out", "1{\nW out\n}"] {
+                for inputs in [&["denied"][..], &["first", "denied"][..]] {
+                    for preview in [&[][..], &["--dry-run"][..]] {
+                        let result = sedx_isolated(&home)
+                            .current_dir(dir)
+                            .env("LC_ALL", "C")
+                            .args([mode, dialect, "--json", "-e", "s/1/X/", "-e", script])
+                            .args(preview)
+                            .args(inputs)
+                            .assert()
+                            .code(1)
+                            .stderr(predicate::str::contains("Permission denied"))
+                            .stderr(predicate::str::contains("denied"));
+                        let report: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        assert_eq!(report["files"], serde_json::json!([]));
+                        assert_eq!(fs::read(&first).unwrap(), b"1\n2\n");
+                        assert_eq!(fs::read(&out).unwrap(), b"old\n");
+                        assert_eq!(
+                            fs::metadata(&denied).unwrap().permissions().mode() & 0o777,
+                            0
+                        );
+                        assert!(!home.join(".sedx/backups").exists());
+                    }
+                }
+            }
+        }
+    }
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&denied).unwrap(), b"1\n3\n");
+}
+
 #[test]
 fn invalid_substitution_flags_fail_before_any_edits() {
     let home = TempDir::new().unwrap();

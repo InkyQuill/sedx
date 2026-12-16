@@ -414,7 +414,10 @@ pub(crate) struct WriteOutputs {
 
 impl WriteOutputs {
     #[allow(dead_code, reason = "used by the CLI build of this module")]
-    pub(crate) fn for_files(commands: &[Command], paths: &[PathBuf]) -> Result<Self> {
+    pub(crate) fn for_files<'a>(
+        commands: &[Command],
+        paths: &'a [PathBuf],
+    ) -> Result<Self, (&'a Path, anyhow::Error)> {
         let mut entries = Vec::new();
         flatten_commands(commands, &mut entries);
         let mut outputs = Self::default();
@@ -427,13 +430,16 @@ impl WriteOutputs {
             let mut inputs = HashSet::new();
             let mut input_locations = HashSet::new();
             for path in paths {
-                if let Some(location) = path_policy::file_location(path)? {
+                let with_path = |error| (path.as_path(), error);
+                if let Some(location) = path_policy::file_location(path).map_err(with_path)? {
                     input_locations.insert(location);
                 }
-                if path_policy::validate_operand(path)?.is_some() {
-                    inputs.insert(path_policy::FileIdentity::of(&path_policy::open_input(
-                        path,
-                    )?)?);
+                if path_policy::validate_operand(path)
+                    .map_err(with_path)?
+                    .is_some()
+                {
+                    let input = path_policy::open_input(path).map_err(with_path)?;
+                    inputs.insert(path_policy::FileIdentity::of(&input).map_err(with_path)?);
                 }
             }
             outputs.inputs = Arc::new(inputs);
