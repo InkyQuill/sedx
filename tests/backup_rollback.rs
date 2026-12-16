@@ -844,55 +844,263 @@ fn oversized_snapshot_preserves_source_and_prior_history() {
     assert_eq!(std::fs::read(file).unwrap(), b"XXbefore\n");
 }
 
-#[test]
-fn unfinished_restore_is_resumed_once_and_retires_its_stages() {
-    let home = TempDir::new().unwrap();
-    let first = write_file(home.path(), "a", "foo\r\n");
-    let second = write_file(home.path(), "b", "foo without newline");
-    let edit = |a: &str, b: &str| {
-        sedx_isolated(home.path())
-            .args(["-B", &format!("s/{a}/{b}/")])
-            .args([&first, &second])
-            .assert()
-            .success();
+fn restore_file_state(path: &std::path::Path, contents: &[u8]) -> Value {
+    let permissions = std::fs::metadata(path).unwrap().permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.mode() & 0o7777
     };
-    edit("foo", "bar");
-    let older = newest_backup_id(home.path());
-    edit("bar", "baz");
-    let latest = newest_backup_id(home.path());
-    let token = "baca0b24-d45f-4343-8db5-330817071bf7";
-    // Reproduce the on-disk state after the first target was renamed and the
-    // process died before replacing the second target.
-    std::fs::write(&first, b"bar\r\n").unwrap();
-    let staged = write_file(
-        home.path(),
-        &format!(".sedx-restore-{token}-1"),
-        "bar without newline",
-    );
-    let store = backups_dir(home.path());
-    std::fs::write(
-        store.join(".restore"),
-        serde_json::json!({"id": latest, "token": token}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(store.join(".restore-ready"), "").unwrap();
+    #[cfg(not(unix))]
+    let permissions = u32::from(permissions.readonly());
+    serde_json::json!({"blake3": blake3::hash(contents).to_hex().to_string(), "permissions": permissions})
+}
 
-    sedx_isolated(home.path())
-        .arg("rollback")
-        .assert()
-        .success();
-    assert_eq!(std::fs::read(&first).unwrap(), b"bar\r\n");
-    assert_eq!(std::fs::read(&second).unwrap(), b"bar without newline");
-    assert!(!staged.exists());
-    assert!(!store.join(&latest).exists());
-    assert!(!store.join(".restore").exists());
-    assert_eq!(newest_backup_id(home.path()), older);
-    sedx_isolated(home.path())
-        .args(["backup", "restore", &older])
-        .assert()
-        .success();
-    assert_eq!(std::fs::read(first).unwrap(), b"foo\r\n");
-    assert_eq!(std::fs::read(second).unwrap(), b"foo without newline");
+#[test]
+fn interrupted_restore_validates_all_destinations_before_resuming() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for action in ["rollback", "restore", "prune", "maintenance"] {
+            for damage in ["none", "first", "second", "payload", "stage"] {
+                let home = TempDir::new().unwrap();
+                let root = home.path().canonicalize().unwrap();
+                let store = backups_dir(&root);
+                let before = [b"baz\r\n".as_slice(), b"baz without newline"];
+                let after = [b"bar\r\n".as_slice(), b"bar without newline"];
+                let paths = [
+                    write_file(&root, "a", "foo\r\n"),
+                    write_file(&root, "b", "foo without newline"),
+                ];
+
+                for expression in ["s/foo/bar/", "s/bar/baz/"] {
+                    sedx_isolated(&root)
+                        .args([mode, "-B", expression])
+                        .args(&paths)
+                        .assert()
+                        .success();
+                }
+                let latest = newest_backup_id(&root);
+                let earlier = std::fs::read_dir(&store)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| {
+                        entry.file_type().unwrap().is_dir() && entry.file_name() != latest.as_str()
+                    })
+                    .unwrap()
+                    .path();
+                let token = "baca0b24-d45f-4343-8db5-330817071bf7";
+                let targets: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        serde_json::json!({
+                            "destination": path,
+                            "before": restore_file_state(path, before[index]),
+                            "after": restore_file_state(path, after[index])
+                        })
+                    })
+                    .collect();
+                // Simulate the first atomic replacement having consumed its stage.
+                std::fs::write(&paths[0], after[0]).unwrap();
+                let stage = root.join(format!(".sedx-restore-{token}-1"));
+                std::fs::write(&stage, after[1]).unwrap();
+                std::fs::set_permissions(
+                    &stage,
+                    std::fs::metadata(&paths[1]).unwrap().permissions(),
+                )
+                .unwrap();
+                for (file, payload) in [
+                    (
+                        ".restore",
+                        serde_json::json!({"id": latest, "token": token}),
+                    ),
+                    (
+                        ".restore-ready",
+                        serde_json::json!({"token": token, "targets": targets}),
+                    ),
+                ] {
+                    std::fs::write(store.join(file), payload.to_string()).unwrap();
+                }
+
+                let mut expected = [after[0], before[1]];
+                if let Some(index) = ["first", "second"].iter().position(|case| *case == damage) {
+                    // Same length, so checking existence or size alone cannot detect it.
+                    expected[index] = if index == 0 {
+                        b"new\r\n"
+                    } else {
+                        b"new without newline"
+                    };
+                    std::fs::write(&paths[index], expected[index]).unwrap();
+                }
+                if damage == "payload" {
+                    std::fs::write(store.join(&latest).join("payloads/file-1.zst"), "damaged")
+                        .unwrap();
+                }
+                if damage == "stage" {
+                    std::fs::write(&stage, "damaged").unwrap();
+                }
+                let mut command = sedx_isolated(&root);
+                match action {
+                    "rollback" => command.arg("rollback"),
+                    "restore" => command.args(["backup", "restore", &latest]),
+                    "prune" => command.args(["backup", "prune", "--keep=0", "--force"]),
+                    _ => command
+                        .args(["backup", "maintenance", "--backup-dir"])
+                        .arg(&store)
+                        .arg("--state-dir")
+                        .arg(&root),
+                };
+                if damage != "none" {
+                    let diagnostic = match damage {
+                        "payload" => "Cannot resume restore",
+                        "stage" => "Prepared restore file changed",
+                        _ => "Rollback conflict",
+                    };
+                    command
+                        .assert()
+                        .code(1)
+                        .stderr(predicate::str::contains(diagnostic));
+                    assert!(stage.exists());
+                    assert!(earlier.exists());
+                    assert!(store.join(&latest).exists());
+                    assert!(store.join(".restore-ready").exists());
+                } else {
+                    command.assert().success();
+                    expected = after;
+                    assert!(!stage.exists());
+                    assert!(!store.join(&latest).exists());
+                    assert!(!store.join(".restore").exists());
+                    assert!(!store.join(".restore-ready").exists());
+                    if action != "prune" {
+                        assert!(earlier.exists());
+                    }
+                }
+                for (path, contents) in paths.iter().zip(expected) {
+                    assert_eq!(std::fs::read(path).unwrap(), contents);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_keeps_staged_and_recreated_files_private() {
+    use std::io::Write;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        process::{CommandExt, ExitStatusExt},
+    };
+    use std::process::Command;
+
+    let original = "foo\n".to_owned() + &"private line\n".repeat(128);
+    for mode in ["--streaming", "--no-streaming"] {
+        for format in ["zstd", "gzip", "raw"] {
+            for entry in ["rollback", "restore"] {
+                for deleted in [false, true] {
+                    let home = TempDir::new().unwrap();
+                    let root = home.path().canonicalize().unwrap();
+                    let file = write_file(&root, "input", &original);
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
+                        .unwrap();
+                    sedx_isolated(&root)
+                        .args([mode, "-B", "s/foo/bar/"])
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let store = backups_dir(&root);
+                    let id = newest_backup_id(&root);
+                    let archive = store.join(&id);
+                    if format != "zstd" {
+                        std::fs::remove_dir_all(archive.join("payloads")).unwrap();
+                        let name = if format == "gzip" {
+                            "input.gz"
+                        } else {
+                            "input"
+                        };
+                        if format == "gzip" {
+                            let mut encoder = flate2::write::GzEncoder::new(
+                                std::fs::File::create(archive.join(name)).unwrap(),
+                                flate2::Compression::default(),
+                            );
+                            encoder.write_all(original.as_bytes()).unwrap();
+                            encoder.finish().unwrap();
+                        } else {
+                            std::fs::write(archive.join(name), &original).unwrap();
+                        }
+                        std::fs::write(
+                            archive.join("operation.json"),
+                            serde_json::json!({
+                                "id": id, "timestamp": Timestamp::now(), "expression": "",
+                                "files": [{"original_path": file, "backup_path": name}]
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                    }
+                    if deleted {
+                        std::fs::remove_file(&file).unwrap();
+                    }
+
+                    let restore = |interrupt| {
+                        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                        command.env("SEDX_HOME", &root);
+                        if entry == "rollback" {
+                            command.arg("rollback");
+                        } else {
+                            command.args(["backup", "restore", &id]);
+                        }
+                        // SAFETY: the child performs only async-signal-safe libc calls before exec.
+                        unsafe {
+                            command.pre_exec(move || {
+                                libc::umask(0o022);
+                                if interrupt {
+                                    libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                                    let limit = libc::rlimit {
+                                        rlim_cur: 512,
+                                        rlim_max: 512,
+                                    };
+                                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                                        return Err(std::io::Error::last_os_error());
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        command.output().unwrap()
+                    };
+                    assert_eq!(restore(true).status.signal(), Some(libc::SIGXFSZ));
+                    let stage = std::fs::read_dir(&root)
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .find(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(".sedx-restore-")
+                        })
+                        .unwrap()
+                        .path();
+                    assert_eq!(std::fs::read(&stage).unwrap(), original.as_bytes()[..512]);
+                    assert_eq!(
+                        std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    assert!(archive.exists());
+                    if deleted {
+                        assert!(!file.exists());
+                    } else {
+                        assert!(read_file(&file).starts_with("bar\n"));
+                    }
+                    let output = restore(false);
+                    assert!(output.status.success(), "{output:?}");
+                    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+                    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, if deleted { 0o600 } else { 0o640 });
+                    assert!(!stage.exists());
+                    assert!(!archive.exists());
+                }
+            }
+        }
+    }
 }
 
 #[test]

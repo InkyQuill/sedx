@@ -289,7 +289,7 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 1. Validate metadata, archive membership and target paths.
 2. Record the restore ID and transaction token. Use the token to identify temporary files beside each target.
 3. Decode and validate the full operation before recording readiness. A crash before readiness leaves originals untouched and the next mutating store operation cleans the staged files.
-4. Use the ready journal to finish an interrupted replacement. Retire the snapshot after all targets are restored, then clear the journal.
+4. Record the expected contents and permissions of each target before and after the restore. An atomic replacement consumes its staged file, so recovery checks pending targets against their previous state and completed targets against their restored state. A conflict stops recovery before it replaces any remaining targets. Retire the snapshot after all targets are restored, then clear the journal.
 
 **Backup Metadata:**
 ```rust

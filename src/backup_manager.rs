@@ -345,16 +345,59 @@ struct RestoreJournal {
     token: Uuid,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RestoreFileState {
+    blake3: String,
+    permissions: u32,
+}
+
+impl RestoreFileState {
+    fn read(path: &Path) -> Result<Self> {
+        let file = open_regular_file(path)?;
+        let permissions = file.metadata()?.permissions();
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let permissions = u32::from(permissions.readonly());
+        let mut hasher = blake3::Hasher::new();
+        copy_and_hash(&mut BufReader::new(file), &mut std::io::sink(), &mut hasher)?;
+        Ok(Self {
+            blake3: hasher.finalize().to_hex().to_string(),
+            permissions,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestoreTarget {
+    destination: PathBuf,
+    before: Option<RestoreFileState>,
+    after: RestoreFileState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadyRestore {
+    token: Uuid,
+    targets: Vec<RestoreTarget>,
+}
+
 impl RestoreEntry {
     fn staged_path(&self, token: Uuid, index: usize) -> PathBuf {
         self.destination
             .with_file_name(format!(".sedx-restore-{token}-{index}"))
     }
 
-    fn stage(&self, path: &Path, store: &Path) -> Result<bool> {
+    fn destination_state(&self, store: &Path) -> Result<Option<RestoreFileState>> {
+        validate_destination(&self.destination, store)?
+            .map(|_| RestoreFileState::read(&self.destination))
+            .transpose()
+    }
+
+    fn decode(&self, mut out: impl Write) -> Result<()> {
         let source = open_regular_file(&self.source)?;
-        let metadata = validate_destination(&self.destination, store)?;
-        let mut file = fs::File::create_new(path)?;
         if let Some(integrity) = &self.integrity {
             let mut reader = BufReader::new(source);
             let mut compressed = blake3::Hasher::new();
@@ -367,20 +410,40 @@ impl RestoreEntry {
             reader.rewind()?;
             decode_zstd(
                 reader,
-                &mut file,
+                &mut out,
                 self.binding
                     .as_deref()
                     .context("Missing zstd destination binding")?,
                 integrity,
             )?;
         } else {
-            copy_payload(source, &mut file, self.compressed, self.binding.as_deref())?;
+            copy_payload(source, &mut out, self.compressed, self.binding.as_deref())?;
         }
-        if let Some(metadata) = &metadata {
+        Ok(())
+    }
+
+    fn stage(&self, path: &Path, store: &Path) -> Result<RestoreTarget> {
+        let before = self.destination_state(store)?;
+        let metadata = validate_destination(&self.destination, store)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        self.decode(&mut file)?;
+        if let Some(metadata) = metadata {
             file.set_permissions(metadata.permissions())?;
         }
         file.sync_all()?;
-        Ok(metadata.is_some())
+        sync_directory(path.parent().context("Restore stage has no parent")?)?;
+        Ok(RestoreTarget {
+            destination: self.destination.clone(),
+            before,
+            after: RestoreFileState::read(path)?,
+        })
     }
 }
 
@@ -766,11 +829,12 @@ impl BackupManager {
         }
 
         let entries = self.restore_entries(&journal.id)?;
-        let ready = validate_file(&self.backups_dir.join(".restore-ready"))?.is_some();
-        if ready {
-            // Validate and prepare all payloads again. This also covers a crash
-            // after moving one staged file but before persisting its directory.
-            self.apply_restore(&journal, &entries)?;
+        let ready = self.backups_dir.join(".restore-ready");
+        if validate_file(&ready)?.is_some() {
+            let ready: ReadyRestore = serde_json::from_reader(open_regular_file(&ready)?).context(
+                "Cannot verify interrupted rollback state; current files and snapshot retained",
+            )?;
+            self.apply_restore(&journal, &entries, &ready, true)?;
             Ok(Some(journal.id))
         } else {
             self.clean_restore_stages(&journal, &entries)?;
@@ -853,18 +917,12 @@ impl BackupManager {
         temp.as_file().sync_all()?;
         temp.persist_noclobber(self.backups_dir.join(".restore"))?;
         sync_directory(&self.backups_dir)?;
-        self.apply_restore(&journal, &entries)
-    }
-
-    fn apply_restore(&self, journal: &RestoreJournal, entries: &[RestoreEntry]) -> Result<()> {
-        let store = &self.backups_dir;
-        self.clean_restore_stages(journal, entries)?;
-        let staged = entries
+        let targets = entries
             .iter()
             .enumerate()
             .map(|(index, entry)| {
                 entry
-                    .stage(&entry.staged_path(journal.token, index), store)
+                    .stage(&entry.staged_path(journal.token, index), &self.backups_dir)
                     .with_context(|| {
                         format!(
                             "Failed to prepare restore of {}",
@@ -873,35 +931,98 @@ impl BackupManager {
                     })
             })
             .collect::<Result<Vec<_>>>();
-        let ready = store.join(".restore-ready");
-        let recovering = validate_file(&ready)?.is_some();
-        let staged = match staged {
-            Ok(staged) => staged,
+        let targets = match targets {
+            Ok(targets) => targets,
             Err(error) => {
-                self.clean_restore_stages(journal, entries)?;
-                if !recovering {
-                    self.clear_restore_journal()?;
-                }
+                self.clean_restore_stages(&journal, &entries)?;
+                self.clear_restore_journal()?;
                 return Err(error);
             }
         };
-        if !recovering {
-            fs::File::create_new(ready)?.sync_all()?;
-            sync_directory(store)?;
-        }
-        for (index, (entry, existed)) in entries.iter().zip(staged).enumerate() {
+        let ready = ReadyRestore {
+            token: journal.token,
+            targets,
+        };
+        let mut temp = NamedTempFile::new_in(&self.backups_dir)?;
+        serde_json::to_writer(&mut temp, &ready)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(self.backups_dir.join(".restore-ready"))?;
+        sync_directory(&self.backups_dir)?;
+        self.apply_restore(&journal, &entries, &ready, false)
+    }
+
+    fn apply_restore(
+        &self,
+        journal: &RestoreJournal,
+        entries: &[RestoreEntry],
+        ready: &ReadyRestore,
+        recovering: bool,
+    ) -> Result<()> {
+        let store = &self.backups_dir;
+        ensure!(
+            ready.token == journal.token && ready.targets.len() == entries.len(),
+            "Invalid rollback journal for backup {}",
+            journal.id
+        );
+        let mut pending = Vec::new();
+        for (index, (entry, target)) in entries.iter().zip(&ready.targets).enumerate() {
             let destination = &entry.destination;
-            let current = validate_destination(destination, store)?;
             ensure!(
-                current.is_some() == existed,
-                "Restore destination changed: {}",
-                destination.display()
+                target.destination == *destination,
+                "Rollback journal destination mismatch"
             );
-            let from = entry.staged_path(journal.token, index);
-            if existed {
-                fs::rename(from, destination)
+            let stage = entry.staged_path(journal.token, index);
+            // The same atomic rename that replaces a target consumes its stage.
+            // A missing stage therefore requires the target to match its restored state.
+            let expected = if validate_destination(&stage, store)?.is_some() {
+                ensure!(
+                    RestoreFileState::read(&stage)? == target.after,
+                    "Prepared restore file changed: {}",
+                    stage.display()
+                );
+                pending.push((entry, target, stage));
+                target.before.as_ref()
             } else {
-                publish_archive(&from, destination)
+                Some(&target.after)
+            };
+            ensure!(
+                entry.destination_state(store)?.as_ref() == expected,
+                "Rollback conflict: destination changed: {}. Backup {} retained.",
+                destination.display(),
+                journal.id
+            );
+            if recovering {
+                // A crash can leave a completed rename visible before the
+                // destination directory was synced.
+                sync_directory(
+                    destination
+                        .parent()
+                        .context("Restore destination has no parent")?,
+                )?;
+                let mut digest = blake3::Hasher::new();
+                entry.decode(&mut digest).with_context(|| {
+                    format!("Cannot resume restore of {}", destination.display())
+                })?;
+                ensure!(
+                    digest.finalize().to_hex().as_str() == target.after.blake3,
+                    "Backup payload changed during rollback: {}",
+                    destination.display()
+                );
+            }
+        }
+
+        for (entry, target, stage) in pending {
+            let destination = &entry.destination;
+            ensure!(
+                entry.destination_state(store)? == target.before,
+                "Rollback conflict: destination changed: {}. Backup {} retained.",
+                destination.display(),
+                journal.id
+            );
+            if target.before.is_some() {
+                fs::rename(stage, destination)
+            } else {
+                publish_archive(&stage, destination)
             }
             .with_context(|| format!("Failed to restore file: {}", destination.display()))?;
             sync_directory(
