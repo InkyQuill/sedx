@@ -494,7 +494,15 @@ fn parse_commands<'a>(
                 && rest.starts_with('\n')
                 && !parser.is_some_and(|p| p.script_boundaries_from_tail.contains(&rest.len()));
             let command_end = end + usize::from(has_substitution_crlf);
-            commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
+            let command = &input[..command_end];
+            // Standalone writes also support inline separators. Whitespace
+            // before those separators belongs to the surrounding script.
+            let command = if matches!(ch, 'w' | 'W') && rest.starts_with([';', '}']) {
+                command.trim_end()
+            } else {
+                command
+            };
+            commands.push(parse_command_at(command, pos, ch, parser)?);
             input = rest;
         }
     }
@@ -559,8 +567,8 @@ fn parse_command_at(
     {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
-    // A substitution delimiter may be whitespace, including at the end of the command.
-    let cmd = if matches!(char_at_pos, 's' | 'l') {
+    // Whitespace can be a substitution delimiter or part of a write filename.
+    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W') {
         cmd
     } else {
         cmd.trim_end()

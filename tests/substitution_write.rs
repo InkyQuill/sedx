@@ -88,6 +88,94 @@ fn substitution_write_reads_the_filename_to_the_physical_script_boundary() {
     assert_eq!(read_file(&dir.path().join("spaced ;#} name ")), "YoU\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn standalone_and_substitution_writes_share_the_exact_filename() {
+    // GNU sed 4.10 preserves the suffix on all three forms of write.
+    for dialect in ["-B", "-E"] {
+        for command in ["w", "W"] {
+            for suffix in ["", " ", "\t"] {
+                for mode in [None, Some("--streaming"), Some("--no-streaming")] {
+                    let dir = TempDir::new().unwrap();
+                    let name = format!("side{suffix}");
+                    let neighbor = write_file(dir.path(), "side", "old\n");
+                    let script = format!("{command}\t {name}\ns/a/b/w {name}");
+                    let mut cmd = sedx_isolated(dir.path());
+                    cmd.current_dir(dir.path()).args([dialect, "-e", &script]);
+                    if let Some(mode) = mode {
+                        let input = write_file(dir.path(), "input", "a\n");
+                        cmd.args([mode, "--force", "--no-backup"]).arg(&input);
+                        cmd.assert().success().stderr("");
+                        assert_eq!(read_file(&input), "b\n");
+                    } else {
+                        cmd.write_stdin("a\n")
+                            .assert()
+                            .success()
+                            .stdout("b\n")
+                            .stderr("");
+                    }
+                    assert_eq!(read_file(&dir.path().join(name)), "a\nb\n");
+                    if !suffix.is_empty() {
+                        assert_eq!(read_file(&neighbor), "old\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn substitution_write_flushes_aliased_names_in_reverse_open_order() {
+    // GNU sed 4.10 opens distinct names separately. When the shorter first
+    // write flushes last, the longer second write leaves a suffix on disk.
+    for (name, replacement, expected) in [
+        ("side", "ccc", "b\nccc\n"),
+        ("./side", "c", "b\n"),
+        ("./side", "ccc", "b\nc\n"),
+        ("alias", "c", "b\n"),
+        ("alias", "ccc", "b\nc\n"),
+    ] {
+        for (mode, jobs) in [
+            (None, None),
+            (Some("--streaming"), None),
+            (Some("--no-streaming"), None),
+            (Some("--streaming"), Some("--jobs=2")),
+            (Some("--no-streaming"), Some("--jobs=2")),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let side = write_file(dir.path(), "side", "old\n");
+            let alias = dir.path().join(name);
+            if name == "alias" {
+                std::fs::hard_link(&side, &alias).unwrap();
+            }
+            let script = format!("s/a/b/w side\ns/b/{replacement}/w {name}");
+            let rewritten = format!("{replacement}\n");
+            let mut cmd = sedx_isolated(dir.path());
+            cmd.current_dir(dir.path()).args(["-B", "-e", &script]);
+            if let Some(mode) = mode {
+                let input = write_file(dir.path(), "input", "a\n");
+                let control = write_file(dir.path(), "control", "zzz\n");
+                cmd.args(jobs)
+                    .args([mode, "--force", "--no-backup", "--json"])
+                    .args([&input, &control]);
+                let result = cmd.assert().success().stderr("");
+                let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+                assert_eq!(report["files"][0]["is_streaming"], mode == "--streaming");
+                assert_eq!(read_file(&input), rewritten);
+                assert_eq!(read_file(&control), "zzz\n");
+            } else {
+                cmd.write_stdin("a\n")
+                    .assert()
+                    .success()
+                    .stdout(rewritten)
+                    .stderr("");
+            }
+            assert_eq!(read_file(&side), expected, "{script:?}, {mode:?}, {jobs:?}");
+            assert_eq!(read_file(&alias), expected);
+        }
+    }
+}
+
 #[test]
 fn substitution_write_uses_both_file_processors_and_preserves_backup() {
     for mode in ["--streaming", "--no-streaming"] {

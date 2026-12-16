@@ -26,8 +26,7 @@ pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
             'm' | 'M' => out.multiline = true,
             ' ' | '\t' if has_write => (),
             'w' => {
-                let filename = flags[1..].split('\n').next().unwrap_or_default();
-                let filename = filename.trim_start_matches([' ', '\t']);
+                let filename = super::io::write_filename(&flags[1..]);
                 if filename.is_empty() {
                     bail!("substitution flag 'w' requires a filename");
                 }

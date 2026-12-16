@@ -518,6 +518,7 @@ impl WriteOutputs {
         let is_input =
             |identity| current_input == Some(identity) || self.inputs.contains(&identity);
         let mut outputs = self.outputs.lock().expect("script outputs lock");
+        let open_order = outputs.len();
         match outputs.entry(filename.to_owned()) {
             Entry::Occupied(entry) => {
                 return Ok(entry.get().identity.is_some_and(is_input));
@@ -561,6 +562,7 @@ impl WriteOutputs {
                 };
                 entry.insert(WriteOutput {
                     identity,
+                    open_order,
                     staged_position,
                     #[cfg(unix)]
                     writer: SideWriter::new(file).with_context(output_context)?,
@@ -618,24 +620,14 @@ impl WriteOutputs {
 
     pub(crate) fn flush(&self) -> Result<()> {
         let mut outputs = self.outputs.lock().expect("script outputs lock");
-        if let Some(staged) = &self.staged {
-            // GNU sed closes the latest opened output first. Aliases can share an inode.
-            for path in staged.lock().expect("staged outputs lock").names().rev() {
-                let name = path.to_str().expect("UTF-8 script output");
-                outputs
-                    .get_mut(name)
-                    .expect("prepared script output")
-                    .writer
-                    .flush()
-                    .with_context(|| format!("Cannot finish script output {}", path.display()))?;
-            }
-        } else {
-            for (name, output) in outputs.iter_mut() {
-                output
-                    .writer
-                    .flush()
-                    .with_context(|| ScriptOutputContext::new("finish", Path::new(name)))?;
-            }
+        // GNU sed closes the latest opened output first. Aliases can share an inode.
+        let mut ordered: Vec<_> = outputs.iter_mut().collect();
+        ordered.sort_unstable_by_key(|(_, output)| std::cmp::Reverse(output.open_order));
+        for (name, output) in ordered {
+            output
+                .writer
+                .flush()
+                .with_context(|| ScriptOutputContext::new("finish", Path::new(name)))?;
         }
         Ok(())
     }
@@ -643,6 +635,7 @@ impl WriteOutputs {
 
 struct WriteOutput {
     identity: Option<path_policy::FileIdentity>,
+    open_order: usize,
     staged_position: Option<(usize, u64)>,
     #[cfg(unix)]
     writer: SideWriter,
