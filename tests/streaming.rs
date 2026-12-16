@@ -566,7 +566,19 @@ fn stepped_change_emits_only_when_the_range_closes() {
                 )
             })
             .collect();
-        assert_eq!(edited, expected_edits, "{script}");
+        let mut removed = 0;
+        let expected_positions: Vec<_> = expected_edits
+            .iter()
+            .map(|&(source, kind)| {
+                if kind == deleted {
+                    removed += 1;
+                    (source, kind)
+                } else {
+                    (source - removed, kind)
+                }
+            })
+            .collect();
+        assert_eq!(edited, expected_positions, "{script}");
         assert_eq!(read_file(&file), input);
 
         sedx_isolated(dir)

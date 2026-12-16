@@ -4,8 +4,8 @@ use crate::command::Command;
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
     RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
-    deleted_line, flatten_commands, original_line_text, output_line_text,
-    reports_replacement_source, source_line_content, write_record,
+    deleted_line, flatten_commands, original_line_text, output_line_text, source_line_content,
+    write_record,
 };
 use crate::path_policy;
 use anyhow::{Context, Result};
@@ -204,7 +204,6 @@ fn record_selected_pattern(
     input: std::ops::Range<usize>,
     output_start: Option<usize>,
     replacement: Option<usize>,
-    report_replacement_source: bool,
 ) -> Result<()> {
     if let (Some(spool), Some(start), Some(end), Some(prefixes)) = (
         spool,
@@ -218,7 +217,6 @@ fn record_selected_pattern(
                 input,
                 output: start - 1..end - 1,
                 replacement: replacement.map(|line| line - 1),
-                report_replacement_source,
                 selection: Some(std::mem::take(prefixes)),
             },
         )?;
@@ -620,7 +618,6 @@ impl StreamProcessor {
             let mut suppress_default_output = false;
             let mut change_replacement = None;
             let mut replacement_position = None;
-            let mut report_replacement_source = false;
             let mut pattern_output_line = None;
 
             let mut next_index = 0;
@@ -699,13 +696,11 @@ impl StreamProcessor {
                     Command::Change { text, .. } => {
                         if selection == RangeMatch::End {
                             replacement_position = writer.next_line;
-                            report_replacement_source = reports_replacement_source(cmd);
                             let replacement_line = writer.report_line();
                             writer
                                 .emit(text, true)
                                 .context("Failed to write changed line")?;
-                            change_replacement = replacement_line
-                                .map(|line| (line, text, report_replacement_source));
+                            change_replacement = replacement_line.map(|line| (line, text));
                         }
                         skip_line = true;
                         break;
@@ -765,7 +760,6 @@ impl StreamProcessor {
                                     input_start..line_num,
                                     output_start,
                                     None,
-                                    false,
                                 )?;
                                 input_start = line_num;
                                 line_num += 1;
@@ -916,7 +910,6 @@ impl StreamProcessor {
                             input: input_start - 1..line_num,
                             output: start - 1..end - 1,
                             replacement: replacement_position.map(|line| line - 1),
-                            report_replacement_source,
                             selection: None,
                         },
                     )?;
@@ -924,14 +917,13 @@ impl StreamProcessor {
                 if collect_changes {
                     self.flush_buffer_to_changes(&mut changes);
                     let originals = current_original_line.split('\n');
-                    if let Some((output_line, replacement, stepped)) = change_replacement {
+                    if let Some((output_line, replacement)) = change_replacement {
                         let new = replacement.split('\n');
                         if originals.clone().ne(new.clone()) || !original_bytes.ends_with('\n') {
                             let edit = PatternEdit {
                                 input: input_start - 1..line_num,
                                 output: output_line - 1..output_line - 1 + new.clone().count(),
                                 replacement: Some(output_line - 1),
-                                report_replacement_source: stepped,
                                 selection: None,
                             };
                             changes.extend(
@@ -988,7 +980,6 @@ impl StreamProcessor {
                     input_start..line_num,
                     output_start,
                     replacement_position,
-                    report_replacement_source,
                 )?;
             }
             self.write_appended_lines(&mut writer, &mut changes, &mut appended_after)?;
@@ -1008,7 +999,6 @@ impl StreamProcessor {
                             input: line_num..line_num,
                             output: output - 1..output - 1,
                             replacement: None,
-                            report_replacement_source: false,
                             selection: None,
                         },
                     )?;
@@ -1090,7 +1080,6 @@ impl StreamProcessor {
                 input: input_start..position.input_end,
                 output: output_start..output_start + new.len(),
                 replacement: None,
-                report_replacement_source: false,
                 selection: Some(vec![SelectedPrefix {
                     output_start,
                     sources,

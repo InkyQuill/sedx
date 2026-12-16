@@ -1800,7 +1800,152 @@ fn rejects_malformed_addresses_before_writing() {
 }
 
 #[test]
-fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
+fn equivalent_range_changes_use_the_same_report_coordinates() {
+    let row = |line_number, change_type, content, old_content: Option<&str>| {
+        json!({"line_number": line_number, "change_type": change_type,
+               "content": content, "old_content": old_content})
+    };
+    let deleted = |number, text| row(number, "deleted", text, None);
+    let modified = |number, old, text| row(number, "modified", text, Some(old));
+    let four = "1\n2\n3\n4\n";
+    for (scripts, input, rewritten, expected, diff) in [
+        (
+            &[r"1,3c\X", r"1~9,3c\X", "1~9,3{\n1,3c\\X\n}"][..],
+            four,
+            "X\n4\n",
+            vec![deleted(1, "1"), deleted(2, "2"), modified(1, "3", "X")],
+            &["L1: - 1", "L2: - 2", "L1: ~ X"][..],
+        ),
+        (
+            &[r"/^[135]$/,3c\X", r"1~2,3c\X"],
+            "1\n2\n3\n4\n5\n6\n",
+            "X\n4\nX\n6\n",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "2"),
+                modified(1, "3", "X"),
+                modified(3, "5", "X"),
+            ],
+            &["L1: - 1", "L2: - 2", "L1: ~ X", "L3: ~ X"],
+        ),
+        (
+            &["1d\n2,4c\\\nX\\\nY\n", "1d\n2~9,4c\\\nX\\\nY\n"],
+            "1\ndup\ndup\ndup\n5\n",
+            "X\nY\n5\n",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "dup"),
+                deleted(3, "dup"),
+                modified(1, "dup", "X"),
+                row(2, "added", "Y", None),
+            ],
+            &["L1: - 1", "L2: - dup", "L3: - dup", "L1: ~ X", "L2: + Y"],
+        ),
+        (
+            &[r"1,9c\X", r"1~9,9c\X"],
+            four,
+            "",
+            vec![
+                deleted(1, "1"),
+                deleted(2, "2"),
+                deleted(3, "3"),
+                deleted(4, "4"),
+            ],
+            &["L1: - 1", "L2: - 2", "L3: - 3", "L4: - 4"],
+        ),
+        (&[r"1c\1", r"1,1c\1", r"1~9,1c\1"], four, four, vec![], &[]),
+    ] {
+        for &script in scripts {
+            let scratch = tempdir().unwrap();
+            let dir = scratch.path();
+            fs::write(dir.join("script.sed"), script).unwrap();
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                    let gnu = run(
+                        Command::new(program)
+                            .args(dialect.gnu_flag())
+                            .args(["-f", "script.sed"]),
+                        dir,
+                        "C",
+                        input.as_bytes(),
+                    )
+                    .unwrap();
+                    assert!(
+                        gnu.status.success() && gnu.stderr.is_empty(),
+                        "{script:?}: {gnu:?}"
+                    );
+                    assert_eq!(gnu.stdout, rewritten.as_bytes(), "{script:?}");
+                }
+                for mode in ["--streaming", "--no-streaming"] {
+                    for context in ["--no-context", "--context=1"] {
+                        let file = dir.join("input");
+                        for (format, preview, answer) in [
+                            ("--json", true, &b""[..]),
+                            ("--json", false, &b""[..]),
+                            ("--interactive", true, &b""[..]),
+                            ("--interactive", false, &b"y\n"[..]),
+                        ] {
+                            fs::write(&file, input).unwrap();
+                            let mut args =
+                                vec![dialect.sedx_flag(), mode, context, "-f", "script.sed"];
+                            if preview {
+                                args.push("--dry-run");
+                            } else if format == "--json" {
+                                args.extend(["--force", "--no-backup"]);
+                            }
+                            if format == "--json" || !preview {
+                                args.push(format);
+                            }
+                            args.push("input");
+                            let report = contract_command_with_input(dir, &args, answer);
+                            let label = (script, &args);
+                            if format == "--json" {
+                                let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+                                let file = &report["files"][0];
+                                assert_eq!(
+                                    file["is_streaming"],
+                                    mode == "--streaming",
+                                    "{label:?}"
+                                );
+                                let changes: Vec<_> = file["changes"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|change| change["change_type"] != "unchanged")
+                                    .collect();
+                                assert_eq!(
+                                    changes,
+                                    expected.iter().collect::<Vec<_>>(),
+                                    "{label:?}"
+                                );
+                            } else {
+                                let text = String::from_utf8(report.stdout).unwrap();
+                                let changes: Vec<_> = text
+                                    .lines()
+                                    .filter(|line| {
+                                        line.split_once(": ").is_some_and(|(number, content)| {
+                                            number
+                                                .strip_prefix('L')
+                                                .is_some_and(|n| n.parse::<usize>().is_ok())
+                                                && content.starts_with(['-', '+', '~'])
+                                        })
+                                    })
+                                    .collect();
+                                assert_eq!(changes, diff, "{label:?}");
+                            }
+                            let bytes = if preview { input } else { rewritten };
+                            assert_eq!(fs::read(&file).unwrap(), bytes.as_bytes(), "{label:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stepped_change_reports_output_positions_and_closing_source_content() {
     let cases: Vec<Case> = serde_json::from_str(CORPUS).unwrap();
     for mode in ["--streaming", "--no-streaming"] {
         for (case_id, changed_lines) in [
@@ -1837,11 +1982,13 @@ fn stepped_change_reports_the_closing_source_record_and_rolls_back() {
             assert_eq!(report["printed_lines"], json!([]));
             let changes = report["changes"].as_array().unwrap();
             assert_eq!(changes.len(), 6);
+            let mut output_number = 0;
             for (index, change) in changes.iter().enumerate() {
                 let number = index + 1;
                 let original = number.to_string();
                 let expected = if changed_lines.contains(&original.as_str()) {
-                    json!({"line_number": number, "change_type": "modified", "content": "X", "old_content": original})
+                    output_number += 1;
+                    json!({"line_number": output_number, "change_type": "modified", "content": "X", "old_content": original})
                 } else {
                     json!({"line_number": number, "change_type": "deleted", "content": original, "old_content": null})
                 };
