@@ -266,7 +266,8 @@ fn record_selected_patterns(
         let append_start = output;
         output += lines[event_end..next_event]
             .iter()
-            .map(|line| line.split('\n').count())
+            .zip(&kinds[event_end..next_event])
+            .map(|(line, kind)| output_line_count(line, *kind))
             .sum::<usize>();
         if output != append_start {
             edits.push(PatternEdit::insertion(input_end, append_start..output));
@@ -484,6 +485,37 @@ impl Emission {
             Self::Line(record) => record.text,
             Self::Raw(text) => text,
         }
+    }
+}
+
+fn align_joined_output(edits: &mut Vec<PatternEdit>, output: &[Emission], input_len: usize) {
+    let mut partial_rows = Vec::new();
+    let mut logical_end = 0;
+    for emission in output {
+        let count = emission.line_count();
+        logical_end += count;
+        if matches!(emission, Emission::Raw(text) if count != 0 && !text.ends_with('\n')) {
+            partial_rows.push(logical_end - 1);
+        }
+    }
+    if partial_rows.is_empty() {
+        return;
+    }
+
+    // A raw fragment shares the next emission's first row and its origin.
+    // Collapse its logical slot even when intervening cycles emit nothing.
+    let physical = |index| index - partial_rows.partition_point(|&row| row < index);
+    for edit in edits.iter_mut() {
+        edit.output = physical(edit.output.start)..physical(edit.output.end);
+        edit.replacement = edit.replacement.map(physical);
+        for prefix in edit.selection.iter_mut().flatten() {
+            prefix.output_start = physical(prefix.output_start);
+        }
+    }
+    if partial_rows.last() == Some(&(logical_end - 1)) {
+        // At EOF the remaining fragment is an added row, after any deletions.
+        let end = physical(logical_end);
+        edits.push(PatternEdit::insertion(input_len, end..end + 1));
     }
 }
 
@@ -1155,14 +1187,12 @@ impl FileProcessor {
             }
             return Ok((suppressed_lines, ranges.effects));
         }
-        // An unterminated raw payload can share a physical line with the
-        // next emission. Recompute the diff from bytes in that case.
-        if full_output
-            .iter()
-            .any(|event| matches!(event, Emission::Raw(text) if !text.ends_with('\n')))
-            && let Some(edits) = edits
+        if let Some(edits) = edits
+            && full_output.iter().any(
+                |event| matches!(event, Emission::Raw(text) if !text.is_empty() && !text.ends_with('\n')),
+            )
         {
-            edits.clear();
+            align_joined_output(edits, &full_output, state.line_iter.total_lines());
         }
         Ok((full_output, ranges.effects))
     }

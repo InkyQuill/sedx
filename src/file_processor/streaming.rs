@@ -581,7 +581,13 @@ impl StreamProcessor {
             .any(|change| change.change_type != ChangeType::Unchanged);
         if !has_cycle_changes {
             diff.changes.clear();
-            compare_rewrite_lines(reader, output, edit_records, Some(on_change))?;
+            compare_rewrite_lines(
+                reader,
+                output,
+                edit_records,
+                Some(on_change),
+                self.no_default_output && self.effects.quit && self.raw_append_written,
+            )?;
         }
         Ok((diff, !preserve_input && !self.preview_selection))
     }
@@ -621,6 +627,7 @@ impl StreamProcessor {
                         diff.changes.push(change);
                         Ok(())
                     }),
+                    false,
                 )?;
             } else {
                 diff.changes
@@ -1335,6 +1342,7 @@ fn compare_rewrite_lines(
     mut output: impl BufRead,
     mut edits: impl Iterator<Item = serde_json::Result<PatternEdit>>,
     mut on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
+    discard_unread_input: bool,
 ) -> Result<bool> {
     let mut changed = false;
     let mut original = Vec::new();
@@ -1393,9 +1401,13 @@ fn compare_rewrite_lines(
         {
             input.read_until(b'\n', &mut original)?;
         }
-        if next_edit
-            .as_ref()
-            .is_none_or(|edit| output_index < edit.output.start)
+        // After the quiet quit anchor, a remaining raw fragment is an
+        // insertion. Unread input cannot supply its origin.
+        let follows_quit = discard_unread_input && next_edit.is_none();
+        if (!follows_quit || original.is_empty())
+            && next_edit
+                .as_ref()
+                .is_none_or(|edit| output_index < edit.output.start)
         {
             output.read_until(b'\n', &mut rewritten)?;
         }

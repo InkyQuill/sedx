@@ -3292,19 +3292,22 @@ fn raw_append_join_preserves_origins_of_shifted_rows() {
     let input = b"1\n2\n3\n";
     // A final \c consumes the append's LF and emits J, joining the next
     // output row. The second command can shift rows or supply the joined row.
-    for (script, expected, changes) in [
+    for (script, quiet, expected, changes) in [
         (
             "2a\\X\\c\n1i\\Y\\tZ",
+            false,
             "Y\tZ\n1\n2\nXJ3\n",
             json!([["added", 1, "Y\tZ", null], ["modified", 4, "XJ3", "3"]]),
         ),
         (
             "1a\\X\\c\n2c\\Y\\nZ",
+            false,
             "1\nXJY\nZ\n3\n",
             json!([["modified", 2, "XJY", "2"], ["added", 3, "Z", null]]),
         ),
         (
             "2a\\X\\c\n1c\\Y\\nZ",
+            false,
             "Y\nZ\n2\nXJ3\n",
             json!([
                 ["modified", 1, "Y", "1"],
@@ -3314,37 +3317,141 @@ fn raw_append_join_preserves_origins_of_shifted_rows() {
         ),
         (
             "2a\\X\\c\n1d",
+            false,
             "2\nXJ3\n",
             json!([["deleted", 1, "1", null], ["modified", 2, "XJ3", "3"]]),
         ),
         (
             "1a\\W\\nX\\c\n2i\\Y",
+            false,
             "1\nW\nXJY\n2\n3\n",
             json!([["added", 2, "W", null], ["added", 3, "XJY", null]]),
         ),
         (
             "3a\\W\\nX\\c",
+            false,
             "1\n2\n3\nW\nXJ",
             json!([["added", 4, "W", null], ["added", 5, "XJ", null]]),
+        ),
+        (
+            "1a\\X\\c\n2d",
+            false,
+            "1\nXJ3\n",
+            json!([["deleted", 2, "2", null], ["modified", 2, "XJ3", "3"]]),
+        ),
+        (
+            "1a\\W\\nX\\c",
+            false,
+            "1\nW\nXJ2\n3\n",
+            json!([["added", 2, "W", null], ["modified", 3, "XJ2", "2"]]),
+        ),
+        (
+            "1a\\W\\nX\\c\n2c\\Y",
+            false,
+            "1\nW\nXJY\n3\n",
+            json!([["added", 2, "W", null], ["modified", 3, "XJY", "2"]]),
+        ),
+        (
+            "1a\\X\\c\n2Q",
+            false,
+            "1\nXJ",
+            json!([
+                ["deleted", 2, "2", null],
+                ["deleted", 3, "3", null],
+                ["added", 2, "XJ", null]
+            ]),
+        ),
+        (
+            "1a\\X\\c\n2p",
+            true,
+            "XJ2\n",
+            json!([
+                ["deleted", 1, "1", null],
+                ["modified", 1, "XJ2", "2"],
+                ["deleted", 3, "3", null]
+            ]),
+        ),
+        (
+            "1a\\X\\c\n2c\\Y",
+            true,
+            "XJY\n",
+            json!([
+                ["deleted", 1, "1", null],
+                ["modified", 1, "XJY", "2"],
+                ["deleted", 3, "3", null]
+            ]),
+        ),
+        (
+            "1a\\X\\c\n2i\\Y",
+            true,
+            "XJY\n",
+            json!([
+                ["deleted", 1, "1", null],
+                ["added", 1, "XJY", null],
+                ["deleted", 2, "2", null],
+                ["deleted", 3, "3", null]
+            ]),
+        ),
+        (
+            "1a\\X\\c\n2a\\Y\\c\n2d",
+            false,
+            "1\nXJYJ3\n",
+            json!([["deleted", 2, "2", null], ["modified", 2, "XJYJ3", "3"]]),
+        ),
+        (
+            "1a\\W\\nX\\c\n1n\n2p",
+            true,
+            "W\nXJ2\n",
+            json!([
+                ["deleted", 1, "1", null],
+                ["added", 1, "W", null],
+                ["modified", 2, "XJ2", "2"],
+                ["deleted", 3, "3", null]
+            ]),
+        ),
+        (
+            "1a\\X\\c\n2Q",
+            true,
+            "XJ",
+            json!([
+                ["deleted", 1, "1", null],
+                ["deleted", 2, "2", null],
+                ["deleted", 3, "3", null],
+                ["added", 1, "XJ", null]
+            ]),
         ),
     ] {
         fs::write(dir.join("text.sed"), script).unwrap();
         for locale in ["C", "en_US.utf8"] {
             for source in [["-e", script], ["-f", "text.sed"]] {
+                let script_args: Vec<_> = quiet.then_some("-n").into_iter().chain(source).collect();
                 for dialect in ["-B", "-E"] {
                     if let Some(output) =
-                        gnu_text_output(dir, locale, dialect, &source, input, None)
+                        gnu_text_output(dir, locale, dialect, &script_args, input, None)
                     {
                         assert_eq!(output.status.code(), Some(0), "{source:?}: {output:?}");
                         assert!(output.stderr.is_empty(), "{output:?}");
                         assert_eq!(output.stdout, expected.as_bytes(), "{source:?}");
                     }
+                    let stdout = run(
+                        common::sedx_isolated(&dir.join("state"))
+                            .arg(dialect)
+                            .args(&script_args),
+                        dir,
+                        locale,
+                        input,
+                    )
+                    .unwrap();
+                    assert_eq!(stdout.status.code(), Some(0), "{script_args:?}: {stdout:?}");
+                    assert!(stdout.stderr.is_empty(), "{stdout:?}");
+                    assert_eq!(stdout.stdout, expected.as_bytes(), "{script_args:?}");
+
                     for mode in ["--streaming", "--no-streaming"] {
                         let path = dir.join("input");
                         for preview in [true, false] {
                             fs::write(&path, input).unwrap();
                             let mut args = vec![dialect];
-                            args.extend(source);
+                            args.extend(&script_args);
                             args.extend([mode, "--force", "--no-backup", "--json"]);
                             args.extend(preview.then_some("--dry-run"));
                             args.push("input");
