@@ -1139,6 +1139,73 @@ fn zero_width_prefix_keeps_the_original_record_origin() {
 }
 
 #[test]
+fn insert_and_append_at_eof_match_gnu_sed() {
+    let dir = tempdir().unwrap();
+    // The address selects the last record ($), or the first record (1)
+    // for the control. The backslash after i/a introduces the added text.
+    for (input, address, command, before, after, first_added, added_lf) in [
+        ("aa\nbb", "$", 'i', "aa\n", "bb", 2, false),
+        ("aa\nbb", "$", 'a', "aa\nbb\n", "", 3, true),
+        ("bb", "$", 'i', "", "bb", 1, false),
+        ("bb", "$", 'a', "bb\n", "", 2, true),
+        ("aa\nbb\n", "$", 'i', "aa\n", "bb\n", 2, false),
+        ("aa\nbb\n", "$", 'a', "aa\nbb\n", "", 3, false),
+        ("", "$", 'i', "", "", 1, false),
+        ("", "$", 'a', "", "", 1, false),
+        ("aa\nbb", "1", 'i', "", "aa\nbb", 1, false),
+    ] {
+        // A backslash followed by a physical script newline continues the text.
+        for (text, lines) in [("M", &["M"][..]), ("M\\\nW", &["M", "W"][..])] {
+            let script = format!("{address}{command}\\{text}");
+            let args = ["-e", &script];
+            let mut rewritten = before.to_owned();
+            let mut changes = Vec::new();
+            let mut report = String::new();
+            if added_lf {
+                let last = first_added - 1;
+                changes.push(json!({"line_number": last, "change_type": "modified",
+                                    "content": "bb", "old_content": "bb"}));
+                report.push_str(&format!("L{last}: ~ bb\n"));
+            }
+            if !input.is_empty() {
+                for (offset, line) in lines.iter().enumerate() {
+                    let number = first_added + offset;
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                    changes.push(json!({"line_number": number, "change_type": "added",
+                                        "content": line, "old_content": null}));
+                    report.push_str(&format!("L{number}: + {line}\n"));
+                }
+            }
+            rewritten.push_str(after);
+
+            check_gnu_side_effect_script(
+                dir.path(),
+                "-B",
+                &args,
+                input.as_bytes(),
+                rewritten.as_bytes(),
+            );
+            assert_eq!(
+                contract_command_with_input(dir.path(), &["-B", "-e", &script], input.as_bytes())
+                    .stdout,
+                rewritten.as_bytes(),
+                "{script} {input:?}",
+            );
+            check_record_reports(
+                &script,
+                false,
+                input,
+                &rewritten,
+                None,
+                &json!(changes),
+                &report,
+            );
+        }
+    }
+}
+
+#[test]
 fn queued_append_reports_the_separator_written_before_it() {
     for (input, content, rewritten) in [
         ("a", "a", "a\nM\n"),
@@ -1685,9 +1752,14 @@ fn check_record_reports(
                 text.contains(expected_text),
                 "{mode} {script} {input:?}: {text:?}"
             );
-            assert!(text.contains(&format!(
-                "Total: {total} changes ({modified} modified, {added} added, {deleted} deleted)"
-            )));
+            let summary = if total == 0 {
+                "Total: 0 changes".to_owned()
+            } else {
+                format!(
+                    "Total: {total} changes ({modified} modified, {added} added, {deleted} deleted)"
+                )
+            };
+            assert!(text.lines().any(|line| line == summary), "{text:?}");
         }
         assert_eq!(
             fs::read(dir.path().join("preview")).unwrap(),
