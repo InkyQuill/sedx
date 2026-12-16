@@ -2752,6 +2752,135 @@ fn incomplete_delimited_fields_stop_at_script_source_boundary() {
 }
 
 #[test]
+fn command_arguments_stop_at_script_source_boundary() {
+    let input = b"X\n";
+    for (first, second, expected, writes_side_file) in [
+        (":x\\", "s/X/Y/\n", Some("Y\n"), false),
+        (":x\\", "}", None, false),
+        ("2b x\\", "s/X/Y/\n:x\\", Some("Y\n"), false),
+        ("2t x\\", "s/X/Y/\n:x\\", Some("Y\n"), false),
+        ("2T x\\", "s/X/Y/\n:x\\", Some("Y\n"), false),
+        ("r r\\", "s/X/Y/\n", Some("Y\nR\n"), false),
+        ("R r\\", "s/X/Y/\n", Some("Y\nR\n"), false),
+        ("w out\\", "d", Some(""), true),
+        ("W out\\", "d", Some(""), true),
+        (":x\\\n", "s/X/Y/\n", Some("Y\n"), false),
+        ("1,1r r\\", "s/X/Y/\n", Some("Y\nR\n"), false),
+    ] {
+        let dir = tempdir().unwrap();
+        let dir = dir.path();
+        let path = dir.join("input");
+        let side = dir.join("out\\");
+        fs::write(dir.join("r\\"), b"R\n").unwrap();
+        fs::write(dir.join("first.sed"), first).unwrap();
+        fs::write(dir.join("second.sed"), second).unwrap();
+
+        for sources in [
+            ["-e", first, "-e", second],
+            ["-e", first, "-f", "second.sed"],
+            ["-f", "first.sed", "-e", second],
+            ["-f", "first.sed", "-f", "second.sed"],
+        ] {
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                let status = i32::from(expected.is_none());
+                let expected_bytes = expected.unwrap_or_default().as_bytes();
+                if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                    let output = run(
+                        Command::new(program).args(dialect.gnu_flag()).args(sources),
+                        dir,
+                        "C",
+                        input,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(status),
+                        "{sources:?}: {output:?}"
+                    );
+                    assert_eq!(output.stdout, expected_bytes, "{sources:?}");
+                    assert_eq!(output.stderr.is_empty(), expected.is_some(), "{sources:?}");
+                    if writes_side_file {
+                        assert_eq!(fs::read(&side).unwrap(), input);
+                        fs::remove_file(&side).unwrap();
+                    }
+                }
+                for mode in MODES {
+                    for preview in [false, true] {
+                        if preview && mode.flag().is_none() {
+                            continue;
+                        }
+                        let context = (first, second, sources, dialect, mode, preview);
+                        let mut command = common::sedx_isolated(&dir.join("state"));
+                        command.arg(dialect.sedx_flag()).args(sources);
+                        if let Some(flag) = mode.flag() {
+                            fs::write(&path, input).unwrap();
+                            command.args([flag, "--force", "--no-backup", "--json", "input"]);
+                        }
+                        command.args(preview.then_some("--dry-run"));
+                        let output = run(&mut command, dir, "C", input).unwrap();
+                        assert_eq!(
+                            output.status.code(),
+                            Some(status),
+                            "{context:?}: {output:?}"
+                        );
+                        assert_eq!(output.stderr.is_empty(), expected.is_some(), "{context:?}");
+                        if mode.flag().is_none() || expected.is_none() {
+                            assert_eq!(output.stdout, expected_bytes, "{context:?}");
+                        } else {
+                            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            let file = &report["files"][0];
+                            assert_eq!(file["is_streaming"], false, "{context:?}");
+                            let expected_changes = if writes_side_file {
+                                vec![("deleted", "X")]
+                            } else if expected_bytes.ends_with(b"R\n") {
+                                vec![("modified", "Y"), ("added", "R")]
+                            } else {
+                                vec![("modified", "Y")]
+                            };
+                            let changes: Vec<_> = file["changes"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|change| {
+                                    (
+                                        change["change_type"].as_str().unwrap(),
+                                        change["content"].as_str().unwrap(),
+                                    )
+                                })
+                                .collect();
+                            assert_eq!(changes, expected_changes, "{context:?}");
+                        }
+                        if mode.flag().is_some() {
+                            let bytes = if preview || expected.is_none() {
+                                input.as_slice()
+                            } else {
+                                expected_bytes
+                            };
+                            assert_eq!(fs::read(&path).unwrap(), bytes, "{context:?}");
+                        }
+                        if writes_side_file && !preview {
+                            assert_eq!(fs::read(&side).unwrap(), input, "{context:?}");
+                            fs::remove_file(&side).unwrap();
+                        }
+                        assert!(
+                            fs::read_dir(dir).unwrap().all(|entry| {
+                                !entry
+                                    .unwrap()
+                                    .file_name()
+                                    .to_string_lossy()
+                                    .starts_with("out")
+                            }),
+                            "{context:?}: unexpected output file"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn text_commands_distinguish_script_file_eof_from_physical_lf() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

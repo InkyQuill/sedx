@@ -435,6 +435,14 @@ fn parse_commands<'a>(
                 input = &args[source_args.len() - rest.len()..];
                 continue;
             }
+            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
+            // A trailing backslash in a label or filename cannot escape
+            // the synthetic LF and absorb the next source's command.
+            let trailing_end = if has_literal_braces {
+                source.len()
+            } else {
+                input.len()
+            };
             let trailing = match ch {
                 's' => {
                     let source_args = &source[args_start..];
@@ -448,9 +456,8 @@ fn parse_commands<'a>(
                     )?;
                     tail
                 }
-                _ => args,
+                _ => &input[args_start..trailing_end],
             };
-            let has_literal_braces = matches!(ch, 'r' | 'R' | 'w' | 'W' | ':' | 'b' | 't' | 'T');
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
             let separator = find_unescaped(trailing, |ch| {
@@ -464,7 +471,7 @@ fn parse_commands<'a>(
                 }
                 false
             });
-            let end = input.len() - trailing.len() + separator.unwrap_or(trailing.len());
+            let end = trailing_end - trailing.len() + separator.unwrap_or(trailing.len());
             let rest = &input[end..];
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
