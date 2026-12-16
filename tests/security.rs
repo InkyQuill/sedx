@@ -33,12 +33,15 @@ impl Backup {
             .args([&first, &second])
             .assert()
             .success();
-        let dir = fs::read_dir(root.join(".sedx/backups"))
+        let mut snapshots = fs::read_dir(root.join(".sedx/backups"))
             .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().unwrap().is_dir());
+        let dir = snapshots
             .next()
-            .unwrap()
-            .unwrap()
+            .expect("one published backup directory")
             .path();
+        assert!(snapshots.next().is_none(), "expected exactly one backup");
         let id = dir.file_name().unwrap().to_str().unwrap().into();
         let metadata =
             serde_json::from_slice(&fs::read(dir.join("operation.json")).unwrap()).unwrap();
