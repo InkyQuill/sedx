@@ -43,8 +43,10 @@ ef$
 `\t` shows the tab and `\\` shows the literal backslash. A trailing backslash
 continues the listing on the next output line. `$` marks the end of a buffer.
 Use `-l 0` before the script to turn off wrapping for commands without their
-own width. Pass a filename and `--json` to collect the listings in
-`printed_lines` while preserving the original file.
+own width. With a filename and `--json`, a script that only lists lines
+collects them in `printed_lines` and preserves the file. If the script also
+edits or selects lines for writing, the file receives the result of those
+commands, including an empty selection.
 
 ## Compose two transformations
 

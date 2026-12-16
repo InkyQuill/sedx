@@ -523,21 +523,24 @@ pub fn parse_args() -> Result<Args> {
     }
 }
 
-// GNU sed reads the initial decimal portion of the option value.
+// GNU sed parses a signed decimal prefix with strtoimax before using
+// the result as an unsigned width.
 fn parse_line_length(value: &str) -> usize {
     let value = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
-    let negative = value.starts_with('-');
-    let value = value.strip_prefix(['+', '-']).unwrap_or(value);
-    let tail = value.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    let digits = &value[..value.len() - tail.len()];
-    if digits.is_empty() {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let tail = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if digits.len() == tail.len() {
         return 0;
     }
-    match digits.parse::<usize>() {
-        Ok(width) if negative => width.wrapping_neg(),
-        Ok(width) => width,
-        Err(_) => usize::MAX,
-    }
+    let limit = if value.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    let width = value[..value.len() - tail.len()]
+        .parse::<i64>()
+        .unwrap_or(limit);
+    usize::try_from(width as u64).unwrap_or(usize::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

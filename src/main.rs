@@ -195,8 +195,7 @@ fn execute_command(
         .context("Failed to parse expression")?;
 
     path_policy::validate_script(&commands)?;
-    let can_rewrite = commands_can_modify_files(&commands)
-        || quiet && file_processor::common::contains_explicit_print(&commands);
+    let can_rewrite = file_processor::common::can_rewrite_files(&commands, quiet);
     let has_quit = contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
     // read-only scripts report only what they explicitly print.
@@ -659,35 +658,6 @@ fn contains_quit(commands: &[Command]) -> bool {
         Command::Group { commands, .. } => contains_quit(commands),
         _ => false,
     })
-}
-
-fn commands_can_modify_files(commands: &[Command]) -> bool {
-    for cmd in commands {
-        match cmd {
-            Command::Print { .. }
-            | Command::Quit { .. }
-            | Command::QuitWithoutPrint { .. }
-            | Command::Next { .. }
-            | Command::NextAppend { .. }
-            | Command::PrintFirstLine { .. }
-            | Command::Label { .. }
-            | Command::Branch { .. }
-            | Command::Test { .. }
-            | Command::TestFalse { .. }
-            | Command::List { .. }
-            | Command::PrintLineNumber { .. }
-            | Command::PrintFilename { .. } => continue,
-            Command::Group {
-                commands: inner, ..
-            } => {
-                if commands_can_modify_files(inner) {
-                    return true;
-                }
-            }
-            _ => return true,
-        }
-    }
-    false
 }
 
 fn rollback(bm: &BackupManager, id: Option<String>) -> Result<()> {

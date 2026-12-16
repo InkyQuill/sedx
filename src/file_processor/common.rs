@@ -313,7 +313,40 @@ pub(super) fn display_changes(changes: &mut [LineChange]) {
     }
 }
 
-pub fn contains_explicit_print(commands: &[Command]) -> bool {
+pub fn can_rewrite_files(commands: &[Command], quiet: bool) -> bool {
+    commands_can_modify_files(commands) || quiet && contains_explicit_print(commands)
+}
+
+fn commands_can_modify_files(commands: &[Command]) -> bool {
+    for cmd in commands {
+        match cmd {
+            Command::Print { .. }
+            | Command::Quit { .. }
+            | Command::QuitWithoutPrint { .. }
+            | Command::Next { .. }
+            | Command::NextAppend { .. }
+            | Command::PrintFirstLine { .. }
+            | Command::Label { .. }
+            | Command::Branch { .. }
+            | Command::Test { .. }
+            | Command::TestFalse { .. }
+            | Command::List { .. }
+            | Command::PrintLineNumber { .. }
+            | Command::PrintFilename { .. } => continue,
+            Command::Group {
+                commands: inner, ..
+            } => {
+                if commands_can_modify_files(inner) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn contains_explicit_print(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
         Command::Print { .. } | Command::PrintFirstLine { .. } => true,
         Command::Substitution { flags, .. } => flags.print,
@@ -532,10 +565,10 @@ pub(super) struct FileEffects {
 
 impl FileEffects {
     pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
-        // A list display cannot turn an empty explicit selection into a no-op.
+        // A list display cannot suppress a rewrite to an empty selection.
         !(self.edited || quiet && self.selected)
             && (self.quit
-                || quiet && (self.metadata || self.listed && !contains_explicit_print(commands)))
+                || quiet && (self.metadata || self.listed && !can_rewrite_files(commands, quiet)))
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {

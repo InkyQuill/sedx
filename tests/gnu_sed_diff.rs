@@ -4677,6 +4677,10 @@ fn list_does_not_change_quiet_file_selection() {
         ("2l;/z/P", "/z/P", "b$\n", &["b$"], 2),
         ("3l;s/z/Z/p", "s/z/Z/p", "", &[], 2),
         ("s/z/Z/p;1l", "s/z/Z/p", "a$\n", &["a$"], 2),
+        ("l;s/z/Z/", "s/z/Z/", "a$\nb$\n", &["a$", "b$"], 2),
+        ("l;/z/d", "/z/d", "a$\nb$\n", &["a$", "b$"], 2),
+        (r"l;/z/c\X", r"/z/c\X", "a$\nb$\n", &["a$", "b$"], 2),
+        ("1{l};/z/{d}", "/z/{d}", "a$\n", &["a$"], 2),
         ("l;/b/p", "/b/p", "a$\nb$\nb\n", &["a$", "b$", "b"], 1),
         ("/b/P;l", "/b/P", "a$\nb\nb$\n", &["a$", "b", "b$"], 1),
         ("1{l;s/a/A/p;}", "1{s/a/A/p;}", "a$\nA\n", &["a$", "A"], 1),
@@ -4730,6 +4734,58 @@ fn list_does_not_change_quiet_file_selection() {
                 assert!(backups.exists());
                 contract_command(dir, &["rollback"]);
                 assert_eq!(fs::read(&path).unwrap(), input, "{script} {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_cli_width_matches_gnu_at_signed_boundaries() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let input = b"abcdef\n";
+    for (width, expected) in [
+        ("5", "abcd\\\nef$"),
+        ("+5", "abcd\\\nef$"),
+        ("0", "abcdef$"),
+        ("-0", "abcdef$"),
+        ("-5", "abcdef$"),
+        ("9223372036854775807", "abcdef$"),
+        ("9223372036854775808", "abcdef$"),
+        ("-9223372036854775808", "abcdef$"),
+        ("-9223372036854775809", "abcdef$"),
+        ("-18446744073709551611", "abcdef$"),
+        ("-18446744073709551614", "abcdef$"),
+        ("-18446744073709551615", "abcdef$"),
+        ("-18446744073709551616", "abcdef$"),
+    ] {
+        let long = format!("--line-length={width}");
+        for opt in [&["-l", width][..], &[long.as_str()]] {
+            let args = [&["-n"][..], opt, &["l"]].concat();
+            let expected_stdout = format!("{expected}\n");
+            if let Some(gnu) = gnu_text_output(dir, "C", "-B", &args, input, None) {
+                assert!(gnu.status.success() && gnu.stderr.is_empty(), "{opt:?}");
+                assert_eq!(gnu.stdout, expected_stdout.as_bytes(), "{opt:?}");
+            }
+            let stdin_args = [&["-B"][..], &args].concat();
+            let actual = contract_command_with_input(dir, &stdin_args, input);
+            assert_eq!(actual.stdout, expected_stdout.as_bytes(), "{opt:?}");
+
+            let file = dir.join("input");
+            fs::write(&file, input).unwrap();
+            for mode in ["--streaming", "--no-streaming"] {
+                let args = [&[mode, "--json"][..], &stdin_args, &["input"]].concat();
+                let report: Value =
+                    serde_json::from_slice(&contract_command(dir, &args).stdout).unwrap();
+                assert_eq!(report["files"][0]["is_streaming"], mode == "--streaming");
+                assert_eq!(
+                    report["files"][0]["printed_lines"],
+                    json!([expected]),
+                    "{opt:?} {mode}"
+                );
+                assert_eq!(report["files"][0]["changes"], json!([]));
+                assert_eq!(fs::read(&file).unwrap(), input);
+                assert!(!dir.join("state/.sedx/backups").exists());
             }
         }
     }
