@@ -2752,6 +2752,73 @@ fn incomplete_delimited_fields_stop_at_script_source_boundary() {
 }
 
 #[test]
+fn text_commands_distinguish_script_file_eof_from_physical_lf() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let path = dir.join("input");
+    let input = b"1\n2\n";
+    fs::write(dir.join("next.sed"), "2d\n").unwrap();
+
+    for (command, empty_text, continued_text) in [
+        ('a', "1\n\n", "1\n2d\n2\n"),
+        ('i', "\n1\n", "2d\n1\n2\n"),
+        ('c', "\n", "2d\n2\n"),
+    ] {
+        for sources in [
+            ["-f", "text.sed", "-f", "next.sed"],
+            ["-f", "text.sed", "-e", "2d"],
+        ] {
+            for spaces in ["", " \t"] {
+                let incomplete = format!("1{command}{spaces}");
+                fs::write(dir.join("text.sed"), &incomplete).unwrap();
+                for dialect in [Dialect::Bre, Dialect::Ere] {
+                    for mode in MODES {
+                        fs::write(&path, input).unwrap();
+                        if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                            let program =
+                                std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                            let mut gnu = Command::new(program);
+                            gnu.args(dialect.gnu_flag()).args(sources);
+                            gnu.args(mode.flag().map(|_| "input"));
+                            let output = run(&mut gnu, dir, "C", input).unwrap();
+                            assert_eq!(output.status.code(), Some(1), "{output:?}");
+                            assert!(output.stdout.is_empty(), "{output:?}");
+                            assert_eq!(fs::read(&path).unwrap(), input);
+                        }
+                        for preview in [false, true] {
+                            if preview && mode.flag().is_none() {
+                                continue;
+                            }
+                            let mut cmd = common::sedx_isolated(&dir.join("state"));
+                            cmd.arg(dialect.sedx_flag()).args(sources);
+                            if let Some(flag) = mode.flag() {
+                                cmd.args([flag, "--force", "--no-backup", "--json", "input"]);
+                            }
+                            cmd.args(preview.then_some("--dry-run"));
+                            let output = run(&mut cmd, dir, "C", input).unwrap();
+                            let context = (&incomplete, sources, dialect, mode, preview);
+                            assert_eq!(output.status.code(), Some(1), "{context:?}: {output:?}");
+                            assert!(output.stdout.is_empty(), "{context:?}: {output:?}");
+                            assert!(
+                                String::from_utf8_lossy(&output.stderr)
+                                    .contains(&format!("missing text for '{command}' command")),
+                                "{context:?}: {output:?}"
+                            );
+                            assert_eq!(fs::read(&path).unwrap(), input, "{context:?}");
+                        }
+                    }
+                }
+
+                fs::write(dir.join("text.sed"), format!("{incomplete}\n")).unwrap();
+                check_text_continuation(dir, &sources, empty_text, Some(""));
+                fs::write(dir.join("text.sed"), format!("{incomplete}\\")).unwrap();
+                check_text_continuation(dir, &sources, continued_text, Some("2d"));
+            }
+        }
+    }
+}
+
+#[test]
 fn escaped_physical_newline_inside_substitution_still_continues() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

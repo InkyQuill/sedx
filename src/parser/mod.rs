@@ -354,6 +354,15 @@ fn parse_commands<'a>(
             // The parser and group lookahead always visit suffixes of the script.
             let in_script_file =
                 parser.is_some_and(|parser| parser.is_script_file_byte(input.len() - args_start));
+            // Only a physical LF can supply empty text at the end of a script file.
+            if in_script_file
+                && matches!(ch, 'a' | 'i' | 'c')
+                && source[args_start..]
+                    .trim_start_matches([' ', '\t'])
+                    .is_empty()
+            {
+                bail!("missing text for '{ch}' command");
+            }
             let text_args = args.trim_start_matches([' ', '\t']);
             if matches!(ch, 'a' | 'i' | 'c')
                 && (in_script_file
