@@ -299,6 +299,7 @@ fn failed_or_interrupted_backup_leaves_previous_operation_available() {
         let entries: Vec<_> = fs::read_dir(backups_dir(home.path()))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != ".lock")
             .collect();
         if interrupt {
             assert_eq!(entries.len(), 2);
@@ -396,7 +397,6 @@ fn backup_prune_keeps_newest_backup_with_or_without_force() {
             .assert()
             .success();
         let old_id = newest_backup_id(home.path());
-        age_backup(home.path(), &old_id);
 
         sedx_isolated(home.path())
             .args(["s/bar/baz/", file_arg])
@@ -407,7 +407,7 @@ fn backup_prune_keeps_newest_backup_with_or_without_force() {
             .read_dir()
             .unwrap()
             .map(|entry| entry.unwrap())
-            .find(|entry| entry.file_name() != old_id.as_str())
+            .find(|entry| entry.path().is_dir() && entry.file_name() != old_id.as_str())
             .unwrap()
             .path();
 
@@ -591,7 +591,7 @@ fn legacy_backup_works_alongside_new_backup() {
     let new_dir = std::fs::read_dir(backups_dir(home.path()))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| *path != legacy_dir)
+        .find(|path| *path != legacy_dir && path.is_dir())
         .unwrap();
     let new_id = new_dir.file_name().unwrap().to_str().unwrap();
     let new_path = new_dir.join("operation.json");
@@ -753,4 +753,202 @@ fn restore_pre_port_main_archive(repeated_input: bool) {
         assert_eq!(std::fs::read(root.join(name)).unwrap(), original);
     }
     assert!(!archive.exists());
+}
+
+fn retention_config(home: &std::path::Path, policy: &str) {
+    std::fs::create_dir_all(home.join(".sedx")).unwrap();
+    std::fs::write(
+        home.join(".sedx/config.toml"),
+        format!("[backup]\n{policy}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn shared_policy_expires_the_last_snapshot_in_a_custom_store() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input", "before\r\n");
+    let store = home.path().join("custom backups");
+    retention_config(home.path(), "keep_days = 7\nkeep_operations = 1");
+    let edit = || {
+        sedx_isolated(home.path())
+            .args(["--backup-dir", store.to_str().unwrap(), "s/^/X/"])
+            .arg(&file)
+            .assert()
+            .success();
+    };
+    edit();
+    let ids = || {
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&store).unwrap().map(Result::unwrap) {
+            if entry.path().is_dir() {
+                ids.push(entry.path());
+            }
+        }
+        ids
+    };
+    let first = ids().pop().unwrap();
+    edit();
+    assert!(!first.exists());
+    let latest = ids().pop().unwrap();
+    let metadata_path = latest.join("operation.json");
+    let mut metadata: Value = serde_json::from_str(&read_file(&metadata_path)).unwrap();
+    let payload = latest.join(metadata["files"][0]["backup_path"].as_str().unwrap());
+    assert_eq!(
+        zstd::stream::decode_all(&*std::fs::read(payload).unwrap()).unwrap(),
+        b"Xbefore\r\n"
+    );
+    metadata["timestamp"] = Value::String("2000-01-01T00:00:00Z".into());
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    sedx_isolated(home.path())
+        .args(["backup", "prune", "--backup-dir"])
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout("Pruned 1 backups.\n");
+    assert!(ids().is_empty());
+    assert_eq!(std::fs::read(file).unwrap(), b"XXbefore\r\n");
+}
+
+#[test]
+fn oversized_snapshot_preserves_source_and_prior_history() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input", "before\n");
+    sedx_isolated(home.path())
+        .arg("s/^/X/")
+        .arg(&file)
+        .assert()
+        .success();
+    let earlier = newest_backup_id(home.path());
+    let earlier_path = backups_dir(home.path()).join(&earlier);
+    let meta = std::fs::read(earlier_path.join("operation.json")).unwrap();
+
+    retention_config(home.path(), "max_size_gb = 0.000000001");
+    sedx_isolated(home.path())
+        .arg("s/^/X/")
+        .arg(&file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-backup --force"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"Xbefore\n");
+    assert_eq!(
+        std::fs::read(earlier_path.join("operation.json")).unwrap(),
+        meta
+    );
+    assert_eq!(newest_backup_id(home.path()), earlier);
+    sedx_isolated(home.path())
+        .args(["--no-backup", "--force", "s/^/X/"])
+        .arg(&file)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), b"XXbefore\n");
+}
+
+#[test]
+fn unfinished_restore_is_resumed_once_and_retires_its_stages() {
+    let home = TempDir::new().unwrap();
+    let first = write_file(home.path(), "a", "foo\r\n");
+    let second = write_file(home.path(), "b", "foo without newline");
+    let edit = |a: &str, b: &str| {
+        sedx_isolated(home.path())
+            .args(["-B", &format!("s/{a}/{b}/")])
+            .args([&first, &second])
+            .assert()
+            .success();
+    };
+    edit("foo", "bar");
+    let older = newest_backup_id(home.path());
+    edit("bar", "baz");
+    let latest = newest_backup_id(home.path());
+    let token = "baca0b24-d45f-4343-8db5-330817071bf7";
+    // Reproduce the on-disk state after the first target was renamed and the
+    // process died before replacing the second target.
+    std::fs::write(&first, b"bar\r\n").unwrap();
+    let staged = write_file(
+        home.path(),
+        &format!(".sedx-restore-{token}-1"),
+        "bar without newline",
+    );
+    let store = backups_dir(home.path());
+    std::fs::write(
+        store.join(".restore"),
+        serde_json::json!({"id": latest, "token": token}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(store.join(".restore-ready"), "").unwrap();
+
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&first).unwrap(), b"bar\r\n");
+    assert_eq!(std::fs::read(&second).unwrap(), b"bar without newline");
+    assert!(!staged.exists());
+    assert!(!store.join(&latest).exists());
+    assert!(!store.join(".restore").exists());
+    assert_eq!(newest_backup_id(home.path()), older);
+    sedx_isolated(home.path())
+        .args(["backup", "restore", &older])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(first).unwrap(), b"foo\r\n");
+    assert_eq!(std::fs::read(second).unwrap(), b"foo without newline");
+}
+
+#[test]
+fn external_store_lock_serializes_create_prune_and_restore() {
+    use fs2::FileExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    for action in ["create", "prune", "restore"] {
+        let home = TempDir::new().unwrap();
+        let file = write_file(home.path(), "input", "foo\n");
+        sedx_isolated(home.path())
+            .arg("s/foo/bar/")
+            .arg(&file)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(backups_dir(home.path()).join(".lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        command
+            .env("SEDX_HOME", home.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match action {
+            "create" => command.arg("s/bar/baz/").arg(&file),
+            "prune" => command.args(["backup", "prune", "--keep=0"]),
+            _ => command.args(["backup", "restore", &id]),
+        };
+        let mut child = command.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let blocked = child.try_wait().unwrap().is_none();
+        let kept = backups_dir(home.path()).join(&id).is_dir();
+        let bytes = std::fs::read(&file).unwrap();
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{action} did not finish after releasing the lock");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(blocked && kept && status.success(), "{action}");
+        assert_eq!(bytes, b"bar\n");
+        match action {
+            "create" => assert_eq!(std::fs::read(file).unwrap(), b"baz\n"),
+            "prune" => assert!(!backups_dir(home.path()).join(&id).exists()),
+            _ => assert_eq!(std::fs::read(file).unwrap(), b"foo\n"),
+        }
+    }
 }

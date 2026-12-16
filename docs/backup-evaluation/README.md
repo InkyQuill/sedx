@@ -76,3 +76,5 @@ Offer installation of a user-scoped job with an opt-out. Pass an absolute execut
 - **Windows** uses Task Scheduler with a daily trigger, `StartWhenAvailable`, no overlapping instances and least-privilege user execution. An interactive-token task waits for a user session. Verify support for a separate logged-out mode against account policy before offering it. Inspect with `Get-ScheduledTaskInfo` and toggle with `Disable-ScheduledTask` and `Enable-ScheduledTask`. [Microsoft Task Scheduler settings](https://learn.microsoft.com/en-us/windows/win32/taskschd/taskschedulerschema-startwhenavailable-settingstype-element)
 
 Before shipping, repeat on representative manuscript data and cold caches, run shared-storage and low-space fault tests, and smoke-test each native scheduler after sleep, logout, and restart on clean profiles. The experiments evaluate candidates and the existing Linux CLI. They do not prove a future production implementation.
+
+See the [follow-up CLI comparison](zstd-cli-comparison.md) for measurements of the implemented zstd snapshots.

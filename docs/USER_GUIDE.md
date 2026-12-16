@@ -42,9 +42,25 @@ sedx status
 
 Use `sedx backup show ID` to inspect a backup and `sedx backup restore ID` to restore it. Substitute the full ID from the list for `ID`. You can also use `sedx rollback ID`, or `sedx rollback` to restore the most recent backup. Restoring overwrites the backed-up inputs with their saved contents and removes the consumed backup after a successful restore.
 
-Use `sedx backup prune --keep=10` to keep the ten most recent backups. Pruning deletes backups immediately without prompting, even when you omit `--force`. To delete a specific backup with a confirmation prompt, use `sedx backup remove ID`. Use `--no-backup --force` on an edit only when you have another way to recover the input.
+SedX normally keeps up to **7 days**, **2 GB** (2,000,000,000 bytes), and **50 operations**. After a backed-up edit, it removes expired snapshots and then the oldest snapshots until the size and count fit. `sedx backup prune` runs the same policy immediately. To apply only a count or age filter, use `sedx backup prune --keep=10` or `sedx backup prune --keep-days=7`. Pruning deletes without prompting. Use `sedx backup remove ID` when you want to confirm the removal of one snapshot.
 
-The backup commands use the default store. For an isolated, restorable store, set `SEDX_HOME` to the same directory for apply, list and restore. See the [storage details](SPECIFICATION.md#backup-storage) before using a custom backup directory.
+If a snapshot cannot fit by itself, the edit fails before changing the input. Free space or change the limits with `sedx config`. Use `--no-backup --force` when you have another way to recover the input.
+
+### Daily cleanup
+
+Interactive release installers offer user-level daily cleanup. Set `SEDX_BACKUP_SCHEDULE=0` to skip the prompt or `SEDX_BACKUP_SCHEDULE=1` to request registration in an unattended install. Set `SEDX_BACKUP_DIR` for the installer to register a custom store. You can also configure `backup.backup_dir` or pass `--backup-dir` to any of the commands below.
+
+```bash
+sedx backup schedule enable --backup-dir "/path/to/snapshots"
+sedx backup status --backup-dir "/path/to/snapshots"
+sedx backup schedule disable --backup-dir "/path/to/snapshots"
+```
+
+- Linux registers a persistent systemd user timer. Missed calendar runs are caught when the user manager starts again. With no available user manager, SedX can register a daily user crontab entry. Plain cron requires a running daemon and does not catch up missed runs.
+- macOS uses a LaunchAgent in the current GUI session. It runs on login and on the daily calendar schedule. A scheduled event missed during sleep can run on wake.
+- Windows registers a daily Task Scheduler job with a limited interactive user token and catch-up enabled. A logged-in session is needed to run it.
+
+Status shows the last recorded scheduled cleanup and the next run when the scheduler exposes one. Disabling the job or declining registration leaves cleanup after backed-up edits and manual pruning available. Before removing SedX, run the disable command for each registered store. Use the same `SEDX_HOME` and `--backup-dir` for editing, inspecting, restoring, and scheduling an isolated store.
 
 ## Configuration
 

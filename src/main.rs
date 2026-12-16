@@ -1,10 +1,10 @@
 mod backup_manager;
+mod backup_schedule;
 mod bre_converter;
 mod cli;
 mod command;
 mod config;
 mod diff_formatter;
-mod disk_space;
 mod ere_converter;
 mod error_helpers;
 mod file_processor;
@@ -15,7 +15,8 @@ mod regex_error;
 mod transliteration;
 
 use anyhow::{Context, Result};
-use cli::{Args, RegexFlavor, parse_args};
+use backup_manager::BackupManager;
+use cli::{Args, BackupAction, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
@@ -87,33 +88,40 @@ fn main() -> Result<ExitCode> {
                 );
             }
         }
-        Args::Rollback { id } => {
-            rollback(id)?;
+        Args::Rollback { id, backup_dir } => {
+            rollback(&BackupManager::configured(backup_dir)?, id)?;
         }
-        Args::History => {
-            show_history()?;
+        Args::History { backup_dir } => {
+            show_history(&BackupManager::configured(backup_dir)?)?;
         }
-        Args::Status => {
-            show_status()?;
+        Args::Status { backup_dir } => {
+            show_status(&BackupManager::configured(backup_dir)?)?;
         }
-        Args::BackupList { verbose } => {
-            backup_list(verbose)?;
-        }
-        Args::BackupShow { id } => {
-            backup_show(&id)?;
-        }
-        Args::BackupRestore { id } => {
-            backup_restore(&id)?;
-        }
-        Args::BackupRemove { id, force } => {
-            backup_remove(&id, force)?;
-        }
-        Args::BackupPrune {
-            keep,
-            keep_days,
-            force,
-        } => {
-            backup_prune(keep, keep_days, force)?;
+        Args::Backup { action, backup_dir } => {
+            if let BackupAction::Maintenance { state_dir } = action {
+                let manager = BackupManager::configured_at(backup_dir, &state_dir)?;
+                backup_schedule::maintenance(&manager)?;
+            } else {
+                let manager = BackupManager::configured(backup_dir)?;
+                match action {
+                    BackupAction::List { verbose } => backup_list(&manager, verbose)?,
+                    BackupAction::Show { id } => backup_show(&manager, &id)?,
+                    BackupAction::Restore { id } => backup_restore(&manager, &id)?,
+                    BackupAction::Remove { id, force } => backup_remove(&manager, &id, force)?,
+                    BackupAction::Prune {
+                        keep,
+                        keep_days,
+                        force,
+                    } => {
+                        backup_prune(&manager, keep, keep_days, force)?;
+                    }
+                    BackupAction::Status => show_status(&manager)?,
+                    BackupAction::Schedule { action } => {
+                        backup_schedule::run(manager.backups_dir(), action)?;
+                    }
+                    BackupAction::Maintenance { .. } => unreachable!(),
+                }
+            }
         }
         Args::Config { show, log_path } => {
             if log_path {
@@ -461,22 +469,17 @@ fn execute_command(
     }
 
     let backup_id = if no_backup || files_to_apply.is_empty() {
+        for path in &files_to_apply {
+            prepared_rewrites
+                .remove(path)
+                .context("Missing prepared file rewrite")?
+                .apply(path)?;
+        }
         None
     } else {
-        let mut bm = if let Some(dir) = backup_dir {
-            backup_manager::BackupManager::with_directory(dir)?
-        } else {
-            backup_manager::BackupManager::new()?
-        };
-        Some(bm.create_backup(expression, &files_to_apply)?)
+        let manager = backup_manager::BackupManager::configured(backup_dir)?;
+        Some(manager.edit_with_backup(expression, &files_to_apply, &mut prepared_rewrites)?)
     };
-
-    for file_path in &files_to_apply {
-        prepared_rewrites
-            .remove(file_path)
-            .context("Missing prepared file rewrite")?
-            .apply(file_path)?;
-    }
 
     if !interactive {
         if json {
@@ -644,28 +647,33 @@ fn commands_can_modify_files(commands: &[Command]) -> bool {
     false
 }
 
-fn rollback(id: Option<String>) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
-    let id = match id {
-        Some(id) => id,
-        None => bm.get_last_backup_id()?.context("No backups found")?,
-    };
-    bm.restore_backup(&id)?;
+fn rollback(bm: &BackupManager, id: Option<String>) -> Result<()> {
+    if let Some(id) = id {
+        bm.restore_backup(&id)?;
+    } else {
+        bm.restore_latest()?;
+    }
     println!("\n✅ Rollback complete");
     Ok(())
 }
 
-fn show_history() -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn show_history(bm: &BackupManager) -> Result<()> {
     let backups = bm.list_backups()?;
     println!("{}", diff_formatter::DiffFormatter::format_history(backups));
     Ok(())
 }
 
-fn show_status() -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
-    let backups = bm.list_backups()?;
-    println!("Total backups: {}", backups.len());
+fn show_status(bm: &BackupManager) -> Result<()> {
+    let (backups, count, bytes, policy) = bm.store_status()?;
+    println!("Backup directory: {}", bm.backups_dir().display());
+    println!("Total backups: {count}");
+    println!("Snapshot size: {bytes} bytes");
+    println!(
+        "Limits: {} days, {} bytes, {} operations",
+        policy.keep_days,
+        policy.max_bytes(),
+        policy.keep_operations
+    );
     if let Some(last) = backups.last() {
         println!(
             "Last backup: {} ({})",
@@ -673,11 +681,11 @@ fn show_status() -> Result<()> {
             last.timestamp.strftime("%Y-%m-%d %H:%M:%S%.f UTC")
         );
     }
+    backup_schedule::run(bm.backups_dir(), cli::ScheduleAction::Status)?;
     Ok(())
 }
 
-fn backup_list(verbose: bool) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn backup_list(bm: &BackupManager, verbose: bool) -> Result<()> {
     let backups = bm.list_backups()?;
     for b in backups {
         if verbose {
@@ -689,8 +697,7 @@ fn backup_list(verbose: bool) -> Result<()> {
     Ok(())
 }
 
-fn backup_show(id: &str) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn backup_show(bm: &BackupManager, id: &str) -> Result<()> {
     let backups = bm.list_backups()?;
     let b = backups
         .iter()
@@ -700,15 +707,13 @@ fn backup_show(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn backup_restore(id: &str) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn backup_restore(bm: &BackupManager, id: &str) -> Result<()> {
     bm.restore_backup(id)?;
     println!("Restore successful.");
     Ok(())
 }
 
-fn backup_remove(id: &str, force: bool) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn backup_remove(bm: &BackupManager, id: &str, force: bool) -> Result<()> {
     let backups = bm.list_backups()?;
     let b = backups
         .iter()
@@ -728,13 +733,19 @@ fn backup_remove(id: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-fn backup_prune(keep: Option<usize>, keep_days: Option<usize>, _force: bool) -> Result<()> {
-    let bm = backup_manager::BackupManager::new()?;
+fn backup_prune(
+    bm: &BackupManager,
+    keep: Option<usize>,
+    keep_days: Option<usize>,
+    _force: bool,
+) -> Result<()> {
     let count = if let Some(days) = keep_days {
         let days = i64::try_from(days).context("Backup retention in days is out of range")?;
         bm.prune_backups_older_than(days)?
+    } else if let Some(keep) = keep {
+        bm.prune_backups(keep)?
     } else {
-        bm.prune_backups(keep.unwrap_or(10))?
+        bm.prune_policy()?
     };
     println!("Pruned {} backups.", count);
     Ok(())

@@ -271,25 +271,25 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ├── 20250125-120000-abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
 │   └── payloads/
-│       ├── file-0.gz     # Original bytes + destination binding in gzip header
-│       └── file-1.gz
+│       ├── file-0.zst    # Original bytes, zstd level 1
+│       └── file-1.zst
 ├── 20250125-130000-def456/
 │   └── ...
 ```
 
-**Backup Lifecycle:**
-1. User runs `sedx 's/foo/bar/g' file.txt`
-2. Original files are streamed into gzip payloads in a staging directory inside the backup store.
-3. Metadata is written to `operation.json` and the complete archive is published as `~/.sedx/backups/<timestamp-id>/`.
-4. Old backups are pruned to the latest 50 operations.
-5. Changes are applied to the original files and the backup ID is shown to the user.
+**Backup lifecycle**
 
-**Rollback Process:**
-1. User runs `sedx rollback <id>`
-2. Validate `operation.json`, archive membership, and destination paths
-3. Check each gzip binding and stage every decoded payload in its destination directory
-4. Replace destinations individually after staging succeeds
-5. Remove the archive after all replacements succeed
+1. Both processors save the source bytes and prepare the rewrite.
+2. With the store locked, SedX streams the original snapshot to independent zstd payloads, verifies size and checksums, and writes version 2 metadata.
+3. SedX publishes the complete archive atomically and verifies the input set again before applying the first rewrite.
+4. The edit retains the lock through its final rewrite and automatic pruning.
+
+**Rollback**
+
+1. Validate metadata, archive membership and target paths.
+2. Record the restore ID and transaction token. Use the token to identify temporary files beside each target.
+3. Decode and validate the full operation before recording readiness. A crash before readiness leaves originals untouched and the next mutating store operation cleans the staged files.
+4. Use the ready journal to finish an interrupted replacement. Retire the snapshot after all targets are restored, then clear the journal.
 
 **Backup Metadata:**
 ```rust
@@ -318,8 +318,9 @@ pub struct FileBackup {
 **Structure:**
 ```toml
 [backup]
-max_size_gb = 2                  # Warn for large backups
-max_disk_usage_percent = 60      # Error if disk usage too high
+max_size_gb = 2                  # Total backup budget in decimal GB
+keep_days = 7
+keep_operations = 50
 backup_dir = "/custom/path"      # Optional custom location
 
 [compatibility]
@@ -397,13 +398,13 @@ streaming = true                 # Enable auto-detection
    ~/.sedx/backups/.backup-<random>/
 
 4. Compress Files
-   Stream the original content to the staging directory's payloads/file-0.gz
+   Stream the original content to the staging directory's payloads/file-0.zst
 
 5. Write Metadata
-   operation.json: { id: "...", format_version: 1, timestamp: "...", expression: "...", files: [...] }
+   operation.json: { id: "...", format_version: 2, timestamp: "...", expression: "...", files: [...] }
 
-6. Publish Backup, Prune Old Backups, and Apply Changes
-   Rename the completed archive, keep the latest 50 backups, then execute commands on original files
+6. Publish Backup, Apply Changes, and Prune Old Backups
+   Publish the validated archive, apply prepared rewrites and enforce the retention limits
 
 7. Display Result
    "Backup created: 20250125-143022-a1b2c3d4"

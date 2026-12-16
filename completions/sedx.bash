@@ -32,7 +32,11 @@ _sedx_completions() {
             return 0
             ;;
         backup)
-            COMPREPLY=($(compgen -W "list show restore remove prune" -- "${cur}"))
+            COMPREPLY=($(compgen -W "list show restore remove prune status schedule" -- "${cur}"))
+            return 0
+            ;;
+        schedule)
+            COMPREPLY=($(compgen -W "enable disable status" -- "${cur}"))
             return 0
             ;;
         history|status|config|--dry-run|-d|--interactive|-i|--quiet|-n|--silent|--ere|-E|--bre|-B|--no-backup|--force|--streaming|--no-streaming)

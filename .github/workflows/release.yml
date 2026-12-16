@@ -162,6 +162,7 @@ jobs:
         shell: bash
         run: |
           cargo dist build --tag "$RELEASE_TAG" --output-format=json "--artifacts=global" > dist-manifest.json
+          python3 scripts/add-backup-schedule-to-installers.py target/distrib
           echo "cargo dist ran successfully"
 
           # Parse out what we just built and upload it to scratch storage

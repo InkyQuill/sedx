@@ -147,7 +147,7 @@ struct Cli {
     force: bool,
 
     /// Custom backup directory
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     #[arg(
         help = "Use custom directory for backups\nDefault: ~/.sedx/backups/\nUseful when backup partition is full"
     )]
@@ -205,7 +205,7 @@ EXAMPLES:
     /// Manage backups
     #[command(long_about = "Manage SedX backups.
 
-Provides subcommands for listing, restoring, removing, and pruning backups.
+Provides subcommands for listing, restoring, removing, pruning, and scheduling backups.
 
 EXAMPLES:
   sedx backup list                 List all backups
@@ -230,8 +230,9 @@ If there are any errors, they will be displayed and the file will not be updated
 
 CONFIGURATION OPTIONS:
   [backup]
-    max_size_gb = 2              # Max backup size before warning (GB)
-    max_disk_usage_percent = 60   # Max % of free space to use
+    max_size_gb = 2              # Total snapshot size in decimal GB
+    keep_days = 7                 # Maximum snapshot age
+    keep_operations = 50          # Maximum snapshot count
     backup_dir = \"/path\"         # Custom backup directory (optional)
 
   [compatibility]
@@ -259,8 +260,8 @@ EXAMPLES:
     },
 }
 
-#[derive(Subcommand)]
-enum BackupAction {
+#[derive(Subcommand, Debug)]
+pub enum BackupAction {
     /// List all backups
     #[command(long_about = "List all backups with details.
 
@@ -325,13 +326,27 @@ EXAMPLES:
         force: bool,
     },
 
+    /// Show storage usage, retention limits, and cleanup scheduling
+    Status,
+    /// Manage scheduled daily backup cleanup
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    #[command(hide = true)]
+    Maintenance {
+        #[arg(long)]
+        state_dir: std::path::PathBuf,
+    },
+
     /// Delete old backups without confirmation
     #[command(long_about = "Delete old backups immediately without confirmation.
 
-You can keep a certain number of recent backups, or backups from recent days.
+Without options this applies the configured age, size, and count limits.
+Explicit options retain their original behavior.
 
 OPTIONS:
-  --keep=N         Keep only N most recent backups (default: 10)
+  --keep=N         Keep only N most recent backups
   --keep-days=N    Keep only backups from last N days
 
 EXAMPLES:
@@ -353,6 +368,16 @@ EXAMPLES:
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum ScheduleAction {
+    /// Register or update daily cleanup for this backup directory
+    Enable,
+    /// Remove daily cleanup for this backup directory
+    Disable,
+    /// Show the registration and available scheduler information
+    Status,
+}
+
 fn join_script_fragments(fragments: impl IntoIterator<Item = String>) -> String {
     let mut fragments = fragments.into_iter();
     let mut script = fragments.next().unwrap_or_default();
@@ -372,25 +397,21 @@ pub fn parse_args() -> Result<Args> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Rollback { id }) => Ok(Args::Rollback { id }),
-        Some(Commands::History) => Ok(Args::History),
-        Some(Commands::Status) => Ok(Args::Status),
+        Some(Commands::Rollback { id }) => Ok(Args::Rollback {
+            id,
+            backup_dir: cli.backup_dir,
+        }),
+        Some(Commands::History) => Ok(Args::History {
+            backup_dir: cli.backup_dir,
+        }),
+        Some(Commands::Status) => Ok(Args::Status {
+            backup_dir: cli.backup_dir,
+        }),
         Some(Commands::Config { show, log_path }) => Ok(Args::Config { show, log_path }),
-        Some(Commands::Backup { action }) => match action {
-            BackupAction::List { verbose } => Ok(Args::BackupList { verbose }),
-            BackupAction::Show { id } => Ok(Args::BackupShow { id }),
-            BackupAction::Restore { id } => Ok(Args::BackupRestore { id }),
-            BackupAction::Remove { id, force } => Ok(Args::BackupRemove { id, force }),
-            BackupAction::Prune {
-                keep,
-                keep_days,
-                force,
-            } => Ok(Args::BackupPrune {
-                keep,
-                keep_days,
-                force,
-            }),
-        },
+        Some(Commands::Backup { action }) => Ok(Args::Backup {
+            action,
+            backup_dir: cli.backup_dir,
+        }),
         None => {
             // With -e or -f, the first positional argument is the first file.
             let file_operands = || cli.expression.iter().chain(&cli.files).cloned().collect();
@@ -505,26 +526,17 @@ pub enum Args {
     },
     Rollback {
         id: Option<String>,
+        backup_dir: Option<String>,
     },
-    History,
-    Status,
-    BackupList {
-        verbose: bool,
+    History {
+        backup_dir: Option<String>,
     },
-    BackupShow {
-        id: String,
+    Status {
+        backup_dir: Option<String>,
     },
-    BackupRestore {
-        id: String,
-    },
-    BackupRemove {
-        id: String,
-        force: bool,
-    },
-    BackupPrune {
-        keep: Option<usize>,
-        keep_days: Option<usize>,
-        force: bool,
+    Backup {
+        action: BackupAction,
+        backup_dir: Option<String>,
     },
     Config {
         show: bool,

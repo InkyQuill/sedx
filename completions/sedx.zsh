@@ -19,6 +19,8 @@ _sedx() {
         'restore:Restore from backup'
         'remove:Remove a backup'
         'prune:Remove old backups'
+        'status:Show backup storage and schedule'
+        'schedule:Manage daily cleanup'
     )
 
     options=(
@@ -48,6 +50,10 @@ _sedx() {
                 && _backup_ids
             ;;
         backup)
+            if [[ $words[3] == schedule && $CURRENT -gt 3 ]]; then
+                _values 'cleanup schedule' enable disable status
+                return
+            fi
             _alternative \
                 'subcommands::subcommands:($subcommands)' \
                 'files::file:_files'

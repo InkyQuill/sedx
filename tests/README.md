@@ -23,6 +23,22 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Native backup scheduler integration
+
+GitHub Actions runs the scheduler integration on its stable macOS and Windows
+runners as a non-blocking check. Run it locally from an account with an active
+user scheduler. Linux requires a systemd user manager for this test.
+
+```bash
+cargo test --locked --test backup_schedule -- --ignored --nocapture
+```
+
+The test registers a temporary job for an isolated store with spaces in its
+path, updates the executable, runs cleanup through the native scheduler, and
+verifies that disabling removes the job. The macOS run uses LaunchAgent's
+launch-on-load behavior. The Windows and Linux runs start the registered job
+through their schedulers. Hosted CI does not exercise sleep or logout.
+
 ## Integration Test Files
 
 | File | Description |
