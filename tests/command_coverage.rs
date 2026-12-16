@@ -387,7 +387,7 @@ fn read_file_appends_contents_after_address() {
     let home = TempDir::new().unwrap();
     let data = common::write_file(home.path(), "extra.txt", "X1\nX2\n");
 
-    common::sedx()
+    common::sedx_isolated(home.path())
         .arg(format!("2r {}", data.to_str().unwrap()))
         .write_stdin("a\nb\nc\n")
         .assert()
@@ -436,7 +436,7 @@ fn read_line_reads_one_line_per_match() {
     let home = TempDir::new().unwrap();
     let data = common::write_file(home.path(), "data.txt", "Z1\nZ2\nZ3\n");
 
-    common::sedx()
+    common::sedx_isolated(home.path())
         .arg(format!("R {}", data.to_str().unwrap()))
         .write_stdin("a\nb\nc\n")
         .assert()

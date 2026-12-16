@@ -38,6 +38,15 @@ cargo test -- --ignored
 | `property_tests.rs` | Generated checks for parser and processor behavior |
 | `gnu_sed_diff.rs` | Fixed GNU sed byte fixtures across stdin and both file processors |
 
+## Replaying substitution properties
+
+Run `cargo test --locked --all-features --test property_tests` to replay the
+committed proptest seeds and generate new cases. Keep
+`property_tests.proptest-regressions` alongside the suite. Pure substitution
+properties compare the cycle output with literal replacement. File properties
+also read back the bytes written by each processor, including files with
+and without a final newline.
+
 ## Recheck compatibility
 
 Run the differential suite from the repository root with GNU sed 4.10 and

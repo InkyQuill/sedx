@@ -133,6 +133,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_diff_preserves_types_positions_and_contents() {
+        let changes = diff_line_changes(
+            "drop\nfirst\nold\nsecond\n",
+            "first\nnew\nsecond\nappend\n",
+            true,
+        );
+        let rows: Vec<_> = changes
+            .iter()
+            .map(|line| {
+                (
+                    line.line_number,
+                    &line.change_type,
+                    line.content.as_str(),
+                    line.old_content.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, &ChangeType::Deleted, "drop", None),
+                (1, &ChangeType::Unchanged, "first", None),
+                (2, &ChangeType::Modified, "new", Some("old")),
+                (3, &ChangeType::Unchanged, "second", None),
+                (4, &ChangeType::Added, "append", None),
+            ]
+        );
+    }
+
+    #[test]
     fn matches_last_line_from_total_line_count() {
         let context = AddressContext {
             line: "last",

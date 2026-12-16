@@ -508,8 +508,7 @@ fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
                     && !rest.starts_with("{9,")
                 {
                     // Check if it's a valid quantifier like {3}, {3,}, {3,5}
-                    let closing = rest.find('}');
-                    if closing.is_none() || (closing.is_some() && closing.unwrap() < 2) {
+                    if rest.find('}').is_none_or(|position| position < 2) {
                         return Some(i);
                     }
                 }
@@ -590,6 +589,13 @@ mod tests {
             RegexErrorType::InvalidQuantifier { .. }
         ));
         assert!(enhanced.suggestion.is_some());
+    }
+
+    #[test]
+    fn brace_quantifier_diagnostics_keep_character_positions() {
+        assert_eq!(find_invalid_quantifier("猫{"), Some(1));
+        assert_eq!(find_invalid_quantifier("猫{}"), Some(1));
+        assert_eq!(find_invalid_quantifier("猫{2}"), None);
     }
 
     #[test]
