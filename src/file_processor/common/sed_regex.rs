@@ -515,7 +515,7 @@ struct Backend {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn push_bre_class_literal(output: &mut String, ch: char) {
+fn push_sed_class_literal(output: &mut String, ch: char) {
     if matches!(ch, '[' | ']' | '^' | '\\' | '&' | '~' | '-') {
         output.push('\\');
     }
@@ -523,19 +523,19 @@ fn push_bre_class_literal(output: &mut String, ch: char) {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-enum BreClassMember<'a> {
+enum SedClassMember<'a> {
     Literal(char),
     Named(&'a str),
     Equivalent(char),
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn take_bre_class_member<'a>(
+fn take_sed_class_member<'a>(
     members: &mut &'a str,
     member: char,
     c_locale: bool,
-) -> Result<BreClassMember<'a>> {
-    use BreClassMember::*;
+) -> Result<SedClassMember<'a>> {
+    use SedClassMember::*;
 
     *members = &members[member.len_utf8()..];
     if member != '[' {
@@ -574,7 +574,7 @@ fn take_bre_class_member<'a>(
     // a one-byte collating symbol or equivalence class denotes that byte.
     ensure!(
         c_locale,
-        "Locale-dependent BRE bracket element is unsupported by the Rust regex backend"
+        "Locale-dependent sed bracket element is unsupported by the Rust regex backend"
     );
     let symbol = match element.as_bytes() {
         [_, byte, _, b']'] if byte.is_ascii() => char::from(*byte),
@@ -588,8 +588,8 @@ fn take_bre_class_member<'a>(
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn push_bre_class(output: &mut String, mut members: &str, c_locale: bool) -> Result<()> {
-    use BreClassMember::*;
+fn push_sed_class(output: &mut String, mut members: &str, c_locale: bool) -> Result<()> {
+    use SedClassMember::*;
 
     output.push('[');
     if let Some(tail) = members.strip_prefix('^') {
@@ -606,24 +606,24 @@ fn push_bre_class(output: &mut String, mut members: &str, c_locale: bool) -> Res
             "Invalid range end"
         );
         first = false;
-        let start = take_bre_class_member(&mut members, member, c_locale)?;
+        let start = take_sed_class_member(&mut members, member, c_locale)?;
 
         if let Some(tail) = members.strip_prefix('-')
             && let Some(end) = tail.chars().next()
         {
             members = tail;
-            let end = take_bre_class_member(&mut members, end, c_locale)?;
+            let end = take_sed_class_member(&mut members, end, c_locale)?;
             let (Literal(start), Literal(end)) = (start, end) else {
                 anyhow::bail!("Invalid range end");
             };
             ensure!(start <= end, "Invalid range end");
-            push_bre_class_literal(output, start);
+            push_sed_class_literal(output, start);
             output.push('-');
-            push_bre_class_literal(output, end);
+            push_sed_class_literal(output, end);
         } else {
             match start {
                 // Quote literal members before they can form Rust set operators.
-                Literal(ch) | Equivalent(ch) => push_bre_class_literal(output, ch),
+                Literal(ch) | Equivalent(ch) => push_sed_class_literal(output, ch),
                 Named(element) => {
                     output.push('[');
                     output.push_str(element);
@@ -656,18 +656,13 @@ impl Backend {
         let mut rest = pattern.as_str();
         while let Some(ch) = rest.chars().next() {
             if ch == '[' {
-                if let Some(width) = crate::bre_converter::bracket_len(rest, !extended) {
-                    if extended {
-                        converted.push_str(&rest[..width].replace('\\', r"\\"));
-                    } else {
-                        push_bre_class(&mut converted, &rest[1..width - 1], c_locale)?;
-                    }
-                    rest = &rest[width..];
-                    continue;
-                }
                 // Numeric escapes can introduce a bracket or POSIX marker
                 // after the parser has scanned the original script.
-                ensure!(extended, "Unmatched [, [^, [:, [., or [=");
+                let width = crate::bre_converter::bracket_len(rest, true)
+                    .ok_or_else(|| anyhow::anyhow!("Unmatched [, [^, [:, [., or [="))?;
+                push_sed_class(&mut converted, &rest[1..width - 1], c_locale)?;
+                rest = &rest[width..];
+                continue;
             }
             converted.push(ch);
             rest = &rest[ch.len_utf8()..];

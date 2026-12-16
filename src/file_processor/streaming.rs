@@ -162,6 +162,7 @@ struct OutputWriter<W> {
     byte_mode: bool,
     inner: W,
     pending_lf: bool,
+    raw_prefix: String,
     next_line: Option<usize>,
     collect_changes: bool,
     selected_prefixes: Option<Vec<SelectedPrefix>>,
@@ -173,6 +174,7 @@ struct PatternPosition<'a> {
     origins: &'a Origins,
     input_end: usize,
     output_start: Option<usize>,
+    prefix: &'a str,
 }
 
 fn read_source_line(reader: &mut impl BufRead, byte_mode: bool) -> Option<io::Result<String>> {
@@ -199,7 +201,7 @@ impl<W> OutputWriter<W> {
 }
 
 impl<W: Write> OutputWriter<W> {
-    fn emit(&mut self, text: &str, terminated: bool) -> io::Result<()> {
+    fn emit(&mut self, text: &str, terminated: bool) -> io::Result<String> {
         let decoded;
         let payload = if self.byte_mode {
             decoded = sed_regex::bytes(text);
@@ -218,24 +220,59 @@ impl<W: Write> OutputWriter<W> {
         if let Some(next_line) = &mut self.next_line {
             *next_line += text.split('\n').count();
         }
-        Ok(())
+        Ok(std::mem::take(&mut self.raw_prefix))
     }
+
     fn emit_added(&mut self, text: &str, changes: &mut Vec<LineChange>) -> Result<()> {
         let start = self.report_line();
-        self.emit(text, true)?;
+        let mut prefix = self.emit(text, true)?;
         if let Some(start) = start {
+            let mut rows = text.split('\n');
+            prefix.push_str(rows.next().unwrap_or_default());
+            changes.push(added_line(start, prefix));
             changes.extend(
-                text.split('\n')
-                    .enumerate()
-                    .map(|(index, content)| LineChange {
-                        line_number: start + index,
-                        change_type: ChangeType::Added,
-                        content: content.to_owned(),
-                        old_content: None,
-                    }),
+                rows.enumerate()
+                    .map(|(index, content)| added_line(start + index + 1, content.to_owned())),
             );
         }
         Ok(())
+    }
+
+    fn emit_raw_append(&mut self, text: &str, changes: &mut Vec<LineChange>) -> io::Result<()> {
+        if std::mem::take(&mut self.pending_lf) {
+            self.inner.write_all(b"\n")?;
+        }
+        if self.byte_mode {
+            self.inner.write_all(&sed_regex::bytes(text))?;
+        } else {
+            self.inner.write_all(text.as_bytes())?;
+        }
+
+        // Complete rows are insertions. The final fragment belongs to the
+        // next physical row, which can still carry an input line's origin.
+        if let Some(next_line) = &mut self.next_line {
+            for row in text.split_inclusive('\n') {
+                if let Some(content) = row.strip_suffix('\n') {
+                    if self.collect_changes {
+                        self.raw_prefix.push_str(content);
+                        changes.push(added_line(*next_line, std::mem::take(&mut self.raw_prefix)));
+                    }
+                    *next_line += 1;
+                } else if self.collect_changes {
+                    self.raw_prefix.push_str(row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn added_line(line_number: usize, content: String) -> LineChange {
+    LineChange {
+        line_number,
+        change_type: ChangeType::Added,
+        content,
+        old_content: None,
     }
 }
 
@@ -388,14 +425,11 @@ impl StreamProcessor {
     ) -> Result<()> {
         for (text, joins_next) in appended_after.drain(..) {
             if joins_next {
-                if std::mem::take(&mut writer.pending_lf) {
-                    writer.inner.write_all(b"\n")?;
+                if writer.collect_changes {
+                    self.flush_buffer_to_changes(changes);
+                    self.context_lines_to_read = self.context_size;
                 }
-                if writer.byte_mode {
-                    writer.inner.write_all(&sed_regex::bytes(text))?;
-                } else {
-                    writer.inner.write_all(text.as_bytes())?;
-                }
+                writer.emit_raw_append(text, changes)?;
                 self.raw_append_written = true;
                 self.effects.edited = true;
             } else {
@@ -520,13 +554,6 @@ impl StreamProcessor {
         }
         reader.rewind()?;
         output.rewind()?;
-        if self.raw_append_written {
-            // A raw append and the next output can occupy one physical line.
-            // Compare the actual rewrite because cycle positions no longer align.
-            diff.changes.clear();
-            compare_rewrite_lines(reader, output, std::iter::empty(), Some(on_change))?;
-            return Ok((diff, !preserve_input && !self.preview_selection));
-        }
         let mut edits = edits
             .expect("the preview owns its pattern edit spool")
             .into_inner()
@@ -542,6 +569,11 @@ impl StreamProcessor {
             diff.changes = serde_json::Deserializer::from_reader(BufReader::new(change_file))
                 .into_iter::<LineChange>()
                 .collect::<serde_json::Result<_>>()?;
+        }
+        if self.raw_append_written {
+            // The rewrite report for raw appends contains changed rows only.
+            diff.changes
+                .retain(|change| change.change_type != ChangeType::Unchanged);
         }
         let has_cycle_changes = diff
             .changes
@@ -577,17 +609,23 @@ impl StreamProcessor {
             return Ok((diff, false));
         }
         if self.raw_append_written && self.collect_changes {
-            diff.changes.clear();
-            reader.rewind()?;
-            compare_rewrite_lines(
-                &mut reader,
-                BufReader::new(temp_file.reopen()?),
-                std::iter::empty(),
-                Some(&mut |change| {
-                    diff.changes.push(change);
-                    Ok(())
-                }),
-            )?;
+            if self.no_default_output {
+                // This entry point has no selection spool for quiet scripts.
+                diff.changes.clear();
+                reader.rewind()?;
+                compare_rewrite_lines(
+                    &mut reader,
+                    BufReader::new(temp_file.reopen()?),
+                    std::iter::empty(),
+                    Some(&mut |change| {
+                        diff.changes.push(change);
+                        Ok(())
+                    }),
+                )?;
+            } else {
+                diff.changes
+                    .retain(|change| change.change_type != ChangeType::Unchanged);
+            }
         }
         let quit_flush = self.effects.quit_added_lf && !self.no_default_output;
         if (quit_flush || !self.dry_run)
@@ -665,6 +703,7 @@ impl StreamProcessor {
             byte_mode,
             inner: writer,
             pending_lf: false,
+            raw_prefix: String::new(),
             next_line: (collect_changes || track_edits).then_some(1),
             selected_prefixes: (track_edits && self.no_default_output).then(Vec::new),
             collect_changes,
@@ -710,6 +749,7 @@ impl StreamProcessor {
             let mut change_replacement = None;
             let mut replacement_position = None;
             let mut pattern_output_line = None;
+            let mut pattern_prefix = String::new();
 
             let mut next_index = 0;
             while let Some(&(cmd, end_index)) = entries.get(next_index) {
@@ -791,10 +831,13 @@ impl StreamProcessor {
                             let text = text.as_str()?;
                             replacement_position = writer.next_line;
                             let replacement_line = writer.report_line();
-                            writer
+                            let mut prefix = writer
                                 .emit(text, true)
                                 .context("Failed to write changed line")?;
-                            change_replacement = replacement_line.map(|line| (line, text));
+                            change_replacement = replacement_line.map(|line| {
+                                prefix.push_str(text);
+                                (line, prefix)
+                            });
                         }
                         skip_line = true;
                         break;
@@ -824,7 +867,7 @@ impl StreamProcessor {
                             || original_bytes.ends_with('\n') != pattern_terminated;
                         if !self.no_default_output {
                             pattern_output_line = writer.next_line;
-                            writer
+                            pattern_prefix = writer
                                 .emit(&processed_line, pattern_terminated)
                                 .with_context(|| "Failed to write next output line")?;
                         }
@@ -843,6 +886,7 @@ impl StreamProcessor {
                                             origins: &pattern_origins,
                                             input_end: line_num,
                                             output_start: pattern_output_line,
+                                            prefix: &pattern_prefix,
                                         },
                                         current_original_line,
                                         processed_line,
@@ -871,6 +915,7 @@ impl StreamProcessor {
                                     &mut appended_after,
                                 )?;
                                 pattern_output_line = None;
+                                pattern_prefix.clear();
                                 output_start = writer.next_line;
                             }
                             None => {
@@ -1040,7 +1085,7 @@ impl StreamProcessor {
                     self.effects.quit_added_lf =
                         flush_on_quit && !pattern_terminated && !has_append;
                     pattern_output_line = writer.next_line;
-                    writer
+                    pattern_prefix = writer
                         .emit(&processed_line, terminated)
                         .with_context(|| "Failed to write to writer")?;
                 }
@@ -1055,6 +1100,7 @@ impl StreamProcessor {
                             origins: &pattern_origins,
                             input_end: line_num,
                             output_start: pattern_output_line,
+                            prefix: &pattern_prefix,
                         },
                         current_original_line,
                         processed_line,
@@ -1119,6 +1165,11 @@ impl StreamProcessor {
         }
 
         self.sub_engine.check_search()?;
+        if let Some(line) = writer.report_line()
+            && !writer.raw_prefix.is_empty()
+        {
+            changes.push(added_line(line, std::mem::take(&mut writer.raw_prefix)));
+        }
         if byte_mode && self.change_records.is_none() {
             display_changes(&mut changes);
         }
@@ -1152,9 +1203,16 @@ impl StreamProcessor {
         current_original_line: String,
         processed_line: String,
     ) {
+        let single_source = position.origins.sources(&processed_line);
+        let processed_line = if position.prefix.is_empty() {
+            processed_line
+        } else {
+            let mut joined = position.prefix.to_owned();
+            joined.push_str(&processed_line);
+            joined
+        };
         let line_changed = processed_line != current_original_line
             || position.original_bytes.ends_with('\n') != position.terminated;
-        let single_source = position.origins.sources(&processed_line);
         if line_changed
             && (processed_line.contains('\n')
                 || current_original_line.contains('\n')

@@ -87,17 +87,18 @@ also checks preview, apply and rollback.
 
 The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
 cases, 12 BRE audit cases, six BRE/ERE address and delimiter controls, six
-insertion combinations, an explicit line-number print, five neighboring
-controls and 11 record and output cases. The report logs each ID, input, locale,
-dialect and argument vector, with the first differing byte offset and final
-LF for byte differences. Each file run uses a fresh file. GNU sed writes its
+insertion combinations, five GNU text syntax cases, an explicit line-number
+print, five neighboring controls and 11 record and output cases. The report
+logs each ID, input, locale, dialect and argument vector, with the first differing
+byte offset and final LF for byte differences. Each file run uses a fresh file. GNU sed writes its
 transformed data to stdout. SedX writes transformed bytes to disk and reports
 explicit prints in the JSON `printed_lines` array. The suite also checks
 preview and apply, backup payloads, rollback and identity of unchanged files.
 
-The insertion cases cover text starting after the command's backslash on
-either the same line or the next physical line. A newline separates the text
-from the next command. The line-number control runs both script forms through
+The insertion cases cover inline text with and without the command's
+backslash, multiline text, and groups containing both insertion and append.
+An unescaped physical newline separates the text from the next command.
+The line-number control runs both script forms through
 all three SedX routes. The test runner requires the audited IDs and controls
 independently of the fixture records. Both script forms are mandatory for the line-number control.
 
