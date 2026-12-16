@@ -1211,6 +1211,48 @@ fn insert_and_append_at_eof_match_gnu_sed() {
 }
 
 #[test]
+fn ranged_multiline_insertions_report_each_physical_line() {
+    let dir = tempdir().unwrap();
+    let input = "aa\nbb\ncc\n";
+    for (command, before, after, first_added) in [('a', "aa\n", "bb\ncc\n", 2), ('i', "", input, 1)]
+    {
+        for lines in [&["M", "W"][..], &["M", "", "W"][..]] {
+            // The first backslash introduces the text, and each subsequent
+            // backslash-LF continues it, including across an empty line.
+            let script = format!("1,1{command}\\\n{}", lines.join("\\\n"));
+            let rewritten = format!("{before}{}\n{after}", lines.join("\n"));
+            let mut changes = Vec::new();
+            let mut report = String::new();
+            for (offset, line) in lines.iter().enumerate() {
+                let number = first_added + offset;
+                changes.push(json!({
+                    "line_number": number, "change_type": "added",
+                    "content": line, "old_content": null
+                }));
+                report.push_str(&format!("L{number}: + {line}\n"));
+            }
+
+            check_gnu_side_effect_script(
+                dir.path(),
+                "-B",
+                &["-e", &script],
+                input.as_bytes(),
+                rewritten.as_bytes(),
+            );
+            check_record_reports(
+                &script,
+                false,
+                input,
+                &rewritten,
+                None,
+                &json!(changes),
+                &report,
+            );
+        }
+    }
+}
+
+#[test]
 fn queued_append_reports_the_separator_written_before_it() {
     for (input, content, rewritten) in [
         ("a", "a", "a\nM\n"),
