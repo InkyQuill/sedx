@@ -647,7 +647,7 @@ impl FileProcessor {
             writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
         }
-        let preserve_input = effects.preserves_input(self.no_default_output);
+        let preserve_input = effects.preserves_input(self.no_default_output, &self.commands);
         if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
@@ -702,7 +702,7 @@ impl FileProcessor {
             effects.quit_added_lf && !self.no_default_output,
         );
         if !self.dry_run
-            && !effects.preserves_input(self.no_default_output)
+            && !effects.preserves_input(self.no_default_output, &self.commands)
             && content != new_content
         {
             path_policy::open_output(file_path, false)?
@@ -1066,7 +1066,9 @@ impl FileProcessor {
             ranges.effects.selected |= output_kinds
                 .iter()
                 .any(|kind| matches!(kind, CycleOutput::Print(_)));
-            ranges.effects.metadata |= output_kinds.iter().any(|kind| kind.is_metadata());
+            ranges.effects.metadata |= output_kinds
+                .iter()
+                .any(|kind| matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber));
 
             reported_filename |= self.collect_cycle_output(
                 &mut state,
@@ -1417,6 +1419,7 @@ impl FileProcessor {
             }
             Command::ReadLine { .. } => unreachable!("read cursor belongs to the command visit"),
             Command::List { width, .. } => {
+                ranges.effects.listed = true;
                 output_kinds.push(CycleOutput::List);
                 state.output_lines.push(list_pattern(
                     &state.pattern_space,

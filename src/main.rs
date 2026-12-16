@@ -195,8 +195,8 @@ fn execute_command(
         .context("Failed to parse expression")?;
 
     path_policy::validate_script(&commands)?;
-    let can_rewrite =
-        commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
+    let can_rewrite = commands_can_modify_files(&commands)
+        || quiet && file_processor::common::contains_explicit_print(&commands);
     let has_quit = contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
     // read-only scripts report only what they explicitly print.
@@ -651,15 +651,6 @@ fn can_use_streaming(commands: &[Command]) -> bool {
         }
     }
     true
-}
-
-fn contains_explicit_print(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
-        Command::Substitution { flags, .. } => flags.print,
-        Command::Group { commands, .. } => contains_explicit_print(commands),
-        _ => false,
-    })
 }
 
 fn contains_quit(commands: &[Command]) -> bool {

@@ -313,6 +313,15 @@ pub(super) fn display_changes(changes: &mut [LineChange]) {
     }
 }
 
+pub fn contains_explicit_print(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
+        Command::Substitution { flags, .. } => flags.print,
+        Command::Group { commands, .. } => contains_explicit_print(commands),
+        _ => false,
+    })
+}
+
 pub fn contains_input_read(commands: &[Command]) -> bool {
     commands.iter().any(|command| match command {
         Command::Next { .. } | Command::NextAppend { .. } => true,
@@ -515,20 +524,24 @@ pub(super) struct FileEffects {
     pub edited: bool,
     pub selected: bool,
     pub metadata: bool,
+    pub listed: bool,
     pub input_read: bool,
     pub quit: bool,
     pub quit_added_lf: bool,
 }
 
 impl FileEffects {
-    pub fn preserves_input(self, quiet: bool) -> bool {
-        !self.edited && !(quiet && self.selected) && (self.quit || quiet && self.metadata)
+    pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
+        // A list display cannot turn an empty explicit selection into a no-op.
+        !(self.edited || quiet && self.selected)
+            && (self.quit
+                || quiet && (self.metadata || self.listed && !contains_explicit_print(commands)))
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
         // Metadata alone has no selection. Reads and exits can suppress
         // physical input records even when the script also prints metadata.
-        preview_selection && (!self.metadata || self.input_read || self.quit)
+        preview_selection && (!(self.metadata || self.listed) || self.input_read || self.quit)
     }
 }
 

@@ -539,7 +539,9 @@ impl StreamProcessor {
         let edits = self.pattern_edits.take();
         let changes = self.change_records.take();
         let mut diff = result?;
-        let preserve_input = self.effects.preserves_input(self.no_default_output);
+        let preserve_input = self
+            .effects
+            .preserves_input(self.no_default_output, &self.commands);
         if preserve_input && !self.effects.reports_selection(self.preview_selection)
             || self.preserve_filename_only_input
                 && !contains_input_read(&self.commands)
@@ -612,7 +614,10 @@ impl StreamProcessor {
         let source_name = file_path.to_string_lossy();
         let mut diff = self.process_reader_to_writer(&mut reader, writer, &source_name)?;
 
-        if self.effects.preserves_input(self.no_default_output) {
+        if self
+            .effects
+            .preserves_input(self.no_default_output, &self.commands)
+        {
             diff.changes.clear();
             return Ok((diff, false));
         }
@@ -979,7 +984,7 @@ impl StreamProcessor {
                         )?;
                     }
                     Command::List { width, .. } => {
-                        self.effects.metadata = true;
+                        self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
                         self.record_print(&mut printed_lines, &listed);
                     }
@@ -1157,7 +1162,11 @@ impl StreamProcessor {
                         },
                     )?;
                 }
-                if collect_changes && !self.effects.preserves_input(self.no_default_output) {
+                if collect_changes
+                    && !self
+                        .effects
+                        .preserves_input(self.no_default_output, &self.commands)
+                {
                     self.flush_buffer_to_changes(&mut changes);
                     for remaining in lines.by_ref() {
                         let original = remaining
