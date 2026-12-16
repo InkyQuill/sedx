@@ -361,6 +361,8 @@ struct RestoreFileIdentity {
     size: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+    #[serde(default)]
+    links: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,6 +388,7 @@ impl RestoreFileState {
                     size: metadata.len(),
                     modified: (metadata.mtime(), metadata.mtime_nsec()),
                     changed: (metadata.ctime(), metadata.ctime_nsec()),
+                    links: Some(metadata.nlink()),
                 }),
             )
         };
@@ -425,7 +428,14 @@ impl RestoreFileState {
         }
     }
 
-    fn matches(&self, expected: &Self, _renamed: bool) -> bool {
+    fn inode_key(&self) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        return self.identity.as_ref().map(|id| (id.device, id.inode));
+        #[cfg(not(unix))]
+        None
+    }
+
+    fn matches(&self, expected: &Self, _renamed: bool, _unlinks: u64) -> bool {
         if self.permissions != expected.permissions {
             return false;
         }
@@ -436,12 +446,18 @@ impl RestoreFileState {
         };
         #[cfg(unix)]
         if let (Some(actual), Some(expected)) = (&self.identity, &expected.identity) {
-            // Rename can update ctime. Device, inode, length and mtime survive it.
+            let links_match = match expected.links {
+                Some(links) => links.checked_sub(_unlinks) == actual.links,
+                None => _unlinks == 0,
+            };
+            // Rename and unlink can update ctime. For an original inode, only
+            // account for unlinks proven by this journal's completed replacements.
             return actual.device == expected.device
                 && actual.inode == expected.inode
                 && actual.size == expected.size
                 && actual.modified == expected.modified
-                && (_renamed || actual.changed == expected.changed);
+                && links_match
+                && (_renamed || _unlinks != 0 || actual.changed == expected.changed);
         }
         // Older journals recorded only the content hash and permissions.
         hashes_match
@@ -452,9 +468,10 @@ fn restore_state_matches(
     actual: Option<&RestoreFileState>,
     expected: Option<&RestoreFileState>,
     renamed: bool,
+    unlinks: u64,
 ) -> bool {
     match (actual, expected) {
-        (Some(actual), Some(expected)) => actual.matches(expected, renamed),
+        (Some(actual), Some(expected)) => actual.matches(expected, renamed, unlinks),
         (None, None) => true,
         _ => false,
     }
@@ -1055,7 +1072,8 @@ impl BackupManager {
             "Invalid rollback journal for backup {}",
             journal.id
         );
-        let mut pending = Vec::new();
+        let mut targets = Vec::new();
+        let mut unlinks = HashMap::new();
         for (index, (entry, target)) in entries.iter().zip(&ready.targets).enumerate() {
             let destination = &entry.destination;
             ensure!(
@@ -1065,24 +1083,49 @@ impl BackupManager {
             let stage = entry.staged_path(journal.token, index);
             // The same atomic rename that replaces a target consumes its stage.
             // A missing stage therefore requires the target to match its restored state.
-            let renamed = validate_destination(&stage, store)?.is_none();
-            let expected = if !renamed {
+            let stage = if validate_destination(&stage, store)?.is_some() {
                 ensure!(
-                    RestoreFileState::read(&stage)?.matches(&target.after, false),
+                    RestoreFileState::read(&stage)?.matches(&target.after, false, 0),
                     "Prepared restore file changed: {}",
                     stage.display()
                 );
-                pending.push((entry, target, stage));
-                target.before.as_ref()
+                Some(stage)
             } else {
-                Some(&target.after)
+                ensure!(
+                    restore_state_matches(
+                        entry.destination_state(store)?.as_ref(),
+                        Some(&target.after),
+                        true,
+                        0,
+                    ),
+                    "Rollback conflict: destination changed: {}. Backup {} retained.",
+                    destination.display(),
+                    journal.id
+                );
+                if let Some(key) = target.before.as_ref().and_then(RestoreFileState::inode_key) {
+                    *unlinks.entry(key).or_insert(0) += 1;
+                }
+                None
             };
-            ensure!(
-                restore_state_matches(entry.destination_state(store)?.as_ref(), expected, renamed),
-                "Rollback conflict: destination changed: {}. Backup {} retained.",
-                destination.display(),
-                journal.id
-            );
+            targets.push((entry, target, stage));
+        }
+
+        for (entry, target, stage) in &targets {
+            let destination = &entry.destination;
+            if stage.is_some() {
+                let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
+                ensure!(
+                    restore_state_matches(
+                        entry.destination_state(store)?.as_ref(),
+                        target.before.as_ref(),
+                        false,
+                        key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
+                    ),
+                    "Rollback conflict: destination changed: {}. Backup {} retained.",
+                    destination.display(),
+                    journal.id
+                );
+            }
             if recovering {
                 // A crash can leave a completed rename visible before the
                 // destination directory was synced.
@@ -1103,13 +1146,16 @@ impl BackupManager {
             }
         }
 
-        for (entry, target, stage) in pending {
+        for (entry, target, stage) in targets {
+            let Some(stage) = stage else { continue };
             let destination = &entry.destination;
+            let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
             ensure!(
                 restore_state_matches(
                     entry.destination_state(store)?.as_ref(),
                     target.before.as_ref(),
                     false,
+                    key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
                 ),
                 "Rollback conflict: destination changed: {}. Backup {} retained.",
                 destination.display(),
@@ -1121,6 +1167,9 @@ impl BackupManager {
                 publish_archive(&stage, destination)
             }
             .with_context(|| format!("Failed to restore file: {}", destination.display()))?;
+            if let Some(key) = key {
+                *unlinks.entry(key).or_insert(0) += 1;
+            }
             sync_directory(
                 destination
                     .parent()
