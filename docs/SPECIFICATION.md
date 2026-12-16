@@ -34,6 +34,8 @@ Streaming uses a separate processor for supported scripts. Scripts with branchin
 
 ## File paths
 
+SedX reports missing positional inputs on stderr and continues with the remaining files. After completing the preview or applying the available edits, it exits with status 2. File reports include the inputs that were processed.
+
 SedX checks all input paths before resolving them and checks `r`, `R`, `w`, and `W` operands even inside unselected groups. A symbolic link in any component, including a dangling final link, causes an error before processing starts. Use regular files. Output commands can create a new file in an existing directory.
 
 Absolute paths and relative paths such as `./data` and `../data` are supported. SedX checks components in order, so `link/../data` still fails if `link` is a symbolic link. Input operands that resolve to the same canonical path are processed once, in order of first appearance. Only inputs changed by the script are backed up and rewritten. Relative script paths start at the working directory. Scripts can access other directories and should be trusted. Restore retains its separate archive path restrictions.
