@@ -646,6 +646,67 @@ fn bre_literal_opening_bracket_preserves_class_syntax() {
 }
 
 #[test]
+fn bre_literal_opening_bracket_preserves_adjacent_members_and_ranges() {
+    // GNU sed 4.10, LC_ALL=C: duplicate '&' and '~' are literal members.
+    for (members, input, expected) in [
+        ("[[&&/]", "[\n/\n&\nz\n", "X\nX\nX\nz\n"),
+        ("[[~~/]", "[\n/\n~\nz\n", "X\nX\nX\nz\n"),
+        ("[^[[&&/]", "[\n/\n&\nz\n", "[\n/\n&\nX\n"),
+        ("[[-a/]", "[\n/\n]\na\nb\n", "X\nX\nX\nX\nb\n"),
+        ("[--/[]", "-\n.\n/\n[\n0\n", "X\nX\nX\nX\n0\n"),
+        ("[---/[]", "-\n.\n/\n[\n0\n", "X\n.\nX\nX\n0\n"),
+    ] {
+        let hash = format!("s#{members}#X#");
+        let slash = format!("s/{members}/X/");
+        assert_bre_substitution([&hash, &slash], input, expected);
+    }
+}
+
+#[test]
+fn bre_invalid_ranges_with_literal_opening_bracket_do_not_rewrite_files() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("sedx-home");
+    let input = "[\n/\nz\n";
+    // GNU sed 4.10, LC_ALL=C: '[' to '-' is reversed, and a completed
+    // range cannot supply the start of another range.
+    for members in ["[[--/]", "[[a-c--/]"] {
+        for script in [format!("s#{members}#X#"), format!("s/{members}/X/")] {
+            common::sedx_isolated(&home)
+                .env("LC_ALL", "C")
+                .args(["-B", "-e", &script])
+                .write_stdin(input)
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains("Invalid range end"));
+
+            for mode in ["--no-streaming", "--streaming"] {
+                let file = common::write_file(dir.path(), "input.txt", input);
+                let result = common::sedx_isolated(&home)
+                    .env("LC_ALL", "C")
+                    .args([
+                        "-B",
+                        "-e",
+                        &script,
+                        mode,
+                        "--json",
+                        "--force",
+                        "--no-backup",
+                    ])
+                    .arg(&file)
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains("Invalid range end"));
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                assert_eq!(report["files"], serde_json::json!([]));
+                assert_eq!(std::fs::read(file).unwrap(), input.as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn bre_unclosed_class_with_literal_opening_bracket_is_rejected() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("sedx-home");

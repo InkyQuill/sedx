@@ -878,6 +878,10 @@ impl SubstitutionEngine {
                         Some(replacement),
                     ) {
                         if !pattern.is_empty()
+                            // The generic Rust parser can mistake a literal BRE
+                            // '[' for an unclosed nested class and hide the range error.
+                            && !(self.regex_flavor == RegexFlavor::BRE
+                                && error.to_string() == "Invalid range end")
                             && let Err(diagnostic) = compile_regex_with_context(
                                 pattern,
                                 self.regex_flavor,

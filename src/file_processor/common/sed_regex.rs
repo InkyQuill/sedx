@@ -504,6 +504,65 @@ struct Backend {
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn push_bre_class_literal(output: &mut String, ch: char) {
+    if matches!(ch, '[' | ']' | '^' | '\\' | '&' | '~' | '-') {
+        output.push('\\');
+    }
+    output.push(ch);
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn push_bre_class(output: &mut String, mut members: &str) -> Result<()> {
+    output.push('[');
+    if let Some(tail) = members.strip_prefix('^') {
+        output.push('^');
+        members = tail;
+    }
+
+    let mut first = true;
+    while let Some(member) = members.chars().next() {
+        members = &members[member.len_utf8()..];
+        // A standalone hyphen is literal at either edge. A range consumes
+        // both endpoints, so a following hyphen cannot start another range.
+        ensure!(
+            member != '-' || first || members.is_empty(),
+            "Invalid range end"
+        );
+        first = false;
+        if member == '['
+            && let Some(width) = crate::bre_converter::posix_element_tail_len(members)
+        {
+            output.push('[');
+            output.push_str(&members[..width].replace('\\', r"\\"));
+            members = &members[width..];
+            ensure!(
+                !members.starts_with('-') || members == "-",
+                "Invalid range end"
+            );
+            continue;
+        }
+
+        // Quote literal members before they can form Rust set operators.
+        push_bre_class_literal(output, member);
+        if let Some(tail) = members.strip_prefix('-')
+            && let Some(end) = tail.chars().next()
+        {
+            members = &tail[end.len_utf8()..];
+            ensure!(
+                member <= end
+                    && (end != '['
+                        || crate::bre_converter::posix_element_tail_len(members).is_none()),
+                "Invalid range end"
+            );
+            output.push('-');
+            push_bre_class_literal(output, end);
+        }
+    }
+    output.push(']');
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 impl Backend {
     fn new(pattern: &[u8], extended: bool, insensitive: bool, multiline: bool) -> Result<Self> {
         let source = std::str::from_utf8(pattern)?;
@@ -518,27 +577,10 @@ impl Backend {
             if ch == '['
                 && let Some(width) = crate::bre_converter::bracket_len(rest)
             {
-                converted.push('[');
-                let mut members = &rest[1..width];
-                while let Some(member) = members.chars().next() {
-                    members = &members[member.len_utf8()..];
-                    match member {
-                        // GNU treats a backslash as a member of the class.
-                        '\\' => converted.push_str(r"\\"),
-                        '[' if !extended => {
-                            if let Some(width) =
-                                crate::bre_converter::posix_element_tail_len(members)
-                            {
-                                converted.push('[');
-                                converted.push_str(&members[..width].replace('\\', r"\\"));
-                                members = &members[width..];
-                            } else {
-                                // Rust reads an unquoted '[' as a nested class.
-                                converted.push_str(r"\[");
-                            }
-                        }
-                        _ => converted.push(member),
-                    }
+                if extended {
+                    converted.push_str(&rest[..width].replace('\\', r"\\"));
+                } else {
+                    push_bre_class(&mut converted, &rest[1..width - 1])?;
                 }
                 rest = &rest[width..];
                 continue;
