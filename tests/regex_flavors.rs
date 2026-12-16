@@ -669,6 +669,8 @@ fn bre_literal_opening_bracket_preserves_posix_elements() {
     for (members, input, expected) in [
         ("[[[.a.]/]", "[\n/\na\n.\nz\n", "X\nX\nX\n.\nz\n"),
         ("[[[=a=]/]", "[\n/\na\n=\nz\n", "X\nX\nX\n=\nz\n"),
+        (r"[[[.\x2e.]/]", "[\n/\n.\n=\nz\n", "X\nX\nX\n=\nz\n"),
+        (r"[[[=\x3d=]/]", "[\n/\n.\n=\nz\n", "X\nX\n.\nX\nz\n"),
         (
             "[[[.a.]-c/]",
             "[\n/\na\nb\nc\n.\nz\n",
@@ -760,6 +762,9 @@ fn bre_unclosed_class_with_literal_opening_bracket_is_rejected() {
         ("[[/[:digit]", "[\n/\n3\nd\n:\nz\n"),
         ("[[/[.a]", "[\n/\na\n.\nz\n"),
         ("[[/[=a]", "[\n/\na\n=\nz\n"),
+        ("[[[...]/]", "[\n/\n.\n=\n:\nz\n"),
+        ("[[[===]/]", "[\n/\n.\n=\n:\nz\n"),
+        ("[[[:::]/]", "[\n/\n.\n=\n:\nz\n"),
     ] {
         for delimiter in ['#', '/'] {
             let script = format!("s{delimiter}{class}{delimiter}X{delimiter}");

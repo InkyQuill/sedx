@@ -107,6 +107,39 @@ fn decode_script_file_text_line_endings(text: &str) -> String {
     result
 }
 
+// Scan the original sed field before numeric and control escapes expand.
+fn sed_bracket_len(input: &str) -> Option<usize> {
+    enum Position {
+        Outer,
+        AfterOpeningBracket,
+        PosixBody(char),
+        AfterPosixMarker(char),
+    }
+
+    use Position::*;
+
+    let body = input.strip_prefix('[')?;
+    let body = body.strip_prefix('^').unwrap_or(body);
+    let body = body.strip_prefix(']').unwrap_or(body);
+    let start = input.len() - body.len();
+    let mut position = Outer;
+    for (offset, ch) in body.char_indices() {
+        position = match (position, ch) {
+            (_, '\n') => return None,
+            (Outer, '[') => AfterOpeningBracket,
+            (position, '[') => position,
+            (Outer | AfterOpeningBracket, ']') => return Some(start + offset + 1),
+            (AfterOpeningBracket, marker @ (':' | '.' | '=')) => PosixBody(marker),
+            (PosixBody(marker), ch) if ch == marker => AfterPosixMarker(marker),
+            (AfterPosixMarker(_), ']') => Outer,
+            // A repeated marker in this position is part of the body.
+            (PosixBody(marker) | AfterPosixMarker(marker), _) => PosixBody(marker),
+            (Outer | AfterOpeningBracket, _) => Outer,
+        };
+    }
+    None
+}
+
 // The delimiter is structural only outside bracket expressions. Keep the
 // source escapes for the dialect-specific normalization that follows scanning.
 fn find_field_end(mut input: &str, delimiter: char, pattern: bool, sed: bool) -> Option<usize> {
@@ -119,10 +152,9 @@ fn find_field_end(mut input: &str, delimiter: char, pattern: bool, sed: bool) ->
             return Some(len - input.len());
         }
         let width = match ch {
-            '[' if pattern => match crate::bre_converter::bracket_len(input, sed) {
-                Some(width) if sed && input[..width].contains('\n') => return None,
+            '[' if pattern && sed => sed_bracket_len(input)?,
+            '[' if pattern => match crate::bre_converter::bracket_len(input, false) {
                 Some(width) => width,
-                None if sed => return None,
                 // Keep the modern parser's compiler diagnostics.
                 None => {
                     return find_unescaped(input, |ch| ch == delimiter)
@@ -158,7 +190,7 @@ fn unquote_field(mut field: &str, delimiter: char, kind: FieldKind) -> String {
     while let Some(ch) = field.chars().next() {
         if pattern
             && ch == '['
-            && let Some(width) = crate::bre_converter::bracket_len(field, true)
+            && let Some(width) = sed_bracket_len(field)
         {
             out.push_str(&field[..width]);
             field = &field[width..];
