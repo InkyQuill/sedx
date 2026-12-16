@@ -107,9 +107,13 @@ impl PreparedRewrite {
     pub fn apply(self, path: &Path) -> Result<()> {
         let mut target = self.verified_target(path)?;
         match self.destination {
-            RewriteDestination::Replace => self
-                .rewritten
-                .persist(target.metadata()?.permissions(), path),
+            RewriteDestination::Replace => {
+                let permissions = target.metadata()?.permissions();
+                // MoveFileEx cannot replace an open destination.
+                #[cfg(windows)]
+                drop(target);
+                self.rewritten.persist(permissions, path)
+            }
             RewriteDestination::InPlace => {
                 let mut rewritten = self.rewritten.open()?;
                 path_policy::truncate_output(&target, path)?;

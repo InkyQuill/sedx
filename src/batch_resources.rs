@@ -341,8 +341,12 @@ pub(crate) struct ClosedScratch {
 
 impl ClosedScratch {
     pub(crate) fn open(&self) -> Result<File> {
+        self.open_verified(path_policy::open_input)
+    }
+
+    fn open_verified(&self, open: fn(&Path) -> Result<File>) -> Result<File> {
         let verify = || -> Result<File> {
-            let mut file = path_policy::open_input(&self.path)?;
+            let mut file = open(&self.path)?;
             ensure!(
                 FileIdentity::of(&file)? == self.identity,
                 "Temporary file was replaced"
@@ -362,7 +366,9 @@ impl ClosedScratch {
     }
 
     pub(crate) fn persist(self, permissions: std::fs::Permissions, path: &Path) -> Result<()> {
-        self.open()?.set_permissions(permissions)?;
+        self.open_verified(path_policy::open_for_setting_permissions)?
+            .set_permissions(permissions)
+            .with_context(|| format!("Cannot set permissions on {}", self.path.display()))?;
         self.path
             .persist(path)
             .with_context(|| format!("Failed to persist temp file to {}", path.display()))
@@ -424,5 +430,33 @@ mod tests {
         fs::rename(&replaced.path, &moved).unwrap();
         fs::write(&replaced.path, b"kept").unwrap();
         assert!(format!("{:#}", replaced.open().unwrap_err()).contains("was replaced"));
+        let destination = dir.path().join("destination");
+        fs::write(&destination, b"original").unwrap();
+        let permissions = fs::metadata(&destination).unwrap().permissions();
+        let error = replaced.persist(permissions, &destination).unwrap_err();
+        assert!(format!("{error:#}").contains("was replaced"));
+        assert_eq!(fs::read(destination).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_reopen_can_set_windows_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ScratchBudget::default();
+        let mut scratch = ScratchFile::new(dir.path(), &budget).unwrap();
+        scratch.write_all(b"rewritten").unwrap();
+        let scratch = scratch.seal().unwrap();
+        let file = scratch
+            .open_verified(path_policy::open_for_setting_permissions)
+            .unwrap();
+        let original_permissions = file.metadata().unwrap().permissions();
+        let mut permissions = original_permissions.clone();
+        permissions.set_readonly(true);
+
+        file.set_permissions(permissions).unwrap();
+        let readonly = file.metadata().unwrap().permissions().readonly();
+        file.set_permissions(original_permissions).unwrap();
+        assert!(readonly);
+        assert_eq!(fs::read(&scratch.path).unwrap(), b"rewritten");
     }
 }
