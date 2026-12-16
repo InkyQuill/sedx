@@ -18,7 +18,7 @@ Build the binary with `cargo build --locked`. Run the published commands with `t
 
 - Keep [README](../README.md) as the entry point, with user workflows in the [user guide](USER_GUIDE.md), sed conversions in the [migration guide](MIGRATION_GUIDE.md), and CLI details in the [specification](SPECIFICATION.md).
 - Update the [distributed skill source](../contrib/claude-skill/prefer-sedx-over-sed/SKILL.md) and verify a local install using [the installer instructions](../contrib/claude-skill/README.md#from-a-checked-out-repo).
-- Maintain repeatable verification steps in the [project skill](../.claude/skills/sedx/SKILL.md). The Rust and Bash skills under `.agents/skills/` are imported references. Their sources are recorded in [skills-lock.json](../skills-lock.json) and `.claude/skills/` links to those directories.
+- Maintain repeatable verification steps in the [project skill](../.claude/skills/sedx/SKILL.md). The Rust and Bash skills under `.agents/skills/` are imported references. The entries in `.claude/skills/` link to those directories.
 
 ## Maintain release documentation
 

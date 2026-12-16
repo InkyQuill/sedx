@@ -46,11 +46,12 @@ through their schedulers. Hosted CI does not exercise sleep or logout.
 | `command_coverage.rs` | Core sed command coverage (s, d, p, q, i, a, c, hold space, flow control) |
 | `diff_output.rs` | Diff formatting and dry-run output |
 | `pipeline.rs` | stdin/stdout pipeline mode |
-| `atomic_writes.rs` | Atomic write, permission preservation, symlink handling |
+| `atomic_writes.rs` | File replacement, permission preservation, symlink handling |
 | `backup_rollback.rs` | Backup creation and rollback functionality |
-| `streaming.rs` | Large file streaming (constant-memory processing) |
+| `streaming.rs` | Streaming processing, including groups and EOF boundaries |
 | `regex_flavors.rs` | PCRE/ERE/BRE regex mode behaviour |
 | `errors.rs` | Error handling: bad expressions, missing files, permissions |
+| `processor_parity.rs` | Range state across stdin and both file processors |
 | `property_tests.rs` | Generated checks for parser and processor behavior |
 | `gnu_sed_diff.rs` | Fixed GNU sed byte fixtures across stdin and both file processors |
 

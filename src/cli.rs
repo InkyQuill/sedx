@@ -99,10 +99,10 @@ struct Cli {
     )]
     context: Option<usize>,
 
-    /// Quiet mode (suppress automatic output in stdin mode)
+    /// Suppress default pattern-space output
     #[arg(short = 'n', long = "quiet", alias = "silent")]
     #[arg(
-        help = "Suppress automatic output\nIn streaming file mode, explicit 'p' commands select what is saved"
+        help = "Suppress default pattern-space output\nIn file mode, pattern-space prints select text to save"
     )]
     quiet: bool,
 
@@ -123,7 +123,7 @@ struct Cli {
     /// Request streaming for compatible file operations
     #[arg(long, alias = "force-streaming")]
     #[arg(
-        help = "Request streaming for compatible files regardless of size\nBranching and file I/O use in-memory processing"
+        help = "Request streaming for compatible files regardless of size\nStdin, branching and script file I/O use in-memory processing"
     )]
     streaming: bool,
 
@@ -257,7 +257,7 @@ CONFIGURATION OPTIONS:
 
   [processing]
     context_lines = 2             # Context lines to show (max 10)
-    max_memory_mb = 100           # Max memory for streaming (MB)
+    max_memory_mb = 100           # File size threshold for streaming (MiB)
     streaming = true              # Request streaming even below the size threshold
     debug = false                 # Enable debug logging
 

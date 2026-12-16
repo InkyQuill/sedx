@@ -22,7 +22,7 @@ For existing GNU sed scripts use `-B` for BRE or `-E` for ERE. For a new script 
 
 ## Preview, apply, and restore
 
-Run this example in a scratch directory with default backup settings.
+Run this example in a scratch directory. Set `SEDX_HOME` to that directory to isolate the configuration and backup store.
 
 ```bash
 printf 'foo\n' > sample.txt
@@ -49,4 +49,4 @@ sedx 's/foo/bar/' < sample.txt
 
 ## Compatibility checks
 
-Use `l` to inspect escaped bytes in the current pattern space. Keep sed for features such as `e`, `-z`, `-s`, or GNU replacement case conversions. Test multiline commands and existing BRE or ERE patterns on a small fixture before converting a script. Use `--dry-run` to suppress `w` and `W` writes. Interactive previews can write to auxiliary destinations and backups cover the input files.
+Use `l` to inspect escaped bytes in the current pattern space. Keep sed for features such as `e`, `-z`, `-s`, or GNU replacement case conversions. Test multiline commands and existing BRE or ERE patterns on a small fixture before converting a script. Use `--dry-run` to suppress `w` and `W` writes. Without `--jobs`, interactive previews can write to auxiliary destinations before confirmation. Backups cover the input files. For file edits use regular files and pass the actual paths, including for auxiliary inputs and outputs.

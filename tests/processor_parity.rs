@@ -273,80 +273,63 @@ fn change_uses_the_effective_range_end_in_memory() {
 }
 
 #[test]
-fn duplicate_pattern_ranges_do_not_share_in_memory_state() {
+fn duplicate_ranges_and_group_boundaries_match_in_all_processing_modes() {
     let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "/START/,/END/p; /START/,/END/p"])
-        .write_stdin("AAA\nSTART\nBBB\nEND\nCCC\n")
-        .assert()
-        .success()
-        .stdout("START\nSTART\nBBB\nBBB\nEND\nEND\n");
-}
+    let pattern_input = "AAA\nSTART\nBBB\nEND\nCCC\n";
+    let pattern_output = "START\nSTART\nBBB\nBBB\nEND\nEND\n";
+    let numeric_input = "one\ntwo\nthree\nfour\nfive\n";
+    let numeric_output = "two\ntwo\nthree\nthree\nfour\nfour\n";
+    let repeated_marker_input = "before\nMARK\nmiddle\nMARK\nafter\n";
+    let repeated_marker_output = "MARK\nmiddle\nMARK\n";
 
-#[test]
-fn duplicate_line_ranges_do_not_share_in_memory_state() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "2,4p; 2,4p"])
-        .write_stdin("a\nb\nc\nd\ne\n")
-        .assert()
-        .success()
-        .stdout("b\nb\nc\nc\nd\nd\n");
-}
+    // LC_ALL=C GNU sed -n produces these bytes for the same script and input.
+    for (script, input, expected) in [
+        (
+            "/START/,/END/p; /START/,/END/p",
+            pattern_input,
+            pattern_output,
+        ),
+        (
+            "{ /START/,/END/p; /START/,/END/p; }",
+            pattern_input,
+            pattern_output,
+        ),
+        (
+            "{ { /START/,/END/p; }; /START/,/END/p; }",
+            pattern_input,
+            pattern_output,
+        ),
+        ("2,4p; 2,4p", numeric_input, numeric_output),
+        ("{ 2,4p; 2,4p; }", numeric_input, numeric_output),
+        (
+            "/MARK/,/MARK/p",
+            repeated_marker_input,
+            repeated_marker_output,
+        ),
+        (
+            "{ /MARK/,/MARK/p; }",
+            repeated_marker_input,
+            repeated_marker_output,
+        ),
+        ("4,2p", numeric_input, "four\n"),
+    ] {
+        sedx_isolated(home.path())
+            .args(["-B", "-n", script])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(expected);
 
-#[test]
-fn grouped_duplicate_pattern_ranges_do_not_share_in_memory_state() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "{ /START/,/END/p; /START/,/END/p }"])
-        .write_stdin("AAA\nSTART\nBBB\nEND\nCCC\n")
-        .assert()
-        .success()
-        .stdout("START\nSTART\nBBB\nBBB\nEND\nEND\n");
-}
-
-#[test]
-fn grouped_duplicate_line_ranges_do_not_share_in_memory_state() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "{ 2,4p; 2,4p }"])
-        .write_stdin("one\ntwo\nthree\nfour\nfive\n")
-        .assert()
-        .success()
-        .stdout("two\ntwo\nthree\nthree\nfour\nfour\n");
-}
-
-#[test]
-fn grouped_same_pattern_range_uses_normal_in_memory_range_state() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "{ /MARK/,/MARK/p }"])
-        .write_stdin("before\nMARK\nmiddle\nMARK\nafter\n")
-        .assert()
-        .success()
-        .stdout("MARK\nmiddle\nMARK\n");
-}
-
-#[test]
-fn same_pattern_range_uses_normal_in_memory_range_state() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "/MARK/,/MARK/p"])
-        .write_stdin("before\nMARK\nmiddle\nMARK\nafter\n")
-        .assert()
-        .success()
-        .stdout("MARK\nmiddle\nMARK\n");
-}
-
-#[test]
-fn reversed_line_range_matches_only_start_line_in_memory() {
-    let home = TempDir::new().unwrap();
-    sedx_isolated(home.path())
-        .args(["-n", "--no-streaming", "4,2p"])
-        .write_stdin("one\ntwo\nthree\nfour\nfive\n")
-        .assert()
-        .success()
-        .stdout("four\n");
+        for mode in ["--streaming", "--no-streaming"] {
+            let file = write_file(home.path(), "input.txt", input);
+            sedx_isolated(home.path())
+                .args([mode, "-B", "-n", "--no-backup", "--force", script])
+                .arg(&file)
+                .assert()
+                .success();
+            assert_eq!(read_file(&file), expected, "{mode}: {script}");
+        }
+    }
 }
 
 #[test]

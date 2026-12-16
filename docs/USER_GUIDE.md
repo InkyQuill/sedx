@@ -28,7 +28,7 @@ Use stdin for filters, extraction and pipelines. For example, `sedx -n '/ERROR/p
 
 Use `-B` for BRE, `-E` for ERE, or the default PCRE-style mode for new scripts. See the [migration guide](MIGRATION_GUIDE.md) for differences in grouping and replacements.
 
-Scripts using `w` or `W` have separate output files. Use `--dry-run` to check paths without writing those outputs. An interactive preview can still write them before confirmation. Input-file backups do not cover them. Edits and script operands reject symbolic links, including linked directories. Use the actual path to a regular file. See the [file path rules](SPECIFICATION.md#file-paths).
+Scripts using `w` or `W` have separate output files. Use `--dry-run` to check paths without writing those outputs. Interactive previews without `--jobs` can still write them before confirmation. With file operands and `--jobs`, SedX stages the outputs and publishes them after confirmation and successful input edits. Input-file backups do not cover them. Edits and script operands reject symbolic links, including linked directories. Use the actual path to a regular file. See the [file path rules](SPECIFICATION.md#file-paths).
 
 ## Backup System
 
@@ -45,6 +45,8 @@ Use `sedx backup show ID` to inspect a backup and `sedx backup restore ID` to re
 SedX normally keeps up to **7 days**, **2 GB** (2,000,000,000 bytes), and **50 operations**. After a backed-up edit, it removes expired snapshots and then the oldest snapshots until the size and count fit. `sedx backup prune` runs the same policy immediately. To apply only a count or age filter, use `sedx backup prune --keep=10` or `sedx backup prune --keep-days=7`. Pruning deletes without prompting. Use `sedx backup remove ID` when you want to confirm the removal of one snapshot.
 
 If a snapshot cannot fit by itself, the edit fails before changing the input. Free space or change the limits with `sedx config`. Use `--no-backup --force` when you have another way to recover the input.
+
+An interruption can leave part of a batch applied. Use the backup ID for that edit to recover the original inputs. See [apply and interruption](SPECIFICATION.md#apply-and-interruption) for file and scratch behavior.
 
 ### Daily cleanup
 
@@ -68,7 +70,7 @@ Run `sedx config --show` to inspect settings, `sedx config` to edit the TOML fil
 
 ## Large files
 
-For compatible expressions, the default `processing.streaming = true` requests streaming even for small files. With this setting disabled, SedX still streams files at or above the configured size threshold (100 MiB by default). `--streaming` requests streaming regardless of size and `--no-streaming` forces in-memory processing. Stdin always uses the in-memory processor. Expressions that need the in-memory processor, including branching and file I/O, can use more memory even with `--streaming`.
+File edits stream compatible scripts even on small inputs with the default settings. To stream only at or above the configured threshold, set `processing.streaming = false`. See [processor selection and memory use](SPECIFICATION.md#processing-modes).
 
 ## Troubleshooting
 

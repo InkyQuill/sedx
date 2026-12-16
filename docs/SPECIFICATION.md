@@ -18,7 +18,7 @@ sedx config [--show|--log-path]
 | --- | --- |
 | `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Suppresses `w` and `W` writes, including on stdin. |
 | `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
-| `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
+| `-n`, `--quiet` | Suppresses default pattern-space output. In file mode, pattern-space prints select text for the file. See [output and reports](#output-and-reports). |
 | `-l N`, `--line-length=N` | Sets the default display width for the `l` command. The default is 70. Zero disables wrapping. |
 | `--context NUM`, `--no-context` | Controls the displayed diff context independently of which files are rewritten. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
@@ -31,7 +31,21 @@ sedx config [--show|--log-path]
 
 The default invocation with positional input files is apply. It computes a diff, creates a backup for a changing edit unless backups are disabled, and applies the changes. `--dry-run` exits before input-file apply and backup creation. Commands without a positional file read stdin and emit transformed text to stdout. File diff, confirmation, and backup flags apply to file mode. See the [working example](../README.md#quick-start).
 
-Streaming uses a separate processor for supported scripts. Scripts with branching, file I/O, or other unsupported streaming operations use the in-memory processor. The automatic size threshold is `processing.max_memory_mb` in MiB. Treat this value as a selection threshold when sizing a workload.
+## Processing modes
+
+Stdin uses the in-memory processor. File scripts that require branching, auxiliary file I/O or another operation unsupported by streaming also use the in-memory processor, including with `--streaming`. For compatible file scripts the choice is:
+
+1. `--no-streaming` selects in-memory processing.
+2. `--streaming` or `processing.streaming = true` requests streaming regardless of size. The setting defaults to `true`.
+3. With `processing.streaming = false` and neither CLI flag present, streaming starts at `processing.max_memory_mb` MiB (100 MiB by default), inclusive.
+
+The threshold selects a processor. Memory also depends on line length, pattern and hold space, and report data. For example, each execution of `H` appends a newline and the current pattern space to the hold space, which can retain text from the entire input. See [batch resource limits](BATCH_RESOURCES.md).
+
+## Apply and interruption
+
+SedX prepares edits before applying them. The streaming processor normally replaces each changed file by renaming a prepared temporary file into place. The in-memory processor can truncate and rewrite through the checked file handle, so interruption during a write can leave a partial file. A batch applies files in order, and interruption can leave earlier files updated and later files untouched. A saved backup lets you restore the original inputs by ID.
+
+An abrupt stop such as SIGKILL can leave edit scratch files beside inputs or under the system temporary directory. Rollback uses its own journal and recovery rules for restore staging. See [backup storage](#backup-storage) and [scratch file cleanup](BATCH_RESOURCES.md#verification-and-cleanup).
 
 ## Parallel file preparation
 
@@ -130,6 +144,10 @@ The substitution flag `p` emits the pattern space immediately after a successful
 
 The `l` command displays the current pattern space and leaves it available to subsequent commands. An embedded LF is displayed as `\n`, a tab as `\t`, and a backslash as `\\`. Other non-ASCII and nonprintable bytes without a named escape are shown as three octal digits after a backslash. The final `$` marks the end of the buffer, including when its last input record has no LF. When the next escaped byte would reach or exceed the display width, a backslash and a physical LF continue the listing. Each escape stays intact. A width after the command letter overrides the CLI width for that command, and `l 0` disables wrapping locally.
 
+### Output and reports
+
+In file mode, `--json` sends the file report to stdout. The resulting file and the report describe separate effects of the same script. On stdin, stdout carries script output.
+
 The explicit prints from `l`, `p`, `P`, `=`, `F` and `s///p` appear in command order. When editing files, `l`, `=` and `F` report the escaped buffer, line number and filename without writing them into the file. With `--json`, each listing is one string in `printed_lines`, including any continuation newlines. With `-n`, pattern-space prints select the text to write. A selection with no output writes zero bytes. An empty pattern space writes one LF when its terminating separator is present. In LF mode, CR is part of the pattern space, and an unterminated record keeps its missing LF until the next output requires a separator. If `F` reports a file whose pattern spaces are unchanged and there is no selected output, the file is preserved. Multiple `a` commands queue text in command order. The queue is written after the current pattern output, including when `d` or `c` ends the cycle. When `N` successfully reads another input record, the pending append queue is written before the joined pattern space is emitted.
 
 A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
@@ -171,7 +189,7 @@ An edit stores one independent snapshot under `~/.sedx/backups/ID/` by default. 
 
 Restore validates the full layout, destinations, and all payloads before replacing the first file. Missing, truncated or corrupt payloads leave the current files and snapshot available. SedX rejects symbolic links and can recreate missing files when their parent directories exist. A journal allows the next operation that changes the store to resume a rollback interrupted during replacement. Retrying that rollback finishes the same operation. Recovery checks for changes and preserves the current files and snapshot if it detects a conflict. SedX requires read and write access to existing targets before replacing any file. Automatic recovery checks the bytes and access of pending targets before continuing. If required access is denied, SedX stops and retains the snapshot. An interrupted permission record from an older development build requires manual recovery. On Unix, staging starts with owner-only permissions. Existing targets retain their permissions, and recreated targets are accessible only to the owner. The snapshot is removed once all replacements succeed. Individual target replacements are visible as they happen. Mutating backup commands remove abandoned temporary journal records.
 
-Version 1 bound gzip, older gzip and raw legacy archives remain readable. Legacy formats without a binding use the saved destination. Duplicate legacy records for the same payload and destination restore once. If an unreadable operation prevents SedX from choosing the newest backup, use an explicit ID.
+Version 1 bound gzip, older gzip and raw legacy archives remain readable. Legacy formats without a binding use the saved destination. Duplicate legacy records for the same payload and destination restore once. An archive that reuses a legacy payload for different destinations is ambiguous and restore rejects it before writing. If an unreadable operation prevents SedX from choosing the newest backup, use an explicit ID.
 
 The store lock serializes snapshot publication and edits with restore, removal and pruning. After a successful backed-up edit, maintenance removes expired snapshots first, then the oldest remaining operations until both the byte and count limits fit. The last snapshot can expire. Size means the bytes of the compressed files plus archive metadata. An operation that alone exceeds the budget, or cannot be staged in available space, fails before rewriting the inputs. Existing snapshots are retained on that failure.
 

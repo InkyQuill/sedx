@@ -268,12 +268,12 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 **Directory Structure:**
 ```
 ~/.sedx/backups/
-├── 20250125-120000-abc123/
+├── 20250125-120000000-00abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
 │   └── payloads/
 │       ├── file-0.zst    # Original bytes, zstd level 1
 │       └── file-1.zst
-├── 20250125-130000-def456/
+├── 20250125-130000000-00def456/
 │   └── ...
 ```
 
@@ -307,9 +307,7 @@ pub struct FileBackup {
 }
 ```
 
-**Disk Space Checks:**
-- Warn when total source size exceeds 2 GiB.
-- Reject when total source size exceeds 60% of available space in the backup directory.
+See [temporary disk and backup budgets](BATCH_RESOURCES.md#how-the-limits-are-calculated) and [apply and interruption](SPECIFICATION.md#apply-and-interruption).
 
 ### config.rs - Configuration Management
 
@@ -330,7 +328,7 @@ show_warnings = true             # Show compatibility warnings
 [processing]
 context_lines = 2                # Diff context (max: 10)
 max_memory_mb = 100              # Streaming threshold
-streaming = true                 # Enable auto-detection
+streaming = true                 # Request streaming even below the threshold
 ```
 
 ### diff_formatter.rs - Output Formatting
@@ -364,9 +362,9 @@ streaming = true                 # Enable auto-detection
    For BRE: "\(foo\)" -> convert to "(foo)" -> Regex::new("(foo)")
 
 4. File Processing Decision
-   File size: 50MB < 100MB threshold
-   Commands are streamable: true
-   -> Use streaming mode (prefer streaming for consistency)
+   File size: 50 MiB, below the 100 MiB threshold
+   Commands are streamable and processing.streaming = true
+   -> Use streaming mode
 
 5. Apply Commands
    For each line:
@@ -407,8 +405,8 @@ streaming = true                 # Enable auto-detection
    Publish the validated archive, apply prepared rewrites and enforce the retention limits
 
 7. Display Result
-   "Backup created: 20250125-143022-a1b2c3d4"
-   "Rollback with: sedx rollback 20250125-143022-a1b2c3d4"
+   "Backup created: 20250125-143022000-a1b2c3d4"
+   "Rollback with: sedx rollback 20250125-143022000-a1b2c3d4"
 ```
 
 ## Regex System

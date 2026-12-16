@@ -3,9 +3,9 @@
 .\" Copyright (c) 2025 InkyQuill
 .\" Licensed under MIT License
 .\"
-.TH "SEDX" "1" "February 2025" "sedx 0.2.0-alpha" "User Commands"
+.TH "SEDX" "1" "" "SedX" "User Commands"
 .SH NAME
-sedx \- Safe sed with preview, context, and automatic rollback
+sedx \- sed-style file editing with previews and recoverable backups
 .SH SYNOPSIS
 \fBsedx\fP [\fIOPTIONS\fP] \fIEXPRESSION\fP \fIFILE\fR...
 .PP
@@ -13,18 +13,18 @@ sedx \- Safe sed with preview, context, and automatic rollback
 .PP
 \fBcat\fP \fIFILE\fP | \fBsedx\fP [\fIOPTIONS\fP] \fIEXPRESSION\fP
 .SH DESCRIPTION
-SedX is a modern replacement for GNU sed written in Rust. It provides safe file
-editing with automatic backups, dry-run mode, and easy rollback. Unlike sed,
-sedx shows you exactly what will change before applying modifications.
+SedX applies sed-style scripts to standard input or named files. File mode
+rewrites changed inputs and saves backups by default. Use --dry-run to review
+changes in advance or --interactive to confirm the prepared edit.
 .PP
 \fBKey Features:\fP
 .RS 4
 .IP \(bu 2
-Automatic backups before every modification
+Automatic backups for changed input files
 .IP \(bu 2
 Dry-run mode to preview changes
 .IP \(bu 2
-One-command rollback of any operation
+Restore saved inputs by backup ID
 .IP \(bu 2
 Colored diff output with context
 .IP \(bu 2
@@ -32,9 +32,7 @@ PCRE (modern regex) by default
 .IP \(bu 2
 ERE/BRE modes for GNU sed compatibility
 .IP \(bu 2
-~90% GNU sed compatibility
-.IP \(bu 2
-Streaming mode for files >= 100MB (constant memory usage)
+Streaming file processing for compatible scripts
 .RE
 .PP
 \fBRegex Modes:\fP
@@ -43,10 +41,10 @@ Streaming mode for files >= 100MB (constant memory usage)
 \fBPCRE\fR (default)
 Modern Perl-Compatible Regular Expressions. No escaping needed for metacharacters: \fB(\fP, \fB)\fP, \fB+\fP, \fB?\fP, \fB|\fP, \fB{\fP, \fB}\fP.
 .TP
-\fB-ER\fPE, \fB--ere\fR
+\fB-E\fR, \fB--ere\fR
 Extended Regular Expressions (like \fBsed -E\fR). Same syntax as PCRE for most operations.
 .TP
-\fB-BR\E, \fB--bre\fR
+\fB-B\fR, \fB--bre\fR
 Basic Regular Expressions (like GNU sed). Requires escaping: \fB\\(\fP, \fB\\)\fP, \fB\\+\fP, \fB\\?\fP, \fB\\|\fP.
 .RE
 .SH FILE PATHS
@@ -61,11 +59,14 @@ Concurrent directory replacement can race these checks.
 Preview changes without modifying input files or writing w and W outputs.
 .TP
 \fB-i\fR, \fB--interactive\fR
-Ask for confirmation before applying each change.
+Review the prepared batch and confirm before applying input edits.
 .TP
 \fB-n\fR, \fB--quiet\fR, \fB--silent\fR
-Suppress automatic output. Only lines explicitly printed with \fBp\fR command are shown.
-Useful with expressions like: \fBsedx -n '1,10p'\fP
+Suppress default pattern-space output. In file mode, pattern-space prints
+select text to save. For a read-only filter, supply the data on standard input.
+.TP
+\fB--json\fR
+Write the file report as JSON. Explicit prints are included in printed_lines.
 .TP
 \fB-l\fR \fIN\fR, \fB--line-length\fR=\fIN\fR
 Set the default display width for the l command. The default is 70. Zero disables wrapping.
@@ -101,7 +102,7 @@ Use custom directory for backups instead of \fI~/.sedx/backups/\fP.
 .SS File Preparation Options
 .TP
 \fB--streaming\fR
-Enable streaming mode for large files (auto-detects at 100MB).
+Request streaming for compatible file scripts regardless of input size.
 .TP
 \fB--no-streaming\fR
 Disable auto-detection and force in-memory processing.
@@ -140,7 +141,7 @@ Rollback a previous operation. If no backup ID is specified, rolls back the most
 sedx rollback
 .EE
 # Rollback specific backup
-sedx rollback 20250125-120000-abc123
+sedx rollback ID
 .RE
 .TP
 \fBsedx history\fR
@@ -157,7 +158,9 @@ List all backups with details.
 Show detailed information about a specific backup.
 .TP
 \fBsedx backup restore\fR \fIID\fR
-Restore files from a backup (alias for \fBrollback\fR).
+Restore files from a saved backup. SedX checks the archive before replacing
+any input and consumes the backup on success. Supported formats include
+zstd, older gzip and legacy raw archives.
 .TP
 \fBsedx backup remove\fR [\fB-f\fR|\fB--force\fR] \fIID\fR
 Permanently delete a backup.
@@ -202,7 +205,8 @@ Replace text matching \fIpattern\fP with \fIreplacement\fP.
 .IP \(bu 2
 \fBi\fR - Case-insensitive matching
 .IP \(bu 2
-\fBN\fR - Replace Nth occurrence only (0-9)
+\fBN\fR - Replace occurrence N. With g, replace from N onward.
+BRE and ERE require a positive N. In the default mode zero means all matches.
 .IP \(bu 2
 \fBp\fR - Print the modified line
 .RE
@@ -220,9 +224,6 @@ sedx 's/HELLO/world/gi' file.txt
 .EE
 # Replace 2nd occurrence only
 sedx 's/foo/bar/2' file.txt
-.EE
-# With backreferences (PCRE syntax)
-sedx 's/([a-z]+) \\1/\\1/g' file.txt
 .RE
 .SS Character Translation
 \fBy/source/destination/\fR maps each character to the character at the
@@ -509,7 +510,7 @@ sedx '/<html>/,/<\\/html>/d' file.txt
 .RE
 .SS BRE Mode (\fB-B\fR flag)
 .RS
-All metacharacters must be escaped:
+Escape the operators shown below in BRE:
 .IP \(bu 2
 \fB\\(\\)\fP - Grouping (instead of \fB()\fP)
 .IP \(bu 2
@@ -517,25 +518,20 @@ All metacharacters must be escaped:
 .IP \(bu 2
 \fB\\?\fP - Zero or one (instead of \fB?\fP)
 .IP \(bu 2
-\fB\\|\\)\fP - Alternation (instead of \fB|\fP)
+\fB\\|\fP - Alternation (instead of \fB|\fP)
 .IP \(bu 2
 \fB\\{n,m\\}\fP - Range quantifier (instead of \fB{n,m}\fP)
 .RE
 .SS Backreferences
-.RS
-\fBPatterns\fR: Use \fB\\1\fP, \fB\\2\fP, etc.
-.br
-\fBReplacements\fR: Use \fB$1\fP, \fB$2\fP, etc. (SedX converts \fB\\1\fP to \fB$1\fP automatically)
-.RE
-.RS
+Use \fB\\1\fP through \fB\\9\fP for numbered captures in BRE and ERE
+replacements and \fB&\fP for the whole match. In the default mode,
+use \fB$1\fP for the first capture and \fB$0\fP for the whole match.
 .EX
+sedx -B 's/\\(foo\\)\\(bar\\)/\\2\\1/' < file.txt
+sedx -E 's/(foo)(bar)/\\2\\1/' < file.txt
+sedx 's/(foo)(bar)/$2$1/' < file.txt
 .EE
-# Swap two words (PCRE)
-sedx 's/([a-z]+) ([a-z]+)/$2 $1/' file.txt
-.EE
-# Same in BRE mode
-sedx -B 's/\\([a-z]\\+\\) \\([a-z]\\+\\)/\\2 \\1/' file.txt
-.RE
+Each command turns an input line containing foobar into barfoo.
 .SH EXAMPLES
 .SS Basic Operations
 .RS
@@ -547,8 +543,8 @@ sedx 's/foo/bar/g' file.txt
 # Delete specific lines
 sedx '/^#/d' file.txt
 .EE
-# Print specific lines (with -n flag)
-sedx -n '10,20p' file.txt
+# Print specific lines on stdout
+sedx -n '10,20p' < file.txt
 .RE
 .SS Pattern-Based Operations
 .RS
@@ -562,19 +558,6 @@ sedx '/<html>/,/<\\/html>/d' file.txt
 .EE
 # Negation - delete lines NOT matching pattern
 sedx '/keep/!d' file.txt
-.RE
-.SS Advanced Text Manipulation
-.RS
-.EX
-.EE
-# Remove duplicate adjacent lines
-sedx 'G; s/\\(.*\\)\\n\\1/\\1/; t; h' file.txt
-.EE
-# Add line numbers
-sedx '=' file.txt | sedx 'N; s/\\n/ /'
-.EE
-# Join every 2 lines
-sedx 'N; s/\\n/ /' file.txt
 .RE
 .SS Pipeline Usage
 .RS
@@ -606,7 +589,7 @@ sedx status
 sedx rollback
 .EE
 # Rollback specific backup
-sedx rollback 20250125-120000-abc123
+sedx rollback ID
 .RE
 .SH STDIN/STDOUT MODE
 When no files are specified, SedX reads from stdin and writes to stdout.
@@ -634,15 +617,16 @@ No diff output (only transformed text)
 Works with all regex flavors
 .RE
 .SH BACKUPS
-Backups are created automatically before every modification.
+SedX saves changed input files before applying a file edit by default.
 .SS Backup Location
 .RS
 .PP
 \fI~/.sedx/backups/\fP
 .PP
-Each backup is stored in a timestamped directory:
+Use the ID printed after apply or listed by sedx backup list.
+Each backup is stored in its own directory:
 .sp
-\fI~/.sedx/backups/YYYYMMDD-HHMMSS-XXXXXXXX/\fP
+\fI~/.sedx/backups/ID/\fP
 .br
   operation.json  # Metadata (expression, timestamp, files)
 .br
@@ -667,10 +651,10 @@ Rollback validates the archive before replacing files and removes the backup aft
 sedx backup list
 .EE
 # Show backup details
-sedx backup show 20250125-120000-abc123
+sedx backup show ID
 .EE
 # Remove specific backup
-sedx backup remove 20250125-120000-abc123
+sedx backup remove ID
 .EE
 # Keep only 10 most recent
 sedx backup prune --keep=10
@@ -689,24 +673,20 @@ SedX uses colored output to show changes:
 .RE
 .PP
 Set \fBNO_COLOR=1\fP environment variable to disable colors.
-.SH STREAMING MODE
-For files >= 100MB, SedX automatically switches to streaming mode:
-.RS
-.IP \(bu 2
-Constant memory usage (<100MB regardless of file size)
-.IP \(bu 2
-Line-by-line processing
-.IP \(bu 2
-Sliding window for diff context
-.RE
-.PP
-Streaming threshold configurable via:
-.RS
-.IP \(bu 2
-\fB~/.sedx/config.toml\fP: \fBmax_memory_mb\fP setting
-.IP \(bu 2
-\fB--no-streaming\fP flag to disable
-.RE
+.SH PROCESSING MODES
+With processing.streaming = true (the default), compatible file scripts
+stream regardless of size. With the setting disabled, compatible files
+stream starting at processing.max_memory_mb MiB (default 100), inclusive.
+The CLI flags override size-based selection. Standard input, branches and
+auxiliary file I/O use the in-memory processor. The threshold selects the
+processor. Long lines, retained output and accumulated hold space can
+increase memory use.
+.SH INTERRUPTION
+A batch can leave earlier files updated if a later write fails or the
+process is killed. Streaming replaces each file by rename. In-memory edits
+rewrite through the checked file handle, so interruption can leave a
+partial file. A saved backup can restore the original inputs. Abrupt
+termination can leave temporary edit files behind.
 .SH CONFIGURATION
 SedX stores configuration in \fI~/.sedx/config.toml\fP:
 .RS
@@ -725,32 +705,18 @@ show_warnings = true             # Show compatibility warnings
 [processing]
 context_lines = 2                # Diff context (max: 10)
 max_memory_mb = 100              # Streaming threshold
-streaming = true                 # Enable auto-detection
+streaming = true                 # Request streaming even below the threshold
 .RE
 .PP
 Edit with: \fBsedx config\fP
 .br
 View with: \fBsedx config --show\fP
 .SH DIFFERENCES FROM GNU SED
-.TP
-\fBRegex Syntax\fR
-SedX uses PCRE by default (modern, no escaping). Use \fB-B\fR flag for BRE compatibility.
-.TP
-\fBAutomatic Backups\fR
-SedX creates backups automatically. sed requires manual \fB-i\fP flag with backup argument.
-.TP
-\fBDry-run Mode\fR
-SedX previews changes by default. sed has no preview mode.
-.TP
-\fBPattern Substitution\fR
-\fB/error/s/test/fix/\fR applies to ALL matching lines (GNU sed compatible).
-.TP
-\fBIn-place Editing\fR
-SedX doesn't support \fB-i\fR flag. Files are modified in place with automatic backup.
-Use \fB--rollback\fP to undo changes.
-.TP
-\fBBackreference Syntax\fR
-SedX uses \fB$1\fP, \fB$2\fP in replacements (converted from \fB\\1\fP, \fB\\2\fR automatically).
+GNU sed sends transformed text to stdout by default. SedX does the same
+when reading stdin and applies edits when given positional files.
+Use \fB--dry-run\fR for a file preview or \fB-i\fR to confirm an edit.
+SedX stores backups in its backup store. Use \fBsedx rollback ID\fR to
+restore the operation identified by ID.
 .SH EXIT STATUS
 .TP
 \fB0\fR
@@ -760,7 +726,7 @@ Changes were successfully applied (or preview shown)
 An error occurred
 .TP
 \fB2\fR
-Invalid command-line arguments
+Invalid command-line arguments or a missing input operand
 .SH FILES
 .TP
 \fI~/.sedx/backups/\fR
@@ -770,8 +736,8 @@ Default backup directory
 Configuration file
 .SH ENVIRONMENT
 .TP
-\fBSEDX_BACKUP_DIR\fR
-Override default backup directory location
+\fBSEDX_HOME\fR
+Home directory for SedX configuration and the default backup store.
 .TP
 \fBEDITOR\fR, \fBVISUAL\fR
 Editor used by \fBsedx config\fR command

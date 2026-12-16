@@ -41,7 +41,7 @@ Older SedX releases could treat bare BRE punctuation as operators. Update affect
 
 SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
-Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
+Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and in both file processing modes, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
 
 A range can also address a branch. With input lines `x`, `start`, `x`, `end`, `x`,
 the script `/start/,/end/b;s/x/X/` leaves the middle three lines intact and
@@ -53,4 +53,4 @@ with branches use the in-memory processor, including with `--streaming`.
 
 ## Upgrading an older SedX installation
 
-Save a copy of `~/.sedx/config.toml` if you have local settings. Check the [changelog](../CHANGELOG.md) and [release notes](https://github.com/InkyQuill/sedx/releases) for the versions you are moving between. For older scripts that depend on BRE or ERE, select that flavor explicitly. Rehearse preview, apply and restore on a copy before upgrading an automation that edits important files.
+Save a copy of `~/.sedx/config.toml` if you have local settings. An existing `processing.streaming = true` requests streaming below the size threshold. See [processor selection](SPECIFICATION.md#processing-modes) and [legacy backup formats](SPECIFICATION.md#backup-storage). Check the [changelog](../CHANGELOG.md) and [release notes](https://github.com/InkyQuill/sedx/releases) for the versions you are moving between. For older scripts that depend on BRE or ERE, select that flavor explicitly. Rehearse preview, apply and restore on a copy before upgrading an automation that edits important files.
