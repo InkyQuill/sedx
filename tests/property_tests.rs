@@ -20,43 +20,22 @@ use proptest::prelude::*;
 // Parsing and execution preserve data integrity for simple operations
 
 proptest! {
-    /// Simple substitution is idempotent when pattern doesn't match
-    /// If s/foo/bar/g doesn't match, applying it twice gives same result as once
+    /// Reapplying a lowercase pattern cannot match the uppercase replacement.
     #[test]
-    fn prop_substitution_no_match_is_idempotent(
+    fn prop_generated_substitution_is_idempotent(
         text in "[a-z]{0,100}",
         pattern in "[x-z]{1,5}"
     ) {
-        // Create test file
-        let temp_dir = TempDir::new().unwrap();
-        let file_path = temp_dir.path().join("test.txt");
-        fs::write(&file_path, &text).unwrap();
-
-        // Parse substitution command
+        let expected = vec![text.replace(&pattern, "REPLACED")];
+        let input = vec![text];
         let parser = Parser::new(RegexFlavor::PCRE);
-        let expr = format!("s/{}/REPLACED/g", pattern);
-        let commands = parser.parse(&expr).unwrap();
+        let commands = parser.parse(&format!("s/{pattern}/REPLACED/g")).unwrap();
 
-        // Apply once
-        let mut processor1 = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let result1 = processor1.process_file_with_context(&file_path).unwrap();
-        let output1: String = result1.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Apply twice (on same original input)
-        let mut processor2 = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let result2 = processor2.process_file_with_context(&file_path).unwrap();
-        let output2: String = result2.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Results should be identical
-        prop_assert_eq!(output1, output2);
+        let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
+        let once = processor.apply_cycle_based(input).unwrap();
+        prop_assert_eq!(&once, &expected);
+        let twice = processor.apply_cycle_based(once).unwrap();
+        prop_assert_eq!(twice, expected);
     }
 
     /// Substitution with global flag replaces all occurrences
@@ -66,35 +45,14 @@ proptest! {
         suffix in "[a-z]{0,10}",
         count in 1usize..10
     ) {
-        // Create text with multiple occurrences of "foo"
-        let target = "foo";
-        let text = format!("{}{}{}", prefix, target.repeat(count), suffix);
-
-        let temp_dir = TempDir::new().unwrap();
-        let file_path = temp_dir.path().join("test.txt");
-        fs::write(&file_path, &text).unwrap();
-
-        // Count actual occurrences of "foo" in the text (including from prefix/suffix)
-        let expected_foo_count = text.matches("foo").count();
-
-        // Use a unique replacement that won't appear in prefix/suffix
-        // We use the target "foo" itself as replacement to avoid false positives
-        // when prefix/suffix happen to contain the replacement text
+        let text = format!("{prefix}{}{suffix}", "foo".repeat(count));
+        let expected = vec![text.replace("foo", "QUUX_REPLACED")];
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("s/foo/QUUX_REPLACED/g").unwrap();
 
         let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
-        let result = processor.process_file_with_context(&file_path).unwrap();
-        let output: String = result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // All "foo" should be replaced
-        prop_assert!(!output.contains("foo"));
-        // Count of replacement should equal original count of "foo"
-        prop_assert_eq!(output.matches("QUUX_REPLACED").count(), expected_foo_count);
+        let output = processor.apply_cycle_based(vec![text]).unwrap();
+        prop_assert_eq!(output, expected);
     }
 
     /// Delete command reduces line count
@@ -130,37 +88,29 @@ proptest! {
     /// Simple substitution: streaming == in-memory
     #[test]
     fn prop_streaming_matches_memory_substitution(
-        lines in prop::collection::vec("[a-z]{1,30}", 1..100)
+        lines in prop::collection::vec("[a-z]{1,30}", 1..100),
+        final_lf in any::<bool>(),
     ) {
         let temp_dir = TempDir::new().unwrap();
-        let file_path = temp_dir.path().join("test.txt");
-        let copy_path = temp_dir.path().join("test_copy.txt");
-        fs::write(&file_path, lines.join("\n")).unwrap();
+        let file_path = temp_dir.path().join("streaming.txt");
+        let copy_path = temp_dir.path().join("memory.txt");
+        let mut input = lines.join("\n");
+        if final_lf {
+            input.push('\n');
+        }
+        let expected = input.replace("foo", "bar").into_bytes();
+        fs::write(&file_path, &input).unwrap();
+        fs::write(&copy_path, &input).unwrap();
 
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("s/foo/bar/g").unwrap();
-
-        // In-memory processing (on copy, since streaming modifies original)
-        fs::write(&copy_path, lines.join("\n")).unwrap();
         let mut memory_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let memory_result = memory_processor.process_file_with_context(&copy_path).unwrap();
-        let memory_output: String = memory_result.all_lines
-            .iter()
-            .filter(|(_, _, ct)| *ct != ChangeType::Deleted)
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
+        memory_processor.apply_to_file(&copy_path).unwrap();
+        let mut stream_processor = StreamProcessor::new(commands);
+        stream_processor.process_streaming_forced(&file_path).unwrap();
 
-        // Streaming processing (writes to file_path directly)
-        // Note: streaming uses writeln! which adds trailing newlines
-        let mut stream_processor = StreamProcessor::new(commands.clone());
-        let _streaming_result = stream_processor.process_streaming_forced(&file_path).unwrap();
-        let streaming_output = fs::read_to_string(&file_path).unwrap();
-
-        // Compare lines instead of raw strings to handle trailing newline differences
-        let memory_lines: Vec<&str> = memory_output.lines().collect();
-        let stream_lines: Vec<&str> = streaming_output.lines().collect();
-        prop_assert_eq!(memory_lines, stream_lines);
+        prop_assert_eq!(fs::read(&copy_path).unwrap(), &expected[..]);
+        prop_assert_eq!(fs::read(&file_path).unwrap(), expected);
     }
 
     /// Delete command: streaming == in-memory
@@ -203,7 +153,7 @@ proptest! {
     /// Line range substitution: streaming == in-memory
     #[test]
     fn prop_streaming_matches_memory_line_range(
-        lines in prop::collection::vec("[a-z]{1,20}", 10..50)
+        lines in prop::collection::vec("[a-z]{1,20}", 1..50)
     ) {
         let temp_dir = TempDir::new().unwrap();
         let file_path = temp_dir.path().join("test.txt");
@@ -212,15 +162,23 @@ proptest! {
 
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("1,5s/a/z/g").unwrap();
+        let mut expected = lines.clone();
+        for line in expected.iter_mut().take(5) {
+            *line = line.replace('a', "z");
+        }
 
         fs::write(&copy_path, lines.join("\n")).unwrap();
         let mut memory_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
+        let output = memory_processor.apply_cycle_based(lines).unwrap();
+        prop_assert_eq!(output, &expected[..]);
         memory_processor.apply_to_file(&copy_path).unwrap();
 
         let mut stream_processor = StreamProcessor::new(commands);
         stream_processor.process_streaming_forced(&file_path).unwrap();
 
-        prop_assert_eq!(fs::read(&copy_path).unwrap(), fs::read(&file_path).unwrap());
+        let expected = expected.join("\n").into_bytes();
+        prop_assert_eq!(fs::read(&copy_path).unwrap(), &expected[..]);
+        prop_assert_eq!(fs::read(&file_path).unwrap(), expected);
     }
 }
 
@@ -327,80 +285,74 @@ proptest! {
 // ============================================================================
 // Dry-run shows what would change without actually changing files
 
+fn assert_preview_matches_write(
+    script: &str,
+    input: &str,
+    expected: &str,
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let temp_dir = TempDir::new().unwrap();
+    let preview_file = temp_dir.path().join("preview.txt");
+    let execute_file = temp_dir.path().join("execute.txt");
+    fs::write(&preview_file, input).unwrap();
+    fs::write(&execute_file, input).unwrap();
+
+    let flavor = RegexFlavor::PCRE;
+    let commands = Parser::new(flavor).parse(script).unwrap();
+    let mut preview_processor = FileProcessor::with_regex_flavor(commands.clone(), flavor);
+    preview_processor.set_dry_run(true);
+    let preview = preview_processor
+        .process_file_with_context(&preview_file)
+        .unwrap();
+
+    let mut execute_processor = FileProcessor::with_regex_flavor(commands, flavor);
+    execute_processor.apply_to_file(&execute_file).unwrap();
+    let written = fs::read_to_string(&execute_file).unwrap();
+
+    prop_assert_eq!(fs::read(&preview_file).unwrap(), input.as_bytes());
+    prop_assert_eq!(written.as_bytes(), expected.as_bytes());
+    prop_assert_eq!(preview.changes.is_empty(), input == expected);
+
+    let preview_lines: Vec<_> = preview
+        .all_lines
+        .iter()
+        .filter(|(_, _, change)| *change != ChangeType::Deleted)
+        .map(|(_, content, _)| content.as_str())
+        .collect();
+    prop_assert_eq!(preview_lines, written.lines().collect::<Vec<_>>());
+    Ok(())
+}
+
 proptest! {
     /// Substitution: dry-run preview matches execute changes
     #[test]
     fn prop_dry_run_matches_execute_substitution(
-        text in "[a-z]{1,100}",
+        mut text in "[a-z]{1,100}",
+        final_lf in any::<bool>(),
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let original_file = temp_dir.path().join("original.txt");
-        let execute_file = temp_dir.path().join("execute.txt");
-
-        // Create identical input files
-        fs::write(&original_file, &text).unwrap();
-        fs::write(&execute_file, &text).unwrap();
-
-        let parser = Parser::new(RegexFlavor::PCRE);
-        let commands = parser.parse("s/o/0/g").unwrap();
-
-        // Process with dry-run (doesn't modify file)
-        let mut dry_run_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let dry_run_result = dry_run_processor.process_file_with_context(&original_file).unwrap();
-        let dry_run_output: String = dry_run_result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Process with execute (doesn't actually modify, but simulates)
-        let mut execute_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let execute_result = execute_processor.process_file_with_context(&execute_file).unwrap();
-        let execute_output: String = execute_result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Both should produce the same output
-        prop_assert_eq!(dry_run_output, execute_output);
-
-        // Original file should still have original content (dry-run doesn't modify)
-        let original_content = fs::read_to_string(&original_file).unwrap();
-        prop_assert_eq!(original_content, text);
+        if final_lf {
+            text.push('\n');
+        }
+        let expected = text.replace('o', "0");
+        assert_preview_matches_write("s/o/0/g", &text, &expected)?;
     }
 
-    /// Delete: dry-run shows what would be deleted
+    /// Delete: dry-run shows what would be deleted, including ranges past EOF.
     #[test]
     fn prop_dry_run_matches_execute_delete(
-        lines in prop::collection::vec("[a-z]{1,20}", 5..30)
+        lines in prop::collection::vec("[a-z]{1,20}", 1..30),
+        final_lf in any::<bool>(),
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let dry_run_file = temp_dir.path().join("dry_run.txt");
-        let execute_file = temp_dir.path().join("execute.txt");
-
-        let content = lines.join("\n");
-        fs::write(&dry_run_file, &content).unwrap();
-        fs::write(&execute_file, &content).unwrap();
-
-        let parser = Parser::new(RegexFlavor::PCRE);
-        let commands = parser.parse("3,7d").unwrap();
-
-        // Dry run
-        let mut dry_run_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let dry_run_result = dry_run_processor.process_file_with_context(&dry_run_file).unwrap();
-
-        // Execute
-        let mut execute_processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let execute_result = execute_processor.process_file_with_context(&execute_file).unwrap();
-
-        // Both should produce same output
-        prop_assert_eq!(dry_run_result.all_lines.len(), execute_result.all_lines.len());
-
-        // Check line-by-line equality
-        for (dry, exec) in dry_run_result.all_lines.iter().zip(execute_result.all_lines.iter()) {
-            prop_assert_eq!(&dry.1, &exec.1);
+        let mut input = lines.join("\n");
+        if final_lf {
+            input.push('\n');
         }
+        let expected: String = input
+            .split_inclusive('\n')
+            .enumerate()
+            .filter(|(index, _)| !(2..7).contains(index))
+            .map(|(_, line)| line)
+            .collect();
+        assert_preview_matches_write("3,7d", &input, &expected)?;
     }
 }
 
@@ -415,35 +367,15 @@ proptest! {
     fn prop_double_substitution_is_idempotent(
         text in "[a-c]{1,50}"
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let file_path = temp_dir.path().join("test.txt");
-        fs::write(&file_path, &text).unwrap();
-
+        let expected = vec![text.replace('a', "x")];
         let parser = Parser::new(RegexFlavor::PCRE);
         let commands = parser.parse("s/a/x/g").unwrap();
+        let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
 
-        // Apply once
-        let mut processor1 = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let result1 = processor1.process_file_with_context(&file_path).unwrap();
-        let output1: String = result1.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Apply twice (by writing output and processing again)
-        let temp2 = temp_dir.path().join("test2.txt");
-        fs::write(&temp2, &output1).unwrap();
-        let mut processor2 = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let result2 = processor2.process_file_with_context(&temp2).unwrap();
-        let output2: String = result2.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Second application should not change anything
-        prop_assert_eq!(output1, output2);
+        let once = processor.apply_cycle_based(vec![text]).unwrap();
+        prop_assert_eq!(&once, &expected);
+        let twice = processor.apply_cycle_based(once).unwrap();
+        prop_assert_eq!(twice, expected);
     }
 
     /// Substitution with non-matching pattern is idempotent
@@ -451,24 +383,15 @@ proptest! {
     fn prop_non_matching_substitution_is_idempotent(
         text in "[a-m]{1,100}"
     ) {
-        let temp_dir = TempDir::new().unwrap();
-        let file_path = temp_dir.path().join("test.txt");
-        fs::write(&file_path, &text).unwrap();
-
         let parser = Parser::new(RegexFlavor::PCRE);
-        // Pattern "z" won't match text containing only [a-m]
         let commands = parser.parse("s/z/Z/g").unwrap();
+        let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
 
-        let mut processor = FileProcessor::with_regex_flavor(commands.clone(), RegexFlavor::PCRE);
-        let result = processor.process_file_with_context(&file_path).unwrap();
-        let output: String = result.all_lines
-            .iter()
-            .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Output should be identical to input
-        prop_assert_eq!(output, text);
+        let input = vec![text];
+        let once = processor.apply_cycle_based(input.clone()).unwrap();
+        prop_assert_eq!(&once, &input);
+        let twice = processor.apply_cycle_based(once).unwrap();
+        prop_assert_eq!(twice, input);
     }
 }
 
@@ -510,11 +433,12 @@ proptest! {
         let commands = parser.parse("s/a/z/g").unwrap();
 
         let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
+        let expected: Vec<_> = lines.iter().map(|line| line.replace('a', "z")).collect();
+        let output = processor.apply_cycle_based(lines).unwrap();
+        prop_assert_eq!(output, &expected[..]);
         processor.apply_to_file(&file_path).unwrap();
 
-        let rewritten = fs::read_to_string(&file_path).unwrap();
-        let expected: Vec<_> = lines.iter().map(|line| line.replace('a', "z")).collect();
-        prop_assert_eq!(rewritten.lines().collect::<Vec<_>>(), expected);
+        prop_assert_eq!(fs::read(&file_path).unwrap(), expected.join("\n").into_bytes());
     }
 
     /// Parser produces valid commands for common patterns
@@ -574,23 +498,27 @@ proptest! {
 
 #[test]
 fn test_simple_substitution_works() {
-    let temp_dir = TempDir::new().unwrap();
-    let file_path = temp_dir.path().join("test.txt");
-    fs::write(&file_path, "foo bar foo").unwrap();
-
     let parser = Parser::new(RegexFlavor::PCRE);
     let commands = parser.parse("s/foo/baz/g").unwrap();
-
     let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
-    let result = processor.process_file_with_context(&file_path).unwrap();
-    let output: String = result
-        .all_lines
-        .iter()
-        .map(|(_, content, _): &(usize, String, ChangeType)| content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
 
-    assert_eq!(output, "baz bar baz");
+    let output = processor
+        .apply_cycle_based(vec!["foo bar foo".to_owned()])
+        .unwrap();
+    assert_eq!(output, ["baz bar baz"]);
+}
+
+#[test]
+fn substitution_preserves_adjacent_equal_output_lines() {
+    let parser = Parser::new(RegexFlavor::PCRE);
+    let commands = parser.parse("s/a/z/g").unwrap();
+    let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::PCRE);
+
+    // Reduced case from the saved 2699f35c regression seed.
+    let output = processor
+        .apply_cycle_based(vec!["a".to_owned(), "z".to_owned()])
+        .unwrap();
+    assert_eq!(output, ["z", "z"]);
 }
 
 #[test]

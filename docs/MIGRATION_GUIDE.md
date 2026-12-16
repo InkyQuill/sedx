@@ -27,13 +27,29 @@ sedx -E 's/(foo)(bar)/\2\1/' < file.txt
 sedx 's/(foo)(bar)/$2$1/' < file.txt
 ```
 
-BRE uses escaped groups and alternation (`\(…\)`, `\|`). ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
+In BRE substitution patterns, bare `+`, `?`, `|`, `()`, and `{}` match literal characters. Use `\+` and `\?` for repetition, `\|` for alternation, `\(…\)` for capture groups, and `\{m,n\}` for intervals. Inside a bracket expression such as `[+?]`, these characters are class members.
+
+If one of these characters is also the substitution delimiter, a backslash quotes it as a literal. For example, `s/a+b/X/` and `s+a\+b+X+` both match `a+b` in BRE. Use a different delimiter to spell the operator, as in `s/a\+b/X/`. Delimiters can occur inside bracket expressions, as in `s/[a/]/X/`.
+
+In GNU sed, a backslash inside a bracket expression can itself be
+a range endpoint. A hyphen inside the class needs no delimiter quoting.
+Put a literal hyphen first or last in the class, as in `[-az]` or `[az-]`.
+
+Older SedX releases could treat bare BRE punctuation as operators. Update affected substitutions to use escaped BRE operators or select `-E` for ERE syntax. ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
 
 ## Compatibility limits
 
-SedX does not implement `y` (transliterate), `l` (escaped listing), `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or GNU replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
-Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. In particular, a substitution addressed by two patterns (such as `/start/,/end/s/old/new/`) can fail to parse. Use a numeric range when the line boundaries are known, or retain GNU sed for that script. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
+Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
+
+A range can also address a branch. With input lines `x`, `start`, `x`, `end`, `x`,
+the script `/start/,/end/b;s/x/X/` leaves the middle three lines intact and
+changes the first and last lines to `X`. The two slash-delimited patterns
+and comma select the range including both markers. Within that range, `b`
+with no label skips the remaining command for the current line. Outside it,
+the command after the semicolon replaces the first `x` with `X`. File runs
+with branches use the in-memory processor, including with `--streaming`.
 
 ## Upgrading an older SedX installation
 

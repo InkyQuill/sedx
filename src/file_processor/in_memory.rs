@@ -1,13 +1,31 @@
+use super::common::{
+    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+};
+use crate::batch_resources::ScratchBudget;
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, LineChange, SubstitutionEngine, matches_address,
-    preserve_perms_after,
+    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
+    RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
+    diff_line_changes, flatten_commands, original_line_text, output_line_text, source_line_content,
+    write_record,
 };
+use crate::path_policy;
 use anyhow::{Context, Result};
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+mod staged_outputs;
+use staged_outputs::StagedOutputs;
+
+#[cfg(unix)]
+mod side_writer;
+#[cfg(unix)]
+use side_writer::SideWriter;
+#[cfg(not(unix))]
+use std::io::BufWriter as SideWriter;
 
 /// Iterator for input lines with lookahead support
 /// Required for n and N commands that need to read ahead
@@ -15,11 +33,16 @@ use std::path::Path;
 pub struct LineIterator {
     lines: Vec<String>,
     current: usize,
+    endings: Vec<bool>,
 }
 
 impl LineIterator {
     pub fn new(lines: Vec<String>) -> Self {
-        Self { lines, current: 0 }
+        Self {
+            lines,
+            current: 0,
+            endings: Vec::new(),
+        }
     }
 
     /// Get current line for cycle (advances iterator)
@@ -42,6 +65,10 @@ impl LineIterator {
         } else {
             None // EOF
         }
+    }
+
+    fn terminated(&self) -> bool {
+        self.endings.get(self.current - 1).copied().unwrap_or(true)
     }
 
     pub fn total_lines(&self) -> usize {
@@ -81,23 +108,37 @@ pub struct CycleState {
     /// Hold space (persistent across cycles)
     pub hold_space: String,
 
+    pattern_terminated: bool,
+    hold_terminated: bool,
+    pattern_origins: Origins,
+    hold_origins: Origins,
+    output_sources: HashMap<usize, Vec<Option<usize>>>,
+
     /// Current line number (1-indexed)
     pub line_num: usize,
 
     /// Pattern space marked for deletion (d command)
     pub deleted: bool,
 
-    /// Output from print commands (p, P) and automatic output
+    /// Ordered prints, inserted text, and automatic output
     pub output_lines: Vec<String>,
 
-    /// Output from commands that print to stdout but not to the output stream (=, F)
+    /// Legacy reporting buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub side_effects: Vec<String>,
 
-    /// Text to be inserted BEFORE the pattern space (i command)
+    /// Legacy insertion buffer retained for callers of the public CycleState API.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub inserted_before: Vec<String>,
 
-    /// Text to be appended AFTER the pattern space (a, r commands)
-    pub appended_after: Vec<String>,
+    /// Items to emit after the pattern space (a, r, R).
+    appended_after: Vec<Append>,
 
     /// Current filename (for F command)
     pub current_filename: String,
@@ -105,10 +146,11 @@ pub struct CycleState {
     /// Input line iterator for n/N commands
     pub line_iter: LineIterator,
 
-    /// Line number range states (for 1,3 ranges)
-    /// Maps (start_line, end_line) -> (in_range, ended)
-    /// in_range: true if we're currently inside the range
-    /// ended: true if we've passed the end of the range
+    /// Legacy endpoint-keyed state. Command execution tracks ranges by position.
+    #[allow(
+        dead_code,
+        reason = "retained for callers of the public CycleState API"
+    )]
     pub line_range_states: HashMap<(usize, usize), (bool, bool)>,
 
     /// Substitution flag for t/T commands
@@ -120,6 +162,11 @@ impl CycleState {
         Self {
             pattern_space: String::new(),
             hold_space,
+            pattern_terminated: true,
+            hold_terminated: true,
+            pattern_origins: Origins::default(),
+            hold_origins: Origins::default(),
+            output_sources: HashMap::new(),
             line_num: 0,
             deleted: false,
             output_lines: Vec::new(),
@@ -132,292 +179,909 @@ impl CycleState {
             substitution_made: false,
         }
     }
+    fn emit_pattern(&mut self, first_only: bool) {
+        let record = Record {
+            text: self.pattern_space.as_str(),
+            terminated: self.pattern_terminated,
+        };
+        let record = if first_only { record.first() } else { record };
+        self.output_sources.insert(
+            self.output_lines.len(),
+            self.pattern_origins.sources(record.text),
+        );
+        self.output_lines.push(record.text.to_owned());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CycleOutput {
+    Default(bool, usize, usize),
+    Insert,
+    RawInsert,
+    Change,
+    Print(bool),
+    List,
+    LineNumber,
+    Filename,
+}
+
+impl CycleOutput {
+    fn is_metadata(self) -> bool {
+        matches!(self, Self::List | Self::Filename | Self::LineNumber)
+    }
+}
+
+#[derive(Default)]
+struct CommandRanges {
+    pattern_start: usize,
+    output_start: usize,
+    discards_pattern: bool,
+    flush_on_quit: bool,
+    effects: FileEffects,
+    completed_patterns: Vec<(usize, usize, usize)>,
+}
+
+// A successful n can finish more than one pattern within a single cycle.
+fn record_selected_patterns(
+    edits: &mut Vec<PatternEdit>,
+    ranges: &CommandRanges,
+    input: std::ops::Range<usize>,
+    mut output: usize,
+    lines: &[String],
+    kinds: &[CycleOutput],
+    sources: &HashMap<usize, Vec<Option<usize>>>,
+) -> bool {
+    let mut input_start = input.start;
+    let mut event_start = 0;
+    let completed = ranges.completed_patterns.iter().copied();
+    let discarded_with_selection = ranges.discards_pattern
+        && kinds[ranges.output_start..]
+            .iter()
+            .any(|kind| matches!(kind, CycleOutput::Print(..)));
+    let last = (!ranges.discards_pattern || discarded_with_selection).then_some((
+        input.end,
+        lines.len(),
+        lines.len(),
+    ));
+    for (input_end, event_end, next_event) in completed.chain(last) {
+        let output_start = output;
+        let mut prefixes = Vec::new();
+        let mut replacement = None;
+        for (index, (line, kind)) in lines[event_start..event_end]
+            .iter()
+            .zip(&kinds[event_start..event_end])
+            .enumerate()
+        {
+            if kind.is_metadata() {
+                continue;
+            }
+            let count = output_line_count(line, *kind);
+            if let CycleOutput::Print(_) = *kind {
+                prefixes.push(SelectedPrefix {
+                    output_start: output,
+                    sources: sources
+                        .get(&(event_start + index))
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            } else if let CycleOutput::Change = *kind {
+                replacement = Some(output);
+            }
+            output += count;
+        }
+        edits.push(PatternEdit {
+            input: input_start..input_end,
+            output: output_start..output,
+            replacement,
+            selection: Some(prefixes),
+        });
+        // A successful n finishes the pattern before releasing its queue.
+        let append_start = output;
+        output += lines[event_end..next_event]
+            .iter()
+            .zip(&kinds[event_end..next_event])
+            .map(|(line, kind)| output_line_count(line, *kind))
+            .sum::<usize>();
+        if output != append_start {
+            edits.push(PatternEdit::insertion(input_end, append_start..output));
+        }
+        event_start = next_event;
+        input_start = input_end;
+    }
+    discarded_with_selection
+}
+
+fn diff_around_pattern_edits(
+    content: &str,
+    rewritten: &str,
+    edits: &[PatternEdit],
+    quiet: bool,
+) -> Vec<LineChange> {
+    let original: Vec<_> = content.split_inclusive('\n').collect();
+    let rewritten: Vec<_> = rewritten.split_inclusive('\n').collect();
+    let mut changes = Vec::new();
+    let mut input_end = 0;
+    let mut output_end = 0;
+
+    // Compare the remaining suffix in the same way as gaps between edits.
+    let end = PatternEdit {
+        input: original.len()..original.len(),
+        output: rewritten.len()..rewritten.len(),
+        replacement: None,
+        selection: None,
+    };
+    for edit in edits.iter().chain(std::iter::once(&end)) {
+        let old_text = original[input_end..edit.input.start].concat();
+        // An empty unterminated emission occupies a line only if another
+        // emission follows it and writes the deferred LF.
+        let output_start = edit.output.start.min(rewritten.len());
+        let next_output = edit.output.end.min(rewritten.len());
+        let new_text = rewritten[output_end..output_start].concat();
+        changes.extend(
+            diff_line_changes(&old_text, &new_text, true)
+                .into_iter()
+                .map(|mut change| {
+                    change.line_number += if change.change_type == ChangeType::Deleted {
+                        input_end
+                    } else {
+                        output_end
+                    };
+                    change
+                }),
+        );
+        let old = &original[edit.input.clone()];
+        let new = &rewritten[output_start..next_output];
+        if edit.selection.is_some() && (quiet || old != new) {
+            changes.extend(edit.selected_changes(
+                old,
+                new,
+                true,
+                |line| original_line_text(line.as_bytes()),
+                |line| output_line_text(line.as_bytes()),
+            ));
+        } else if old == new && (edit.replacement.is_some() || edit.selection.is_some()) {
+            changes.extend(new.iter().enumerate().map(|(index, line)| LineChange {
+                line_number: output_start + index + 1,
+                change_type: ChangeType::Unchanged,
+                content: source_line_content(line).to_owned(),
+                old_content: None,
+            }));
+        } else {
+            changes.extend(edit.changes(
+                old.iter().map(|line| source_line_content(line).to_owned()),
+                new.iter().map(|line| source_line_content(line).to_owned()),
+            ));
+        }
+        input_end = edit.input.end;
+        output_end = next_output;
+    }
+    changes
 }
 
 pub struct FileProcessor {
     commands: Vec<Command>,
     printed_lines: Vec<String>,
     hold_space: String,
+    hold_terminated: bool,
     // Cycle-based architecture
     no_default_output: bool, // -n flag: suppress automatic output
     // Phase 5: Flow control support
-    label_registry: HashMap<String, usize>, // Maps label names to command indices
     // Phase 5: File I/O support
-    write_handles: HashMap<String, BufWriter<std::fs::File>>, // File handles for w/W commands
-    read_positions: HashMap<String, usize>, // Current line position for R command (filename -> line_index)
+    dry_run: bool,
+    write_outputs: WriteOutputs,
     // Substitution engine for centralized escape processing
     sub_engine: SubstitutionEngine,
 }
 
-impl FileProcessor {
-    pub fn with_regex_flavor(
-        commands: Vec<Command>,
-        regex_flavor: crate::cli::RegexFlavor,
-    ) -> Self {
-        let mut label_registry = HashMap::new();
-        for (i, cmd) in commands.iter().enumerate() {
-            if let Command::Label { name, .. } = cmd {
-                label_registry.insert(name.clone(), i);
+fn pattern_changed(state: &CycleState, start: usize) -> bool {
+    state.pattern_terminated != state.line_iter.terminated()
+        || state
+            .pattern_space
+            .split('\n')
+            .ne(state.line_iter.lines[start..state.line_num]
+                .iter()
+                .map(String::as_str))
+}
+
+// A quit-only flush is a stdout effect when the file bytes otherwise match.
+fn preserve_file_ending(original: &str, output: &mut String, quit_added_lf: bool) {
+    if quit_added_lf && output.strip_suffix('\n') == Some(original) {
+        output.pop();
+    }
+}
+
+fn render_records(records: &[Emission]) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut pending_lf = false;
+    for record in records {
+        match record {
+            Emission::Line(record) => write_record(
+                &mut bytes,
+                &mut pending_lf,
+                Record {
+                    text: record.text.as_bytes(),
+                    terminated: record.terminated,
+                },
+            )?,
+            Emission::Raw(text) => {
+                if std::mem::take(&mut pending_lf) {
+                    bytes.push(b'\n');
+                }
+                bytes.extend_from_slice(text.as_bytes());
             }
         }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
 
+#[derive(Clone, Default)]
+pub(crate) struct WriteOutputs {
+    outputs: Arc<Mutex<HashMap<String, WriteOutput>>>,
+    read_sources: Arc<Mutex<HashMap<String, Option<File>>>>,
+    inputs: Arc<HashSet<path_policy::FileIdentity>>,
+    input_locations: Arc<HashSet<PathBuf>>,
+    staged: Option<Arc<Mutex<StagedOutputs>>>,
+}
+
+impl WriteOutputs {
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn for_files<'a>(
+        commands: &[Command],
+        paths: &'a [PathBuf],
+    ) -> Result<Self, (&'a Path, anyhow::Error)> {
+        let mut outputs = Self::default();
+        if super::common::contains_external_write(commands) {
+            let mut inputs = HashSet::new();
+            let mut input_locations = HashSet::new();
+            for path in paths {
+                let with_path = |error| (path.as_path(), error);
+                if let Some(location) = path_policy::file_location(path).map_err(with_path)? {
+                    input_locations.insert(location);
+                }
+                if path_policy::validate_operand(path)
+                    .map_err(with_path)?
+                    .is_some()
+                {
+                    let input = path_policy::open_input(path).map_err(with_path)?;
+                    inputs.insert(path_policy::FileIdentity::of(&input).map_err(with_path)?);
+                }
+            }
+            outputs.inputs = Arc::new(inputs);
+            outputs.input_locations = Arc::new(input_locations);
+        }
+        Ok(outputs)
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn defer(&mut self, budget: ScratchBudget) {
+        self.staged = Some(Arc::new(Mutex::new(StagedOutputs::new(budget))));
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn has_staged_outputs(&self) -> bool {
+        self.staged
+            .as_ref()
+            .is_some_and(|staged| !staged.lock().expect("staged outputs lock").is_empty())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn verify_staged(&self) -> Result<()> {
+        if let Some(staged) = &self.staged {
+            staged.lock().expect("staged outputs lock").verify()?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn publish(&self) -> Result<()> {
+        if let Some(staged) = &self.staged {
+            staged.lock().expect("staged outputs lock").publish()?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn staged_output_paths(&self) -> Option<String> {
+        let staged = self.staged.as_ref()?.lock().expect("staged outputs lock");
+        (!staged.is_empty()).then(|| {
+            staged
+                .names()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.flush()?;
+        self.outputs = Arc::default();
+        self.read_sources = Arc::default();
+        Ok(())
+    }
+
+    fn staged_reader(&self, path: &Path) -> Result<Option<File>> {
+        match &self.staged {
+            Some(staged) => staged.lock().expect("staged outputs lock").reader(path),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn flush(&self) -> Result<()> {
+        let mut outputs = self.outputs.lock().expect("script outputs lock");
+        if let Some(staged) = &self.staged {
+            // GNU sed closes the latest opened output first. Aliases can share an inode.
+            for path in staged.lock().expect("staged outputs lock").names().rev() {
+                let name = path.to_str().expect("UTF-8 script output");
+                outputs
+                    .get_mut(name)
+                    .expect("prepared script output")
+                    .writer
+                    .flush()
+                    .with_context(|| format!("Cannot finish script output {}", path.display()))?;
+            }
+        } else {
+            for output in outputs.values_mut() {
+                output.writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn script_output_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
+    // The CLI's generic I/O diagnostic would attribute this error to the input operand.
+    anyhow::anyhow!("Cannot prepare script output {}: {error:#}", path.display())
+}
+
+struct WriteOutput {
+    identity: Option<path_policy::FileIdentity>,
+    staged_position: Option<(usize, u64)>,
+    #[cfg(unix)]
+    writer: SideWriter,
+    #[cfg(not(unix))]
+    writer: SideWriter<File>,
+    pending_lf: bool,
+}
+
+enum Emission {
+    Line(Record<String>),
+    Raw(String),
+}
+
+impl Emission {
+    fn line_count(&self) -> usize {
+        match self {
+            Self::Line(record) => output_line_count(&record.text, CycleOutput::Insert),
+            Self::Raw(text) => output_line_count(text, CycleOutput::RawInsert),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::Line(record) => record.text,
+            Self::Raw(text) => text,
+        }
+    }
+}
+
+fn align_joined_output(edits: &mut Vec<PatternEdit>, output: &[Emission], input_len: usize) {
+    let mut partial_rows = Vec::new();
+    let mut logical_end = 0;
+    for emission in output {
+        let count = emission.line_count();
+        logical_end += count;
+        if matches!(emission, Emission::Raw(text) if count != 0 && !text.ends_with('\n')) {
+            partial_rows.push(logical_end - 1);
+        }
+    }
+    if partial_rows.is_empty() {
+        return;
+    }
+
+    // A raw fragment shares the next emission's first row and its origin.
+    // Collapse its logical slot even when intervening cycles emit nothing.
+    let physical = |index| index - partial_rows.partition_point(|&row| row < index);
+    for edit in edits.iter_mut() {
+        edit.output = physical(edit.output.start)..physical(edit.output.end);
+        edit.replacement = edit.replacement.map(physical);
+        for prefix in edit.selection.iter_mut().flatten() {
+            prefix.output_start = physical(prefix.output_start);
+        }
+    }
+    if partial_rows.last() == Some(&(logical_end - 1)) {
+        // At EOF the remaining fragment is an added row, after any deletions.
+        let end = physical(logical_end);
+        edits.push(PatternEdit::insertion(input_len, end..end + 1));
+    }
+}
+
+enum Append {
+    Text(String, CycleOutput),
+    File(String),
+}
+
+fn output_line_count(text: &str, kind: CycleOutput) -> usize {
+    if matches!(kind, CycleOutput::RawInsert) {
+        text.split_inclusive('\n').count()
+    } else {
+        text.split('\n').count()
+    }
+}
+
+pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::FileIdentity);
+
+impl FileProcessor {
+    pub fn with_regex_flavor(
+        mut commands: Vec<Command>,
+        regex_flavor: crate::cli::RegexFlavor,
+    ) -> Self {
+        store_literals(&mut commands, regex_flavor);
         Self {
             commands,
             printed_lines: Vec::new(),
             hold_space: String::new(),
+            hold_terminated: true,
             no_default_output: false,
-            label_registry,
-            write_handles: HashMap::new(),
-            read_positions: HashMap::new(),
+            dry_run: false,
+            write_outputs: WriteOutputs::default(),
             sub_engine: SubstitutionEngine::new(regex_flavor),
         }
+    }
+
+    /// Share regex history with the other inputs in this script execution.
+    pub fn set_previous_regex(&mut self, previous: PreviousRegex) {
+        self.sub_engine.set_previous_regex(previous);
+    }
+
+    #[allow(dead_code, reason = "shares CLI write outputs across file operands")]
+    pub(crate) fn set_write_outputs(&mut self, outputs: WriteOutputs) {
+        self.write_outputs = outputs;
+    }
+
+    fn read_input(&self, mut reader: impl Read) -> Result<String> {
+        if !self.sub_engine.byte_mode() {
+            return Ok(std::io::read_to_string(reader)?);
+        }
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data)?;
+        Ok(sed_regex::store(&data))
+    }
+
+    fn output_bytes(&self, text: String) -> Vec<u8> {
+        if self.sub_engine.byte_mode() {
+            sed_regex::bytes(&text)
+        } else {
+            text.into_bytes()
+        }
+    }
+
+    pub fn set_dry_run(&mut self, dry_run: bool) {
+        self.dry_run = dry_run;
     }
 
     pub fn set_no_default_output(&mut self, no_output: bool) {
         self.no_default_output = no_output;
     }
 
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
-        let content = fs::read_to_string(file_path)
+        let (diff, _) = self.preview_file_rewrite(file_path, None, false)?;
+        self.write_outputs.flush()?;
+        Ok(diff)
+    }
+
+    pub(crate) fn preview_file_rewrite(
+        &mut self,
+        file_path: &Path,
+        read_only_output: Option<&mut dyn Write>,
+        preview_selection: bool,
+    ) -> Result<(FileDiff, Option<RewriteBytes>)> {
+        let input = path_policy::open_input(file_path)?;
+        let content = self
+            .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
-        self.sub_engine.validate_patterns(&self.commands)?;
 
-        let original_lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let filename = file_path.to_string_lossy();
-        let modified_lines = self.apply_cycles(original_lines.clone(), Some(&filename))?;
-
-        let changes = self.generate_line_changes(&original_lines, &modified_lines);
-        let all_lines = self.generate_diff_lines(&original_lines, &modified_lines);
-
-        Ok(FileDiff {
+        let mut edits = Vec::new();
+        let (output, effects) = self.apply_source(
+            &content,
+            Some((file_path, &input)),
+            read_only_output.is_none().then_some(&mut edits),
+        )?;
+        let mut report = FileDiff {
             file_path: filename.into_owned(),
-            changes,
-            all_lines,
+            changes: Vec::new(),
+            all_lines: Vec::new(),
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
-        })
+        };
+        let mut new_text = render_records(&output)?;
+        if let Some(writer) = read_only_output {
+            writer.write_all(&self.output_bytes(new_text))?;
+            return Ok((report, None));
+        }
+        let preserve_input = effects.preserves_input(self.no_default_output, &self.commands);
+        if preserve_input && !effects.reports_selection(preview_selection) {
+            return Ok((report, None));
+        }
+        preserve_file_ending(
+            &content,
+            &mut new_text,
+            effects.quit_added_lf && !self.no_default_output,
+        );
+        let mut diff = if content != new_text && !edits.is_empty() {
+            diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
+        } else {
+            diff_line_changes(&content, &new_text, true)
+        };
+        if self.sub_engine.byte_mode() {
+            display_changes(&mut diff);
+        }
+        report.changes = diff
+            .iter()
+            .filter(|line| line.change_type != ChangeType::Unchanged)
+            .cloned()
+            .collect();
+        report.all_lines = diff
+            .into_iter()
+            .map(|line| (line.line_number, line.content, line.change_type))
+            .collect();
+
+        let rewrite = if !preserve_input && !preview_selection && content != new_text {
+            Some((
+                self.output_bytes(content),
+                self.output_bytes(new_text),
+                path_policy::FileIdentity::of(&input)?,
+            ))
+        } else {
+            None
+        };
+        Ok((report, rewrite))
     }
 
-    fn generate_line_changes(&self, original: &[String], modified: &[String]) -> Vec<LineChange> {
-        use similar::{ChangeTag, TextDiff};
-
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut all_changes = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    all_changes.push((line_num, ChangeType::Added));
-                }
-                ChangeTag::Equal => {}
-            }
-        }
-
-        let mut changes = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for &(line_num, ref ct) in &all_changes {
-            if *ct == ChangeType::Deleted && !handled_deletes.contains(&line_num) {
-                if let Some(new_content) = insertions.get(&line_num) {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Modified,
-                        content: new_content.clone(),
-                        old_content: Some(deletions.get(&line_num).unwrap().clone()),
-                    });
-                    handled_deletes.insert(line_num);
-                    handled_inserts.insert(line_num);
-                } else {
-                    changes.push(LineChange {
-                        line_number: line_num,
-                        change_type: ChangeType::Deleted,
-                        content: deletions.get(&line_num).unwrap().clone(),
-                        old_content: None,
-                    });
-                    handled_deletes.insert(line_num);
-                }
-            } else if *ct == ChangeType::Added && !handled_inserts.contains(&line_num) {
-                changes.push(LineChange {
-                    line_number: line_num,
-                    change_type: ChangeType::Added,
-                    content: insertions.get(&line_num).unwrap().clone(),
-                    old_content: None,
-                });
-                handled_inserts.insert(line_num);
-            }
-        }
-
-        changes
-    }
-
-    fn generate_diff_lines(
-        &self,
-        original: &[String],
-        modified: &[String],
-    ) -> Vec<(usize, String, ChangeType)> {
-        use similar::{ChangeTag, TextDiff};
-
-        let mut old_text = original.join("\n");
-        if !old_text.is_empty() {
-            old_text.push('\n');
-        }
-        let mut new_text = modified.join("\n");
-        if !new_text.is_empty() {
-            new_text.push('\n');
-        }
-        let diff = TextDiff::from_lines(&old_text, &new_text);
-
-        let mut deletions = HashMap::new();
-        let mut insertions = HashMap::new();
-        let mut diff_items = Vec::new();
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Equal => {
-                    diff_items.push((
-                        change.old_index().unwrap_or(0) + 1,
-                        change.value().trim_end_matches('\n').to_string(),
-                        ChangeType::Unchanged,
-                    ));
-                }
-                ChangeTag::Delete => {
-                    let line_num = change.old_index().unwrap_or(0) + 1;
-                    deletions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Deleted));
-                }
-                ChangeTag::Insert => {
-                    let line_num = change.new_index().unwrap_or(0) + 1;
-                    insertions.insert(line_num, change.value().trim_end_matches('\n').to_string());
-                    diff_items.push((line_num, String::new(), ChangeType::Added));
-                }
-            }
-        }
-
-        let mut result = Vec::new();
-        let mut handled_inserts = std::collections::HashSet::new();
-        let mut handled_deletes = std::collections::HashSet::new();
-
-        for (line_num, _, ct) in diff_items {
-            match ct {
-                ChangeType::Unchanged => {
-                    if let Some(content) = original.get(line_num - 1) {
-                        result.push((line_num, content.clone(), ChangeType::Unchanged));
-                    }
-                }
-                ChangeType::Deleted if !handled_deletes.contains(&line_num) => {
-                    if let Some(new_content) = insertions.get(&line_num) {
-                        result.push((line_num, new_content.clone(), ChangeType::Modified));
-                        handled_deletes.insert(line_num);
-                        handled_inserts.insert(line_num);
-                    } else {
-                        result.push((
-                            line_num,
-                            deletions.get(&line_num).unwrap().clone(),
-                            ChangeType::Deleted,
-                        ));
-                        handled_deletes.insert(line_num);
-                    }
-                }
-                ChangeType::Added if !handled_inserts.contains(&line_num) => {
-                    result.push((
-                        line_num,
-                        insertions.get(&line_num).unwrap().clone(),
-                        ChangeType::Added,
-                    ));
-                    handled_inserts.insert(line_num);
-                }
-                _ => {}
-            }
-        }
-        result
-    }
-
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
-        let content = fs::read_to_string(file_path)
+        let input = path_policy::open_input(file_path)?;
+        let content = self
+            .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
-        self.sub_engine.validate_patterns(&self.commands)?;
 
-        let lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
-        let result_lines = self.apply_cycles(lines, Some(&file_path.to_string_lossy()))?;
-
-        let new_content = result_lines.join("\n") + "\n";
-        preserve_perms_after(file_path, || {
-            fs::write(file_path, &new_content)
-                .with_context(|| format!("Failed to write file: {}", file_path.display()))
-        })?;
-
-        Ok(result_lines.len())
+        let (result, effects) = self.apply_source(&content, Some((file_path, &input)), None)?;
+        self.write_outputs.flush()?;
+        let mut new_content = render_records(&result)?;
+        preserve_file_ending(
+            &content,
+            &mut new_content,
+            effects.quit_added_lf && !self.no_default_output,
+        );
+        if !self.dry_run
+            && !effects.preserves_input(self.no_default_output, &self.commands)
+            && content != new_content
+        {
+            path_policy::open_output(file_path, false)?
+                .write_all(&self.output_bytes(new_content))
+                .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
+        }
+        Ok(result.len())
     }
 
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_cycle_based(&mut self, lines: Vec<String>) -> Result<Vec<String>> {
-        self.apply_cycles(lines, None)
+        let lines = if self.sub_engine.byte_mode() {
+            lines
+                .iter()
+                .map(|line| sed_regex::store(line.as_bytes()))
+                .collect()
+        } else {
+            lines
+        };
+        let (output, _) = self.apply_cycles(LineIterator::new(lines), None, None)?;
+        self.write_outputs.flush()?;
+        output
+            .into_iter()
+            .map(|record| Ok(String::from_utf8(self.output_bytes(record.text()))?))
+            .collect()
     }
 
-    fn apply_cycles(&mut self, lines: Vec<String>, filename: Option<&str>) -> Result<Vec<String>> {
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
+    pub fn apply_stdin(&mut self, content: &str) -> Result<String> {
+        Ok(String::from_utf8(
+            self.apply_stdin_bytes(content.as_bytes())?,
+        )?)
+    }
+
+    pub fn apply_stdin_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        let content = self.read_input(input)?;
+        let result = render_records(&self.apply_source(&content, None, None)?.0)?;
+        self.write_outputs.flush()?;
+        Ok(self.output_bytes(result))
+    }
+
+    fn apply_source(
+        &mut self,
+        content: &str,
+        input: Option<(&Path, &File)>,
+        edits: Option<&mut Vec<PatternEdit>>,
+    ) -> Result<(Vec<Emission>, FileEffects)> {
+        let (lines, endings) = content
+            .split_inclusive('\n')
+            .map(Record::from_source)
+            .map(|record| (record.text.to_owned(), record.terminated))
+            .unzip();
+        self.apply_cycles(
+            LineIterator {
+                lines,
+                endings,
+                current: 0,
+            },
+            input,
+            edits,
+        )
+    }
+
+    fn apply_cycles(
+        &mut self,
+        lines: LineIterator,
+        input: Option<(&Path, &File)>,
+        mut edits: Option<&mut Vec<PatternEdit>>,
+    ) -> Result<(Vec<Emission>, FileEffects)> {
+        path_policy::validate_script(&self.commands)?;
+        self.sub_engine.reset_search();
+        self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
+        let mut entries = Vec::new();
+        flatten_commands(&commands, &mut entries);
+        let labels: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, (cmd, _))| match cmd {
+                Command::Label { name } => Some((name.as_str(), pc)),
+                _ => None,
+            })
+            .collect();
+        // Resolve every jump before processing, even if its address is never selected.
+        let branch_targets = entries
+            .iter()
+            .map(|(cmd, _)| match cmd {
+                Command::Branch { label, .. }
+                | Command::Test { label, .. }
+                | Command::TestFalse { label, .. } => match label {
+                    Some(name) => labels
+                        .get(name.as_str())
+                        .copied()
+                        .with_context(|| format!("Undefined label: {name}")),
+                    None => Ok(entries.len()),
+                },
+                _ => Ok(entries.len()),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut input_outputs = HashSet::new();
+        let mut readers = HashMap::new();
+        {
+            let mut outputs = self
+                .write_outputs
+                .outputs
+                .lock()
+                .expect("script outputs lock");
+            let mut read_sources = self
+                .write_outputs
+                .read_sources
+                .lock()
+                .expect("script read sources lock");
+            let mut current_input = None;
+            for (cmd, _) in &entries {
+                if let Command::ReadLine { filename, .. } = cmd
+                    && let Entry::Vacant(entry) = readers.entry(filename.as_str())
+                {
+                    let source = match read_sources.entry(filename.clone()) {
+                        Entry::Occupied(source) => source.into_mut(),
+                        Entry::Vacant(source) => {
+                            let path = Path::new(filename);
+                            let mut file = path_policy::open_read_line_source(path)?;
+                            if file.is_none()
+                                && self.write_outputs.staged.is_some()
+                                && matches!(path_policy::validate_operand(path), Ok(None))
+                            {
+                                file = self.write_outputs.staged_reader(path)?;
+                            }
+                            source.insert(file)
+                        }
+                    };
+                    let reader = if let Some(file) = source {
+                        // File operands have separate cycles, so R starts over.
+                        file.rewind()?;
+                        Some(BufReader::new(file.try_clone()?))
+                    } else {
+                        None
+                    };
+                    entry.insert(reader);
+                }
+                if self.dry_run {
+                    continue;
+                }
+                if let Command::WriteFile { filename, .. }
+                | Command::WriteFirstLine { filename, .. } = cmd
+                {
+                    let path = Path::new(filename);
+                    if !self.write_outputs.input_locations.is_empty()
+                        && path_policy::file_location(path)?.is_some_and(|location| {
+                            self.write_outputs.input_locations.contains(&location)
+                        })
+                    {
+                        input_outputs.insert(filename.as_str());
+                        continue;
+                    }
+                    if current_input.is_none()
+                        && let Some((_, file)) = input
+                    {
+                        current_input = Some(path_policy::FileIdentity::of(file)?);
+                    }
+                    let is_input = |identity| {
+                        current_input == Some(identity)
+                            || self.write_outputs.inputs.contains(&identity)
+                    };
+                    match outputs.entry(filename.clone()) {
+                        Entry::Occupied(entry) => {
+                            if entry.get().identity.is_some_and(is_input) {
+                                input_outputs.insert(filename.as_str());
+                            }
+                        }
+                        Entry::Vacant(entry) => {
+                            let deferred = self.write_outputs.staged.as_ref();
+                            let file = if deferred.is_some() {
+                                (|| -> Result<Option<File>> {
+                                    if path_policy::validate_operand(path)?.is_some() {
+                                        Ok(Some(path_policy::open_untruncated_output(path, false)?))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                })()
+                                .map_err(|error| script_output_error(path, error))?
+                            } else {
+                                Some(path_policy::open_untruncated_output(path, true)?)
+                            };
+                            let identity = file
+                                .as_ref()
+                                .map(path_policy::FileIdentity::of)
+                                .transpose()?;
+                            if identity.is_some_and(is_input) {
+                                input_outputs.insert(filename.as_str());
+                                continue;
+                            }
+                            let (file, staged_position) = if let Some(staged) = deferred {
+                                let (file, index) = staged
+                                    .lock()
+                                    .expect("staged outputs lock")
+                                    .open(path, file.as_ref().zip(identity))
+                                    .map_err(|error| script_output_error(path, error))?;
+                                (file, Some((index, 0)))
+                            } else {
+                                let file = file.expect("opened script output");
+                                path_policy::truncate_output(&file, path)?;
+                                (file, None)
+                            };
+                            entry.insert(WriteOutput {
+                                identity,
+                                staged_position,
+                                #[cfg(unix)]
+                                writer: SideWriter::new(file)?,
+                                #[cfg(not(unix))]
+                                writer: SideWriter::with_capacity(4096, file),
+                                pending_lf: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // A source opened before its matching writer sees that writer's truncation.
+        for (name, reader) in &mut readers {
+            if reader.is_some()
+                && let Some(file) = self.write_outputs.staged_reader(Path::new(name))?
+            {
+                *reader = Some(BufReader::new(file));
+            }
+        }
+        let mut states = vec![RangeState::default(); entries.len()];
+        let filename = input.map(|(path, _)| path.to_string_lossy());
         let mut state = CycleState::new(
             self.hold_space.clone(),
-            lines,
-            filename.unwrap_or("(stdin)").to_owned(),
+            Vec::new(),
+            if self.sub_engine.byte_mode() {
+                sed_regex::store(filename.as_deref().unwrap_or("(stdin)").as_bytes())
+            } else {
+                filename.as_deref().unwrap_or("(stdin)").to_owned()
+            },
         );
+        state.line_iter = lines;
+        state.hold_terminated = self.hold_terminated;
+        let mut ranges = CommandRanges::default();
         let mut full_output = Vec::new();
         let include_prints_in_output = filename.is_none();
-        // Keep p in command order alongside output from n, N, P, and s///p.
-        let mut explicit_print_indices = Vec::new();
+        // Keep the origin of each output line in command order.
+        let mut output_kinds = Vec::new();
         let mut suppressed_lines = Vec::new();
-        let mut filename_indices = Vec::new();
         let mut reported_filename = false;
+        let mut output_count = 0;
+        let track_selection = edits.is_some() && self.no_default_output;
 
-        'cycles: while let Some(line) = state.line_iter.current_line() {
+        while let Some(line) = state.line_iter.current_line() {
+            let cycle_output_start = full_output.len();
+            let cycle_input_start = state.line_num;
+            ranges.pattern_start = state.line_num;
+            ranges.output_start = 0;
+            ranges.discards_pattern = false;
+            ranges.completed_patterns.clear();
+            let mut quit = false;
+            ranges.flush_on_quit = false;
             state.pattern_space = line;
+            state.pattern_terminated = state.line_iter.terminated();
+            state.pattern_origins = Origins::input(state.line_num);
             state.line_num += 1;
             state.substitution_made = false;
             state.deleted = false;
-            state.inserted_before.clear();
             state.appended_after.clear();
             state.output_lines.clear();
-            state.side_effects.clear();
+            state.output_sources.clear();
 
-            let num_commands = commands.len();
-            let mut pc: usize = 0;
-            while pc < num_commands {
-                let cmd = &commands[pc];
-
-                if let Command::Label { .. } = cmd {
-                    pc += 1;
+            let mut pc = 0;
+            while let Some(&(cmd, end_index)) = entries.get(pc) {
+                let context = AddressContext {
+                    line: &state.pattern_space,
+                    line_number: state.line_num,
+                    total_lines: Some(state.line_iter.total_lines()),
+                    is_last_line: false,
+                };
+                let selection = states[pc].visit(cmd.address(), &self.sub_engine, &context);
+                self.sub_engine.check_search()?;
+                if selection == RangeMatch::Outside {
+                    pc = end_index;
                     continue;
                 }
 
-                if !self.should_apply_to_cycle(cmd, &mut state) {
-                    pc += 1;
-                    continue;
-                }
-
-                let result = self.apply_command_to_cycle(
-                    cmd,
-                    &mut state,
-                    &mut explicit_print_indices,
-                    &mut filename_indices,
-                )?;
+                let result = match cmd {
+                    Command::Branch { .. } => CycleResult::Branch(branch_targets[pc]),
+                    Command::Test { .. } if std::mem::take(&mut state.substitution_made) => {
+                        CycleResult::Branch(branch_targets[pc])
+                    }
+                    Command::TestFalse { .. } if !std::mem::take(&mut state.substitution_made) => {
+                        CycleResult::Branch(branch_targets[pc])
+                    }
+                    Command::ReadLine { filename, .. } => {
+                        let reader = readers
+                            .get_mut(filename.as_str())
+                            .expect("prepared script reader");
+                        if let Some(source) = reader {
+                            let mut bytes = Vec::new();
+                            source.read_until(b'\n', &mut bytes)?;
+                            if !bytes.ends_with(b"\n") {
+                                // Like stdio EOF, this remains set through this input.
+                                *reader = None;
+                            }
+                            if !bytes.is_empty() {
+                                let text = self.read_input(bytes.as_slice())?;
+                                state
+                                    .appended_after
+                                    .push(Append::Text(text, CycleOutput::RawInsert));
+                            }
+                        }
+                        CycleResult::Continue
+                    }
+                    Command::WriteFile { filename, .. }
+                    | Command::WriteFirstLine { filename, .. }
+                        if input_outputs.contains(filename.as_str()) =>
+                    {
+                        anyhow::bail!("Script output refers to an input file: {filename}");
+                    }
+                    _ => self.apply_command_to_cycle(
+                        cmd,
+                        &mut state,
+                        &mut ranges,
+                        selection,
+                        &mut output_kinds,
+                    )?,
+                };
 
                 match result {
                     CycleResult::Continue => {
@@ -434,268 +1098,290 @@ impl FileProcessor {
                         pc = 0;
                     }
                     CycleResult::Quit(_code) => {
-                        for text in state.inserted_before.drain(..) {
-                            full_output.push(text);
-                        }
-                        if !state.deleted {
-                            if !self.no_default_output {
-                                full_output.push(std::mem::take(&mut state.pattern_space));
-                            } else if filename.is_some() {
-                                suppressed_lines.push(std::mem::take(&mut state.pattern_space));
-                            }
-                        }
-                        for text in state.appended_after.drain(..) {
-                            full_output.push(text);
-                        }
-                        self.collect_cycle_output(
-                            &mut state,
-                            &mut explicit_print_indices,
-                            &mut full_output,
-                            include_prints_in_output,
-                        );
-                        reported_filename |= self.collect_side_effects(
-                            &mut state,
-                            &mut full_output,
-                            &mut filename_indices,
-                            filename.is_some(),
-                        );
-                        break 'cycles;
+                        quit = true;
+                        break;
                     }
                 }
             }
 
-            for text in state.inserted_before.drain(..) {
-                full_output.push(text);
+            let discarded_with_selection = if track_selection && let Some(edits) = &mut edits {
+                record_selected_patterns(
+                    edits,
+                    &ranges,
+                    cycle_input_start..state.line_num,
+                    output_count,
+                    &state.output_lines,
+                    &output_kinds,
+                    &state.output_sources,
+                )
+            } else {
+                false
+            };
+
+            let replaces_pattern = matches!(output_kinds.last(), Some(CycleOutput::Change));
+            let prefix_lines = state.output_lines[..ranges.output_start]
+                .iter()
+                .zip(&output_kinds)
+                .filter(|(_, kind)| self.writes_cycle_output(**kind, include_prints_in_output))
+                .map(|(line, kind)| output_line_count(line, *kind))
+                .sum::<usize>();
+            let replacement_lines = if replaces_pattern {
+                state
+                    .output_lines
+                    .last()
+                    .map_or(0, |line| line.split('\n').count())
+            } else {
+                0
+            };
+            if !self.no_default_output
+                && let Some(edits) = &mut edits
+            {
+                let mut output = output_count;
+                let mut input = cycle_input_start;
+                for (index, (line, kind)) in
+                    state.output_lines.iter().zip(&output_kinds).enumerate()
+                {
+                    let count = output_line_count(line, *kind);
+                    if let CycleOutput::Default(_, start, end) = *kind {
+                        edits.push(PatternEdit {
+                            input: start..end,
+                            output: output..output + count,
+                            replacement: None,
+                            selection: Some(vec![SelectedPrefix {
+                                output_start: output,
+                                sources: state.output_sources.remove(&index).unwrap_or_default(),
+                            }]),
+                        });
+                        input = end;
+                    } else if matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert)
+                        && (!ranges.discards_pattern || index < ranges.output_start)
+                    {
+                        // The discard edit already includes insertions emitted
+                        // while processing the discarded pattern.
+                        edits.push(PatternEdit::insertion(input, output..output + count));
+                    }
+                    if self.writes_cycle_output(*kind, include_prints_in_output) {
+                        output += count;
+                    }
+                }
             }
+            let appends = self.resolve_appends(&mut state)?;
+            ranges.effects.edited |= !appends.is_empty()
+                || output_kinds
+                    .iter()
+                    .any(|kind| matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert))
+                || (state.deleted && !quit)
+                || (!state.deleted && pattern_changed(&state, ranges.pattern_start));
+            ranges.effects.selected |= output_kinds
+                .iter()
+                .any(|kind| matches!(kind, CycleOutput::Print(_)));
+            ranges.effects.metadata |= output_kinds
+                .iter()
+                .any(|kind| matches!(kind, CycleOutput::Filename | CycleOutput::LineNumber));
 
-            reported_filename |= self.collect_side_effects(
+            reported_filename |= self.collect_cycle_output(
                 &mut state,
-                &mut full_output,
-                &mut filename_indices,
-                filename.is_some(),
-            );
-
-            self.collect_cycle_output(
-                &mut state,
-                &mut explicit_print_indices,
+                &mut output_kinds,
                 &mut full_output,
                 include_prints_in_output,
             );
 
+            let mut default_origins = None;
             if !state.deleted {
                 if !self.no_default_output {
-                    full_output.push(std::mem::take(&mut state.pattern_space));
+                    if edits.is_some() {
+                        default_origins = Some(state.pattern_origins.sources(&state.pattern_space));
+                    }
+                    full_output.push(Emission::Line(Record {
+                        text: std::mem::take(&mut state.pattern_space),
+                        terminated: state.pattern_terminated,
+                    }));
                 } else if filename.is_some() {
-                    suppressed_lines.push(std::mem::take(&mut state.pattern_space));
+                    suppressed_lines.push(Emission::Line(Record {
+                        text: std::mem::take(&mut state.pattern_space),
+                        terminated: state.pattern_terminated,
+                    }));
                 }
             }
 
-            for text in state.appended_after.drain(..) {
-                full_output.push(text);
+            if let Some(edits) = &mut edits {
+                if quit && self.no_default_output && !state.deleted && !track_selection {
+                    // Output selected in earlier cycles cannot replace the
+                    // unprinted input at the point where q stops.
+                    let start = ranges.pattern_start;
+                    let output = output_count + prefix_lines;
+                    edits.push(PatternEdit {
+                        input: start..start,
+                        output: output..output,
+                        replacement: None,
+                        selection: None,
+                    });
+                }
+                let pattern_output_end = output_count
+                    + full_output[cycle_output_start..]
+                        .iter()
+                        .map(Emission::line_count)
+                        .sum::<usize>();
+                if let Some(sources) = default_origins {
+                    let end = pattern_output_end;
+                    let count = full_output.last().map_or(0, Emission::line_count);
+                    edits.push(PatternEdit {
+                        input: ranges.pattern_start..state.line_num,
+                        output: end - count..end,
+                        replacement: None,
+                        selection: Some(vec![SelectedPrefix {
+                            output_start: end - count,
+                            sources,
+                        }]),
+                    });
+                }
+                if ranges.discards_pattern && !discarded_with_selection {
+                    edits.push(PatternEdit {
+                        input: ranges.pattern_start..state.line_num,
+                        output: output_count + prefix_lines..pattern_output_end,
+                        replacement: replaces_pattern
+                            .then(|| pattern_output_end - replacement_lines),
+                        selection: None,
+                    });
+                }
+                output_count = pattern_output_end
+                    + appends
+                        .iter()
+                        .map(|(text, kind)| output_line_count(text, *kind))
+                        .sum::<usize>();
+                if output_count != pattern_output_end {
+                    edits.push(PatternEdit::insertion(
+                        state.line_num,
+                        pattern_output_end..output_count,
+                    ));
+                }
+                if quit {
+                    edits.push(PatternEdit {
+                        input: state.line_num..state.line_num,
+                        output: output_count..output_count,
+                        replacement: None,
+                        selection: None,
+                    });
+                }
+            }
+
+            full_output.extend(appends.into_iter().map(|(text, kind)| {
+                if matches!(kind, CycleOutput::RawInsert) {
+                    Emission::Raw(text)
+                } else {
+                    Emission::Line(Record {
+                        text,
+                        terminated: true,
+                    })
+                }
+            }));
+            if quit {
+                if ranges.flush_on_quit
+                    && let Some(Emission::Line(last)) = full_output.last_mut()
+                {
+                    ranges.effects.quit_added_lf = !last.terminated;
+                    last.terminated = true;
+                }
+                break;
             }
         }
 
-        self.hold_space = state.hold_space.clone();
+        self.hold_space = state.hold_space;
+        self.hold_terminated = state.hold_terminated;
         // A filename report must not turn a no-op into a rewrite under -n.
-        if reported_filename && full_output.is_empty() && suppressed_lines == state.line_iter.lines
+        if reported_filename
+            && !contains_input_read(&commands)
+            && full_output.is_empty()
+            && suppressed_lines
+                .iter()
+                .filter_map(|record| match record {
+                    Emission::Line(line) => Some(&line.text),
+                    Emission::Raw(_) => None,
+                })
+                .eq(&state.line_iter.lines)
         {
-            return Ok(suppressed_lines);
+            if let Some(edits) = edits {
+                edits.clear();
+            }
+            return Ok((suppressed_lines, ranges.effects));
         }
-        Ok(full_output)
+        if let Some(edits) = edits
+            && full_output.iter().any(
+                |event| matches!(event, Emission::Raw(text) if !text.is_empty() && !text.ends_with('\n')),
+            )
+        {
+            align_joined_output(edits, &full_output, state.line_iter.total_lines());
+        }
+        Ok((full_output, ranges.effects))
     }
 
-    fn collect_side_effects(
-        &mut self,
-        state: &mut CycleState,
-        full_output: &mut Vec<String>,
-        filename_indices: &mut Vec<usize>,
-        file_input: bool,
-    ) -> bool {
-        let reported_filename = file_input && !filename_indices.is_empty();
-        let mut indices = filename_indices.drain(..).peekable();
-        for (index, text) in state.side_effects.drain(..).enumerate() {
-            if indices.next_if_eq(&index).is_some() && file_input {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
-        }
-        reported_filename
+    fn writes_cycle_output(&self, kind: CycleOutput, stdin: bool) -> bool {
+        matches!(
+            kind,
+            CycleOutput::Default(..)
+                | CycleOutput::Insert
+                | CycleOutput::RawInsert
+                | CycleOutput::Change
+        ) || stdin
+            || matches!(kind, CycleOutput::Print(..)) && self.no_default_output
     }
 
     fn collect_cycle_output(
         &mut self,
         state: &mut CycleState,
-        explicit_print_indices: &mut Vec<usize>,
-        full_output: &mut Vec<String>,
-        include_prints_in_output: bool,
-    ) {
-        let mut print_indices = explicit_print_indices.drain(..).peekable();
-        for (index, text) in state.output_lines.drain(..).enumerate() {
-            let is_explicit_print = print_indices.next_if_eq(&index).is_some();
-            // With -n, explicit prints select which lines the rewrite retains.
-            if is_explicit_print && !include_prints_in_output && !self.no_default_output {
-                self.printed_lines.push(text);
-            } else {
-                self.printed_lines.push(text.clone());
-                full_output.push(text);
-            }
-        }
-    }
-
-    fn should_apply_to_cycle(&mut self, cmd: &Command, state: &mut CycleState) -> bool {
-        match cmd {
-            Command::Substitution { range, .. } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Next { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::NextAppend { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Hold { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::HoldAppend { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Get { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::GetAppend { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Exchange { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Group { range, .. } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Delete { range } => self.check_range_inclusive(state, &range.0, &range.1),
-            Command::Print { range } => self.check_range_inclusive(state, &range.0, &range.1),
-            Command::PrintFirstLine { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::DeleteFirstLine { range } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::Insert { address, .. } | Command::Append { address, .. } => {
-                self.address_matches_cycle(address, state)
-            }
-            Command::Change { range, .. } => self.check_range_inclusive(state, &range.0, &range.1),
-            Command::Quit { address } | Command::QuitWithoutPrint { address } => match address {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-            Command::Label { .. } => true,
-            Command::Branch { range, .. }
-            | Command::Test { range, .. }
-            | Command::TestFalse { range, .. } => match range {
-                None => true,
-                Some((start, end)) => self.check_range_inclusive(state, start, end),
-            },
-            Command::ReadFile { range, .. }
-            | Command::WriteFile { range, .. }
-            | Command::ReadLine { range, .. }
-            | Command::WriteFirstLine { range, .. } => match range {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-            Command::PrintLineNumber { range, .. }
-            | Command::PrintFilename { range, .. }
-            | Command::ClearPatternSpace { range, .. } => match range {
-                None => true,
-                Some(addr) => self.address_matches_cycle(addr, state),
-            },
-        }
-    }
-
-    fn address_matches_cycle(&self, addr: &Address, state: &CycleState) -> bool {
-        let total_lines = state.line_iter.total_lines();
-        matches_address(
-            addr,
-            &AddressContext {
-                line: &state.pattern_space,
-                line_number: state.line_num,
-                total_lines: Some(total_lines),
-                is_last_line: state.line_num == total_lines,
-            },
-        )
-    }
-
-    fn check_range_inclusive(
-        &mut self,
-        state: &mut CycleState,
-        start: &Address,
-        end: &Address,
+        output_kinds: &mut Vec<CycleOutput>,
+        full_output: &mut Vec<Emission>,
+        stdin: bool,
     ) -> bool {
-        match (start, end) {
-            (Address::LineNumber(1), Address::LastLine) => true,
-            (Address::LineNumber(start_line), Address::LineNumber(end_line)) => {
-                if start_line == end_line {
-                    return state.line_num == *start_line;
+        let mut reported_filename = false;
+        for (text, kind) in state.output_lines.drain(..).zip(output_kinds.drain(..)) {
+            let terminated = match kind {
+                CycleOutput::Default(terminated, ..) | CycleOutput::Print(terminated) => terminated,
+                _ => true,
+            };
+            match kind {
+                CycleOutput::RawInsert => full_output.push(Emission::Raw(text)),
+                CycleOutput::Default(..) | CycleOutput::Insert | CycleOutput::Change => {
+                    full_output.push(Emission::Line(Record { text, terminated }))
                 }
-                let key = (*start_line, *end_line);
-                let (in_range, ended) =
-                    state.line_range_states.entry(key).or_insert((false, false));
-                if *ended {
-                    return false;
+                _ => {
+                    if self.writes_cycle_output(kind, stdin) {
+                        full_output.push(Emission::Line(Record {
+                            text: text.clone(),
+                            terminated,
+                        }));
+                    }
+                    reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
+                    self.printed_lines
+                        .push(display_text(&text, self.sub_engine.byte_mode()));
                 }
-                if state.line_num == *start_line {
-                    *in_range = true;
-                    return true;
-                }
-                if state.line_num == *end_line {
-                    *ended = true;
-                    return true;
-                }
-                *in_range
-            }
-            (Address::Pattern(start_pat), Address::Pattern(end_pat)) => {
-                if start_pat == end_pat {
-                    return self.address_matches_cycle(start, state);
-                }
-                let start_match = self.address_matches_cycle(start, state);
-                let end_match = self.address_matches_cycle(end, state);
-                start_match || end_match
-            }
-            _ => {
-                let start_match = self.address_matches_cycle(start, state);
-                let end_match = self.address_matches_cycle(end, state);
-                start_match || end_match
             }
         }
+        reported_filename
     }
 
     fn apply_command_to_cycle(
         &mut self,
         cmd: &Command,
         state: &mut CycleState,
-        explicit_print_indices: &mut Vec<usize>,
-        filename_indices: &mut Vec<usize>,
+        ranges: &mut CommandRanges,
+        selection: RangeMatch,
+        output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
         match cmd {
-            Command::Next { .. } => self.apply_next_cycle(state),
-            Command::NextAppend { .. } => self.apply_next_append_cycle(state),
-            Command::PrintFirstLine { .. } => self.apply_print_first_line_cycle(state),
-            Command::DeleteFirstLine { .. } => self.apply_delete_first_line_cycle(state),
-            Command::Delete { .. } => Ok(CycleResult::DeleteLine),
+            Command::Next { .. } => self.apply_next_cycle(state, ranges, output_kinds),
+            Command::NextAppend { .. } => self.apply_next_append_cycle(state, ranges, output_kinds),
+            Command::PrintFirstLine { .. } => {
+                self.apply_print_first_line_cycle(state, output_kinds)
+            }
+            Command::DeleteFirstLine { .. } => self.apply_delete_first_line_cycle(state, ranges),
+            Command::Delete { .. } => {
+                ranges.discards_pattern = true;
+                Ok(CycleResult::DeleteLine)
+            }
             Command::Print { .. } => {
-                explicit_print_indices.push(state.output_lines.len());
-                state.output_lines.push(state.pattern_space.clone());
+                output_kinds.push(CycleOutput::Print(state.pattern_terminated));
+                state.emit_pattern(false);
                 Ok(CycleResult::Continue)
             }
             Command::Substitution {
@@ -703,162 +1389,174 @@ impl FileProcessor {
                 replacement,
                 flags,
                 ..
-            } => self.apply_substitution_cycle(state, pattern, replacement, flags),
+            } => self.apply_substitution_cycle(state, pattern, replacement, flags, output_kinds),
+            Command::Transliterate { table, .. } => {
+                self.sub_engine.transliterate(
+                    &mut state.pattern_space,
+                    table,
+                    &mut state.pattern_origins,
+                )?;
+                Ok(CycleResult::Continue)
+            }
             Command::Insert { text, .. } => {
-                state.inserted_before.push(text.clone());
+                output_kinds.push(CycleOutput::Insert);
+                state.output_lines.push(text.as_str()?.to_owned());
                 Ok(CycleResult::Continue)
             }
-            Command::Append { text, .. } => {
-                state.appended_after.push(text.clone());
+            Command::Append {
+                text, joins_next, ..
+            } => {
+                let kind = if *joins_next {
+                    CycleOutput::RawInsert
+                } else {
+                    CycleOutput::Insert
+                };
+                state
+                    .appended_after
+                    .push(Append::Text(text.as_str()?.to_owned(), kind));
                 Ok(CycleResult::Continue)
             }
-            Command::Change { text, range } => {
-                if self.address_matches_cycle(&range.1, state) {
-                    state.inserted_before.push(text.clone());
+            Command::Change { text, .. } => {
+                ranges.discards_pattern = true;
+                if selection == RangeMatch::End {
+                    output_kinds.push(CycleOutput::Change);
+                    state.output_lines.push(text.as_str()?.to_owned());
                 }
                 Ok(CycleResult::DeleteLine)
             }
             Command::Hold { .. } => {
-                state.hold_space = state.pattern_space.clone();
+                state.hold_space.clone_from(&state.pattern_space);
+                state.hold_terminated = state.pattern_terminated;
+                state.hold_origins.clone_from(&state.pattern_origins);
                 Ok(CycleResult::Continue)
             }
             Command::HoldAppend { .. } => {
-                if !state.hold_space.is_empty() {
-                    state.hold_space.push('\n');
-                }
+                state.hold_space.push('\n');
+                state
+                    .hold_origins
+                    .append(state.hold_space.len(), &state.pattern_origins);
                 state.hold_space.push_str(&state.pattern_space);
+                state.hold_terminated = state.pattern_terminated;
                 Ok(CycleResult::Continue)
             }
             Command::Get { .. } => {
-                state.pattern_space = state.hold_space.clone();
+                state.pattern_space.clone_from(&state.hold_space);
+                state.pattern_terminated = state.hold_terminated;
+                state.pattern_origins.clone_from(&state.hold_origins);
                 Ok(CycleResult::Continue)
             }
             Command::GetAppend { .. } => {
-                if !state.pattern_space.is_empty() {
-                    state.pattern_space.push('\n');
-                }
+                state.pattern_space.push('\n');
+                state
+                    .pattern_origins
+                    .append(state.pattern_space.len(), &state.hold_origins);
                 state.pattern_space.push_str(&state.hold_space);
+                state.pattern_terminated = state.hold_terminated;
                 Ok(CycleResult::Continue)
             }
             Command::Exchange { .. } => {
                 std::mem::swap(&mut state.pattern_space, &mut state.hold_space);
+                std::mem::swap(&mut state.pattern_origins, &mut state.hold_origins);
+                std::mem::swap(&mut state.pattern_terminated, &mut state.hold_terminated);
                 Ok(CycleResult::Continue)
             }
-            Command::Quit { .. } => Ok(CycleResult::Quit(0)),
-            Command::QuitWithoutPrint { .. } => {
-                state.deleted = true;
+            Command::Quit { .. } => {
+                ranges.effects.quit = true;
+                ranges.flush_on_quit = true;
                 Ok(CycleResult::Quit(0))
             }
-            Command::Label { .. } => Ok(CycleResult::Continue),
-            Command::Branch { label, .. } => match label {
-                Some(name) => {
-                    if let Some(&pc) = self.label_registry.get(name) {
-                        Ok(CycleResult::Branch(pc))
-                    } else {
-                        anyhow::bail!("Undefined label: {}", name)
-                    }
+            Command::QuitWithoutPrint { .. } => {
+                ranges.effects.quit = true;
+                ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
+                state.deleted = true;
+                ranges.discards_pattern = true;
+                state.appended_after.clear();
+                Ok(CycleResult::Quit(0))
+            }
+            Command::EmptyInsertion { .. }
+            | Command::Label { .. }
+            | Command::Group { .. }
+            | Command::Branch { .. }
+            | Command::Test { .. }
+            | Command::TestFalse { .. } => Ok(CycleResult::Continue),
+            Command::WriteFile { filename, .. } | Command::WriteFirstLine { filename, .. } => {
+                if self.dry_run {
+                    return Ok(CycleResult::Continue);
                 }
-                None => Ok(CycleResult::Branch(self.commands.len())),
-            },
-            Command::Test { label, .. } => {
-                if state.substitution_made {
-                    match label {
-                        Some(name) => {
-                            if let Some(&pc) = self.label_registry.get(name) {
-                                Ok(CycleResult::Branch(pc))
-                            } else {
-                                anyhow::bail!("Undefined label: {}", name)
-                            }
-                        }
-                        None => Ok(CycleResult::Branch(self.commands.len())),
+                let pattern = Record {
+                    text: state.pattern_space.as_str(),
+                    terminated: state.pattern_terminated,
+                };
+                let record = if matches!(cmd, Command::WriteFirstLine { .. }) {
+                    pattern.first()
+                } else {
+                    pattern
+                };
+                let bytes;
+                let text = if self.sub_engine.byte_mode() {
+                    bytes = sed_regex::bytes(record.text);
+                    &bytes
+                } else {
+                    record.text.as_bytes()
+                };
+                let mut outputs = self
+                    .write_outputs
+                    .outputs
+                    .lock()
+                    .expect("script outputs lock");
+                let output = outputs.get_mut(filename).expect("prepared script output");
+                if let Some((index, position)) = &mut output.staged_position {
+                    *position += text.len() as u64
+                        + u64::from(output.pending_lf)
+                        + u64::from(record.terminated);
+                    self.write_outputs
+                        .staged
+                        .as_ref()
+                        .expect("staged output")
+                        .lock()
+                        .expect("staged outputs lock")
+                        .reserve_through(*index, *position)?;
+                }
+                write_record(
+                    &mut output.writer,
+                    &mut output.pending_lf,
+                    Record {
+                        text,
+                        terminated: record.terminated,
+                    },
+                )?;
+                Ok(CycleResult::Continue)
+            }
+            Command::ReadFile { filename, range } => {
+                if matches!(range, Some(Address::FirstLine)) {
+                    if let Some(content) = self.read_side_file(filename)? {
+                        output_kinds.push(CycleOutput::RawInsert);
+                        state.output_lines.push(content);
                     }
                 } else {
-                    Ok(CycleResult::Continue)
-                }
-            }
-            Command::TestFalse { label, .. } => {
-                if !state.substitution_made {
-                    match label {
-                        Some(name) => {
-                            if let Some(&pc) = self.label_registry.get(name) {
-                                Ok(CycleResult::Branch(pc))
-                            } else {
-                                anyhow::bail!("Undefined label: {}", name)
-                            }
-                        }
-                        None => Ok(CycleResult::Branch(self.commands.len())),
-                    }
-                } else {
-                    Ok(CycleResult::Continue)
-                }
-            }
-            Command::Group { commands, .. } => {
-                for inner in commands {
-                    let res = self.apply_command_to_cycle(
-                        inner,
-                        state,
-                        explicit_print_indices,
-                        filename_indices,
-                    )?;
-                    match res {
-                        CycleResult::Continue => {}
-                        _ => return Ok(res),
-                    }
+                    state.appended_after.push(Append::File(filename.clone()));
                 }
                 Ok(CycleResult::Continue)
             }
-            Command::WriteFile { filename, .. } => {
-                if let Some(writer) = self.write_handles.get_mut(filename) {
-                    writeln!(writer, "{}", state.pattern_space)?;
-                    writer.flush()?;
-                } else {
-                    let file = File::create(filename)?;
-                    let mut writer = BufWriter::new(file);
-                    writeln!(writer, "{}", state.pattern_space)?;
-                    writer.flush()?;
-                    self.write_handles.insert(filename.clone(), writer);
-                }
-                Ok(CycleResult::Continue)
-            }
-            Command::WriteFirstLine { filename, .. } => {
-                let first = state.pattern_space.lines().next().unwrap_or("");
-                if let Some(writer) = self.write_handles.get_mut(filename) {
-                    writeln!(writer, "{}", first)?;
-                    writer.flush()?;
-                } else {
-                    let file = File::create(filename)?;
-                    let mut writer = BufWriter::new(file);
-                    writeln!(writer, "{}", first)?;
-                    writer.flush()?;
-                    self.write_handles.insert(filename.clone(), writer);
-                }
-                Ok(CycleResult::Continue)
-            }
-            Command::ReadFile { filename, .. } => {
-                let content = fs::read_to_string(filename)?;
-                for line in content.lines() {
-                    state.appended_after.push(line.to_string());
-                }
-                Ok(CycleResult::Continue)
-            }
-            Command::ReadLine { filename, .. } => {
-                let content = fs::read_to_string(filename)?;
-                let pos = self.read_positions.entry(filename.clone()).or_insert(0);
-                let lines: Vec<&str> = content.lines().collect();
-                if let Some(line) = lines.get(*pos) {
-                    state.pattern_space.push('\n');
-                    state.pattern_space.push_str(line);
-                    *pos += 1;
-                }
+            Command::ReadLine { .. } => unreachable!("read cursor belongs to the command visit"),
+            Command::List { width, .. } => {
+                ranges.effects.listed = true;
+                output_kinds.push(CycleOutput::List);
+                state.output_lines.push(list_pattern(
+                    &state.pattern_space,
+                    self.sub_engine.byte_mode(),
+                    *width,
+                ));
                 Ok(CycleResult::Continue)
             }
             Command::PrintLineNumber { .. } => {
-                state.side_effects.push(state.line_num.to_string());
+                output_kinds.push(CycleOutput::LineNumber);
+                state.output_lines.push(state.line_num.to_string());
                 Ok(CycleResult::Continue)
             }
             Command::PrintFilename { .. } => {
-                filename_indices.push(state.side_effects.len());
-                state.side_effects.push(state.current_filename.clone());
+                output_kinds.push(CycleOutput::Filename);
+                state.output_lines.push(state.current_filename.clone());
                 Ok(CycleResult::Continue)
             }
             Command::ClearPatternSpace { .. } => {
@@ -868,45 +1566,137 @@ impl FileProcessor {
         }
     }
 
-    fn apply_next_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
-        if !self.no_default_output {
-            state.output_lines.push(state.pattern_space.clone());
-        }
-        if let Some(next) = state.line_iter.read_next() {
-            state.pattern_space = next;
-            state.line_num += 1;
-            Ok(CycleResult::Continue)
-        } else {
-            Ok(CycleResult::DeleteLine)
-        }
+    fn read_side_file(&self, filename: &str) -> Result<Option<String>> {
+        let path = Path::new(filename);
+        let present = path_policy::validate_operand(path)?.is_some();
+        let original = present.then(|| path_policy::open_input(path)).transpose()?;
+        let Some(file) = self.write_outputs.staged_reader(path)?.or(original) else {
+            return Ok(None);
+        };
+        let text = self.read_input(file)?;
+        Ok((!text.is_empty()).then_some(text))
     }
 
-    fn apply_next_append_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
-        if let Some(next) = state.line_iter.read_next() {
-            state.pattern_space.push('\n');
-            state.pattern_space.push_str(&next);
-            state.line_num += 1;
-            Ok(CycleResult::Continue)
-        } else {
-            if !self.no_default_output {
-                state.output_lines.push(state.pattern_space.clone());
+    fn resolve_appends(&self, state: &mut CycleState) -> Result<Vec<(String, CycleOutput)>> {
+        let mut appends = Vec::new();
+        for append in state.appended_after.drain(..) {
+            match append {
+                Append::Text(text, kind) => appends.push((text, kind)),
+                Append::File(filename) => {
+                    if let Some(text) = self.read_side_file(&filename)? {
+                        appends.push((text, CycleOutput::RawInsert));
+                    }
+                }
             }
-            Ok(CycleResult::DeleteLine)
+        }
+        Ok(appends)
+    }
+
+    fn flush_appends(&self, state: &mut CycleState, kinds: &mut Vec<CycleOutput>) -> Result<()> {
+        for (text, kind) in self.resolve_appends(state)? {
+            state.output_lines.push(text);
+            kinds.push(kind);
+        }
+        Ok(())
+    }
+
+    fn apply_next_cycle(
+        &mut self,
+        state: &mut CycleState,
+        ranges: &mut CommandRanges,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
+        ranges.effects.input_read = true;
+        ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
+        if !self.no_default_output {
+            output_kinds.push(CycleOutput::Default(
+                state.pattern_terminated,
+                ranges.pattern_start,
+                state.line_num,
+            ));
+            state.emit_pattern(false);
+        }
+        let pattern_end = state.output_lines.len();
+        self.flush_appends(state, output_kinds)?;
+        if let Some(next) = state.line_iter.read_next() {
+            if self.no_default_output {
+                ranges.completed_patterns.push((
+                    state.line_num,
+                    pattern_end,
+                    state.output_lines.len(),
+                ));
+            }
+            ranges.pattern_start = state.line_num;
+            ranges.output_start = state.output_lines.len();
+            state.pattern_space = next;
+            state.pattern_origins = Origins::input(state.line_num);
+            state.pattern_terminated = state.line_iter.terminated();
+            state.line_num += 1;
+            Ok(CycleResult::Continue)
+        } else {
+            state.deleted = true;
+            Ok(CycleResult::Quit(0))
         }
     }
 
-    fn apply_print_first_line_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
-        if let Some(line) = state.pattern_space.lines().next() {
-            state.output_lines.push(line.to_string());
+    fn apply_next_append_cycle(
+        &mut self,
+        state: &mut CycleState,
+        ranges: &mut CommandRanges,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
+        ranges.effects.input_read = true;
+        if let Some(next) = state.line_iter.read_next() {
+            self.flush_appends(state, output_kinds)?;
+            state.pattern_space.push('\n');
+            state
+                .pattern_origins
+                .append(state.pattern_space.len(), &Origins::input(state.line_num));
+            state.pattern_space.push_str(&next);
+            state.pattern_terminated = state.line_iter.terminated();
+            state.line_num += 1;
+            Ok(CycleResult::Continue)
+        } else {
+            ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
+            if !self.no_default_output {
+                output_kinds.push(CycleOutput::Default(
+                    state.pattern_terminated,
+                    ranges.pattern_start,
+                    state.line_num,
+                ));
+                state.emit_pattern(false);
+            }
+            state.deleted = true;
+            Ok(CycleResult::Quit(0))
         }
+    }
+
+    fn apply_print_first_line_cycle(
+        &mut self,
+        state: &mut CycleState,
+        output_kinds: &mut Vec<CycleOutput>,
+    ) -> Result<CycleResult> {
+        let first = Record {
+            text: &*state.pattern_space,
+            terminated: state.pattern_terminated,
+        }
+        .first();
+        output_kinds.push(CycleOutput::Print(first.terminated));
+        state.emit_pattern(true);
         Ok(CycleResult::Continue)
     }
 
-    fn apply_delete_first_line_cycle(&mut self, state: &mut CycleState) -> Result<CycleResult> {
+    fn apply_delete_first_line_cycle(
+        &mut self,
+        state: &mut CycleState,
+        ranges: &mut CommandRanges,
+    ) -> Result<CycleResult> {
         if let Some(idx) = state.pattern_space.find('\n') {
             state.pattern_space = state.pattern_space[idx + 1..].to_string();
+            state.pattern_origins.discard_prefix(idx + 1);
             Ok(CycleResult::RestartCycle)
         } else {
+            ranges.discards_pattern = true;
             Ok(CycleResult::DeleteLine)
         }
     }
@@ -917,17 +1707,22 @@ impl FileProcessor {
         pattern: &str,
         replacement: &str,
         flags: &SubstitutionFlags,
+        output_kinds: &mut Vec<CycleOutput>,
     ) -> Result<CycleResult> {
-        let original = state.pattern_space.clone();
-        let result = self
-            .sub_engine
-            .apply(&state.pattern_space, pattern, replacement, flags)?;
+        let (result, matched) = self.sub_engine.apply_with_origins(
+            &state.pattern_space,
+            pattern,
+            replacement,
+            flags,
+            &mut state.pattern_origins,
+        )?;
 
-        if result != original {
+        if matched {
             state.pattern_space = result;
             state.substitution_made = true;
             if flags.print {
-                state.output_lines.push(state.pattern_space.clone());
+                output_kinds.push(CycleOutput::Print(state.pattern_terminated));
+                state.emit_pattern(false);
             }
         }
         Ok(CycleResult::Continue)

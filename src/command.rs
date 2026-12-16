@@ -4,6 +4,40 @@
 //! syntax.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Text emitted by an insert, append or change command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandText {
+    Utf8(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<Vec<u8>> for CommandText {
+    fn from(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Utf8(text),
+            Err(error) => Self::Bytes(error.into_bytes()),
+        }
+    }
+}
+
+impl CommandText {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Utf8(text) => text.as_bytes(),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    pub fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        match self {
+            Self::Utf8(text) => Ok(text),
+            Self::Bytes(bytes) => std::str::from_utf8(bytes),
+        }
+    }
+}
 
 /// Unified command representation for sed operations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,6 +47,12 @@ pub enum Command {
         pattern: String,
         replacement: String,
         flags: SubstitutionFlags,
+        range: Option<(Address, Address)>,
+    },
+
+    /// Positional character translation (sed: y/source/destination/).
+    Transliterate {
+        table: crate::transliteration::TranslationTable,
         range: Option<(Address, Address)>,
     },
 
@@ -29,14 +69,22 @@ pub enum Command {
     QuitWithoutPrint { address: Option<Address> },
 
     /// Insert text before line (sed: 5i\text)
-    Insert { text: String, address: Address },
+    Insert { text: CommandText, address: Address },
 
     /// Append text after line (sed: 5a\text)
-    Append { text: String, address: Address },
+    Append {
+        text: CommandText,
+        address: Address,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        joins_next: bool,
+    },
+
+    /// An append or insert whose text introducer reached the end of the script.
+    EmptyInsertion { address: Address },
 
     /// Change line (sed: 5c\text, 2,3c\text)
     Change {
-        text: String,
+        text: CommandText,
         range: (Address, Address),
     },
 
@@ -132,6 +180,12 @@ pub enum Command {
     /// Can have optional address: addr =
     PrintLineNumber { range: Option<Address> },
 
+    /// List the escaped pattern space at the resolved display width.
+    List {
+        range: Option<Address>,
+        width: usize,
+    },
+
     /// Print filename (Phase 5): F - print current filename to stdout
     /// GNU sed extension
     PrintFilename { range: Option<Address> },
@@ -139,6 +193,74 @@ pub enum Command {
     /// Clear pattern space (Phase 5): z - clear pattern space (GNU sed extension)
     /// Sets pattern space to empty string
     ClearPatternSpace { range: Option<Address> },
+}
+
+/// The addresses attached to one command occurrence.
+pub(crate) enum CommandAddress<'a> {
+    Any,
+    Single(&'a Address),
+    Range(&'a Address, &'a Address),
+}
+
+impl<'a> CommandAddress<'a> {
+    fn from_field(address: &'a Address) -> Self {
+        match address {
+            Address::Any => Self::Any,
+            Address::Pair(start, end) => Self::Range(start, end),
+            _ => Self::Single(address),
+        }
+    }
+}
+
+impl Command {
+    pub(crate) fn address(&self) -> CommandAddress<'_> {
+        use CommandAddress::{Any, Range, Single};
+        let pair = match self {
+            Self::Substitution { range, .. }
+            | Self::Transliterate { range, .. }
+            | Self::Group { range, .. }
+            | Self::Hold { range }
+            | Self::HoldAppend { range }
+            | Self::Get { range }
+            | Self::GetAppend { range }
+            | Self::Exchange { range }
+            | Self::Next { range }
+            | Self::NextAppend { range }
+            | Self::PrintFirstLine { range }
+            | Self::DeleteFirstLine { range }
+            | Self::Branch { range, .. }
+            | Self::Test { range, .. }
+            | Self::TestFalse { range, .. } => range.as_ref(),
+            Self::Delete { range } | Self::Print { range } | Self::Change { range, .. } => {
+                Some(range)
+            }
+            Self::Insert { address, .. }
+            | Self::Append { address, .. }
+            | Self::EmptyInsertion { address } => {
+                return CommandAddress::from_field(address);
+            }
+            Self::Quit { address } | Self::QuitWithoutPrint { address } => {
+                return address.as_ref().map_or(Any, Single);
+            }
+            Self::ReadFile { range, .. }
+            | Self::ReadLine { range, .. }
+            | Self::WriteFile { range, .. }
+            | Self::WriteFirstLine { range, .. }
+            | Self::List { range, .. }
+            | Self::PrintLineNumber { range }
+            | Self::PrintFilename { range }
+            | Self::ClearPatternSpace { range } => {
+                return range.as_ref().map_or(Any, CommandAddress::from_field);
+            }
+            Self::Label { .. } => return Any,
+        };
+        match pair {
+            None => Any,
+            Some((start, Address::RangeEnd(end))) => Range(start, end),
+            Some((start, end)) if start == end => CommandAddress::from_field(start),
+            Some((start, end)) => Range(start, end),
+        }
+    }
 }
 
 /// Substitution flags.
@@ -153,13 +275,55 @@ pub struct SubstitutionFlags {
     /// i - case-insensitive matching
     pub case_insensitive: bool,
 
-    /// N - substitute Nth occurrence only
+    #[serde(default)]
+    pub multiline: bool,
+
+    /// N selects the Nth occurrence and Ng starts there. Default mode also accepts 0.
     pub nth: Option<usize>,
+}
+
+/// Execution identity carried by clones of a parsed regex address.
+#[derive(Debug, Clone, Copy)]
+pub struct RegexOccurrence(u64);
+
+impl Default for RegexOccurrence {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for RegexOccurrence {
+    fn eq(&self, _other: &Self) -> bool {
+        // Address equality compares syntax, independently of execution identity.
+        true
+    }
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) enum AddressOccurrence {
+    Parsed(u64),
+    Legacy(usize),
 }
 
 /// Unified address representation
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Address {
+    /// An address pair held in a command field of type Address.
+    Pair(Box<Address>, Box<Address>),
+
+    /// An implicit address that selects every visit.
+    Any,
+
+    /// An explicit second address when both fields of the legacy pair are identical.
+    RangeEnd(Box<Address>),
+
+    /// End the range this many input lines after opening.
+    Offset(usize),
+
+    /// End the range at the next multiple of this line number.
+    NextMultiple(usize),
+
     /// Specific line number (e.g., 10)
     LineNumber(usize),
 
@@ -169,7 +333,18 @@ pub enum Address {
     /// Regex after the comma of an explicit address range (e.g., /end/ in /start/,/end/).
     RangeEndPattern(String),
 
-    /// First line (special address "0")
+    /// Address with delimiter-dependent syntax or explicit GNU modifiers.
+    Regex {
+        source: String,
+        sed_source: String,
+        case_insensitive: bool,
+        multiline: bool,
+        range_end: bool,
+        #[serde(skip)]
+        occurrence: RegexOccurrence,
+    },
+
+    /// Special zero address used by 0,/regex/ and 0r.
     FirstLine,
 
     /// Last line (special address "$")
@@ -183,6 +358,44 @@ pub enum Address {
 
     /// Step addressing (e.g., 1~2 for every 2nd line from line 1)
     Step { start: usize, step: usize },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AddressPattern<'a> {
+    pub source: &'a str,
+    pub sed_source: &'a str,
+    pub case_insensitive: bool,
+    pub multiline: bool,
+    pub occurrence: AddressOccurrence,
+}
+
+impl Address {
+    pub(crate) fn pattern(&self) -> Option<AddressPattern<'_>> {
+        match self {
+            Self::Pattern(source) | Self::RangeEndPattern(source) => Some(AddressPattern {
+                source,
+                sed_source: source,
+                case_insensitive: false,
+                multiline: false,
+                occurrence: AddressOccurrence::Legacy(source.as_ptr() as usize),
+            }),
+            Self::Regex {
+                source,
+                sed_source,
+                case_insensitive,
+                multiline,
+                occurrence,
+                ..
+            } => Some(AddressPattern {
+                source,
+                sed_source,
+                case_insensitive: *case_insensitive,
+                multiline: *multiline,
+                occurrence: AddressOccurrence::Parsed(occurrence.0),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +451,7 @@ mod tests {
             global: true,
             print: false,
             case_insensitive: true,
+            multiline: false,
             nth: Some(3),
         };
         assert!(flags.global);

@@ -1,16 +1,12 @@
 # SedX Architecture
 
-**Last Updated:** 2025-02-25
-
-This document describes the internal architecture of SedX, a safe, modern replacement for GNU sed written in Rust.
+SedX implements sed in Rust. See the [product goals](../README.md#product-direction) and the [current CLI specification](SPECIFICATION.md).
 
 ## Overview
 
-SedX processes text files using sed-like expressions with three key design goals:
+GNU sed defines command behavior. The parser and both processors should agree with it for equivalent inputs and regex dialects. A mismatch is a compatibility gap even when both processors agree with each other.
 
-1. **Safety**: Automatic backups, preview mode, and rollback functionality
-2. **Performance**: Streaming mode for processing 100GB+ files with <100MB RAM
-3. **Compatibility**: ~90% GNU sed compatibility with PCRE as the default regex flavor
+Modern regex syntax belongs in dialect handling. File safety, disk budgets, previews and automation belong in the CLI, storage and reporting layers. Explain should describe the same parsed script that execution uses. Diagnostics should point back to the user's expression. These features must preserve the script language.
 
 ## High-Level Architecture
 
@@ -29,7 +25,7 @@ User Input (CLI)
        |
        v
 +------------------+
-| Regex Conversion |  BRE/ERE patterns converted to PCRE
+| Regex compilation|  Select the backend for the requested dialect
 +------------------+
        |
        v
@@ -54,6 +50,63 @@ User Input (CLI)
        v
    User Output
 ```
+
+## Regular expressions in scripts
+
+The parser uses one boundary scanner for address and substitution patterns.
+The scanner skips bracket expressions, including a leading literal closing
+bracket and nested POSIX bracket elements. Replacement text is scanned
+separately because brackets there are ordinary text.
+
+GNU sed 4.10 reads bracket expressions and delimited fields in
+`sed/compile.c` (`snarf_char_class` and `match_slash`), parses address modifiers
+in `compile_address`, and expands GNU byte and control escapes in
+`normalize_text`. `sed/regexp.c` selects regex syntax and matching flags in
+`compile_regex_1`, normalizes the source before compiling it in
+`compile_regex`, and searches with byte offsets in `match_regex`.
+
+The parser removes delimiter quoting outside bracket expressions. In BRE
+and ERE it leaves regex syntax and replacement references for
+`file_processor/common/sed_regex.rs`. Preflight normalizes numeric and
+control escapes and caches compiled patterns by source and modifiers.
+Replacement normalization quotes generated ampersands and backslashes
+before expanding references. The regex engine caches compiled patterns and tracks the last expression
+actually searched for reuse by empty patterns. One CLI invocation shares
+that history across input files and processor selection. Streaming lookahead
+restores the incoming history before the output pass. Capture references in
+explicit substitutions are checked during preflight. An address validates
+the requested captures the first time a substitution reuses that occurrence.
+Later reuse of a prepared expression expands a missing capture to empty text.
+BRE and ERE field scanning rejects an unescaped newline in an address,
+substitution pattern or replacement. The modern scanner retains its own
+escape rules.
+
+`SubstitutionEngine::matches_pattern` tests one regex address against
+the current pattern space. It returns a fallible boolean. Processors
+choose when to test the start and end and maintain their own range state.
+The cycle model stores a BRE/ERE byte as one scalar of the same value.
+This is reversible for every byte, including NUL, CR and invalid UTF-8.
+Both backends receive the decoded byte slice. Captures index that slice.
+Origin tracking converts edited byte spans back to storage offsets.
+Only textual reports use lossy UTF-8 conversion.
+
+On Linux with glibc the C shim selects GNU regex syntax, including
+embedded NUL in patterns, and restores the previous syntax under a
+compile lock. A thread-local locale follows the environment with C as
+fallback. Searches use REG_STARTEND and retain the whole match and nine
+capture spans. Replacement case changes use the same thread-local locale
+for character decoding and conversion. GNU regex supports search backreferences, locale collation
+and the longest match at the earliest start. The live differential suite
+checks competing captures, invalid bytes and locale changes against
+GNU sed 4.10. A C compiler is required for this target.
+
+Other targets use Rust regex over byte slices. This keeps macOS and
+Windows builds independent of GNU libc. The fallback uses Unicode rules
+for UTF locales and byte rules otherwise. It lacks GNU collation and
+search backreferences, requires valid UTF-8 in the normalized pattern
+and uses the first successful alternative. Replacement case changes
+currently cover ASCII. The default modern mode uses Rust regex on UTF-8
+text. Explain has no CLI entry point in this revision.
 
 ## Core Modules
 
@@ -107,31 +160,20 @@ pub enum Args {
 - `FirstLine` - Special address "0"
 - `LastLine` - Special address "$"
 - `Negated(Box<Address>)` - Inverted match with "!"
-- `Relative { base, offset }` - Relative offset (e.g., `/pattern/,+5`)
+- `Offset` and `NextMultiple` - Range endpoints counted from the opening visit (`+N` and `~N`)
 - `Step { start, step }` - Stepping (e.g., `1~2` for every 2nd line)
 
-### parser.rs - Expression Parsing
+Both processors flatten command visits and use the same address transition
+logic in `file_processor/common.rs`. Each command occurrence has its own range
+state. Group selection skips its body as a unit, and a branch can jump to a
+label inside a group. The result of the current visit determines whether
+`c` emits replacement text.
 
-**Responsibilities:**
-- Parse sed expression strings into `Vec<Command>`
-- Convert patterns/replacements based on regex flavor
-- Integrate with legacy `sed_parser.rs` for actual parsing
+### src/parser/ - Expression Parsing
 
-**Regex Conversion Pipeline:**
-```
-User Input -> Parser -> Flavor Detection -> Converter -> PCRE Pattern -> Regex Engine
-                   |           |                |
-                   |           +-- PCRE ---------> Pass through
-                   |           +-- ERE  --------> Backreference conversion (\1 -> $1)
-                   |           +-- BRE  --------> Full conversion (\( -> (, \1 -> $1)
-                   v
-           Compiled Regex (Rust regex crate)
-```
-
-**Converter Modules:**
-- `bre_converter.rs` - Converts BRE patterns to PCRE
-- `ere_converter.rs` - Converts ERE backreferences to PCRE format
-- PCRE patterns pass through unchanged
+The parser turns scripts into commands and addresses, retaining BRE and
+ERE search syntax until preflight. The default mode supports Rust capture
+references. See [Regular expressions in scripts](#regular-expressions-in-scripts).
 
 ### Streaming Capability Checks
 
@@ -142,11 +184,9 @@ User Input -> Parser -> Flavor Detection -> Converter -> PCRE Pattern -> Regex E
 This logic currently lives in the binary routing layer rather than a separate
 `capability.rs` module.
 
-**Non-Streamable Commands:**
-- Multi-line pattern space operations (`n`, `N`, `P`, `D`)
+**Examples that require in-memory processing:**
 - Flow control commands (`b`, `t`, `T`)
 - File I/O commands (`r`, `w`, `R`, `W`)
-- Commands with negated ranges
 
 **Streamable Ranges:**
 - Line-to-line: `1,10`
@@ -161,9 +201,9 @@ This logic currently lives in the binary routing layer rather than a separate
 
 #### In-Memory Mode (FileProcessor)
 
-For files < 100MB or when streaming is unsupported:
+Used when requested, when streaming is unsupported, or below the size threshold when streaming is not otherwise requested:
 - Loads entire file into `Vec<String>`
-- Supports all sed commands
+- Handles commands that require in-memory processing
 - Generates full diff with context
 - Two processing modes:
   - **Batch-based**: Apply all commands to all lines at once (faster)
@@ -187,8 +227,8 @@ struct CycleState {
 
 #### Streaming Mode (StreamProcessor)
 
-For files >= 100MB with streamable commands:
-- Constant memory usage (<100MB regardless of file size)
+For streamable scripts selected by the CLI, configuration or size threshold:
+- Avoids loading the entire input up front
 - Line-by-line processing with `BufReader`
 - Sliding window diff context (VecDeque)
 
@@ -230,33 +270,33 @@ temp_file.persist(file_path)?;  // Atomic rename (POSIX)
 ~/.sedx/backups/
 ├── 20250125-120000-abc123/
 │   ├── operation.json    # Metadata (expression, timestamp, files)
-│   └── files/
-│       ├── file1.txt     # Original file contents
-│       └── file2.txt
+│   └── payloads/
+│       ├── file-0.zst    # Original bytes, zstd level 1
+│       └── file-1.zst
 ├── 20250125-130000-def456/
 │   └── ...
 ```
 
-**Backup Lifecycle:**
-1. User runs `sedx 's/foo/bar/g' file.txt`
-2. Files are copied to `~/.sedx/backups/<timestamp-id>/files/`
-3. Metadata written to `operation.json`
-4. Changes applied to original files
-5. Backup ID shown to user
-6. Old backups cleaned up (keeps last 50)
+**Backup lifecycle**
 
-**Rollback Process:**
-1. User runs `sedx rollback <id>`
-2. `operation.json` read to get file list
-3. Files copied from backup to original locations
-4. Backup directory removed
-5. Success confirmation displayed
+1. Both processors save the source bytes and prepare the rewrite.
+2. With the store locked, SedX streams the original snapshot to independent zstd payloads, verifies size and checksums, and writes version 2 metadata.
+3. SedX publishes the complete archive atomically and verifies the input set again before applying the first rewrite.
+4. The edit retains the lock through its final rewrite and automatic pruning.
+
+**Rollback**
+
+1. Validate metadata, archive membership and target paths.
+2. Record the restore ID and transaction token. Use the token to identify temporary files beside each target.
+3. Decode and validate the full operation before recording readiness. A crash before readiness leaves originals untouched and the next mutating store operation cleans the staged files and abandoned temporary journal records under the store lock.
+4. Record the expected contents and permissions of each target before and after the restore. An atomic replacement consumes its staged file, so recovery checks pending targets against their previous state and completed targets against their restored state. Require read and write access to pending targets, and compare their checksums. On Unix, compare file identity and timestamps and account for link count changes confirmed by the journal. A conflict stops recovery before it replaces any remaining targets. Retire the snapshot after all targets are restored, then clear the journal.
 
 **Backup Metadata:**
 ```rust
 pub struct BackupMetadata {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub format_version: u32,
+    pub timestamp: jiff::Timestamp,
     pub expression: String,
     pub files: Vec<FileBackup>,
 }
@@ -268,9 +308,8 @@ pub struct FileBackup {
 ```
 
 **Disk Space Checks:**
-- Warn if backup > 2GB
-- Error if backup would use > 60% of free disk space
-- Configurable via `~/.sedx/config.toml`
+- Warn when total source size exceeds 2 GiB.
+- Reject when total source size exceeds 60% of available space in the backup directory.
 
 ### config.rs - Configuration Management
 
@@ -279,8 +318,9 @@ pub struct FileBackup {
 **Structure:**
 ```toml
 [backup]
-max_size_gb = 2                  # Warn for large backups
-max_disk_usage_percent = 60      # Error if disk usage too high
+max_size_gb = 2                  # Total backup budget in decimal GB
+keep_days = 7
+keep_operations = 50
 backup_dir = "/custom/path"      # Optional custom location
 
 [compatibility]
@@ -354,17 +394,17 @@ streaming = true                 # Enable auto-detection
    Usage: 0.03% < 60% threshold
    -> OK to proceed
 
-3. Create Backup Directory
-   ~/.sedx/backups/20250125-143022-a1b2c3d4/
+3. Create Staging Directory
+   ~/.sedx/backups/.backup-<random>/
 
-4. Copy Files
-   fs::copy("file.txt", "backups/.../files/file.txt")
+4. Compress Files
+   Stream the original content to the staging directory's payloads/file-0.zst
 
 5. Write Metadata
-   operation.json: { id: "...", timestamp: "...", expression: "...", files: [...] }
+   operation.json: { id: "...", format_version: 2, timestamp: "...", expression: "...", files: [...] }
 
-6. Apply Changes
-   Execute commands on original files
+6. Publish Backup, Apply Changes, and Prune Old Backups
+   Publish the validated archive, apply prepared rewrites and enforce the retention limits
 
 7. Display Result
    "Backup created: 20250125-143022-a1b2c3d4"
@@ -380,23 +420,18 @@ streaming = true                 # Enable auto-detection
 | Grouping | `(foo\|bar)` | `(foo\|bar)` | `\(foo\|bar\)` |
 | Repetition | `+`, `?`, `{n,m}` | `+`, `?`, `{n,m}` | `\+`, `\?`, `\{n,m\}` |
 | Alternation | `a\|b\|c` | `a\|b\|c` | `a\|b\|c` (escaped) |
-| Backreferences (pattern) | `\1`, `\2` | `\1`, `\2` | `\1`, `\2` |
-| Backreferences (replacement) | `$1`, `$2` | `$1`, `$2` | `$1`, `$2` |
+| Backreferences (pattern) | Unsupported | Linux glibc | Linux glibc |
+| Capture references (replacement) | `$1`, `$2` | `\1`, `\2` | `\1`, `\2` |
 
-**Why PCRE by default?**
-- Most developers familiar with Perl/Python/JavaScript regex
-- No need to escape metacharacters
-- Unambiguous - users explicitly choose compatibility mode
+The internal name `PCRE` denotes the default PCRE-style syntax. Rust's regex engine does not provide full PCRE support. See [regex migration](MIGRATION_GUIDE.md#regex-syntax).
 
 **Conversion Examples:**
 ```bash
 # BRE mode
 sedx -B 's/\(foo\)\(bar\)/\2\1/' file.txt
-# Internally: s/(foo)(bar)/$2$1/ (PCRE)
 
 # ERE mode
 sedx -E 's/(foo)(bar)/\2\1/' file.txt
-# Internally: s/(foo)(bar)/$2$1/ (PCRE)
 
 # PCRE mode (default)
 sedx 's/(foo)(bar)/$2$1/' file.txt
@@ -409,13 +444,11 @@ sedx 's/(foo)(bar)/$2$1/' file.txt
 
 **In-Memory Mode:**
 - Memory: O(n) where n = file size
-- 1GB file ~ 1GB RAM
-- Faster, supports all commands
+- Decoded lines, transformed output and diff data add overhead.
 
 **Streaming Mode:**
-- Memory: O(1) constant
-- 100GB file ~ 100MB RAM
-- Slower, command restrictions apply
+- Memory depends on line length, pattern and hold space, context and retained output. Scripts can accumulate text across cycles.
+- Profile the actual script and reporting mode. The selection threshold does not cap memory use.
 
 ### Streaming Implementation
 
@@ -503,13 +536,12 @@ For each input line:
 ### Memory Profiling
 ```bash
 # Test with large file
-/usr/bin/time -v ./target/release/sedx 's/foo/bar/g' large_file.txt
-# Expected: Peak RSS < 100MB for 100GB file
+/usr/bin/time -v ./target/release/sedx --streaming --dry-run 's/foo/bar/g' large_file.txt
 ```
 
 ## Performance Considerations
 
-1. **Streaming Threshold**: Default 100MB, configurable via `max_memory_mb`
+1. **Streaming Threshold**: The default threshold is 100 MiB. By default `processing.streaming = true` requests streaming for compatible scripts even below it.
 2. **Regex Compilation**: Patterns compiled once, reused for all lines
 3. **Atomic Writes**: Uses `tempfile` crate for safe file updates
 4. **Backup Overhead**: File copies add O(n) time but enable rollback
@@ -517,10 +549,11 @@ For each input line:
 
 ## Future Directions
 
-1. **Parallel Processing**: Process multiple files concurrently
-2. **Incremental Backups**: Use hard links for unchanged files
-3. **Compression**: Compress large backups
-4. **Plugin System**: Custom commands via dynamic loading
+1. **Parallel preparation**: The [evaluation](PARALLEL_PREPARATION.md) supports
+   an opt-in follow-up for independent files, with ordered serial apply and
+   whole-operation resource bounds. The CLI currently processes files sequentially.
+2. **Backup Performance and Retention**: See the [backup evaluation](backup-evaluation/README.md) for measurements and design options.
+3. **Integrations**: Evaluate external workflows using stdin, stdout, scripts and JSON. Keep the GNU sed command language intact.
 
 ## References
 

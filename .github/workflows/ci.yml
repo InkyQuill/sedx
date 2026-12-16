@@ -54,8 +54,44 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Prepare regex test locales
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo localedef -i en_US -f UTF-8 en_US.UTF-8
+          sudo localedef -i ru_RU -f UTF-8 ru_RU.UTF-8
+
       - name: Run unit tests
         run: cargo test --locked --all-features
+
+      - name: Build GNU sed 4.10 reference
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            https://ftp.gnu.org/gnu/sed/sed-4.10.tar.xz --output sed-4.10.tar.xz
+          echo 'b8e72182b2ec96a3574e2998c47b7aaa64cc20ce000d8e9ac313cc07cecf28c7  sed-4.10.tar.xz' | sha256sum --check
+          tar -xf sed-4.10.tar.xz
+          cd sed-4.10
+          ./configure
+          make -j2
+
+      - name: Compare with GNU sed 4.10
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        env:
+          SEDX_REQUIRE_GNU_SED: "1"
+          SEDX_GNU_SED: ${{ runner.temp }}/sed-4.10/sed/sed
+        run: cargo test --locked --all-features --test gnu_sed_diff -- --nocapture
+
+      - name: Exercise the native backup scheduler
+        id: backup-scheduler
+        if: matrix.rust == 'stable' && (runner.os == 'macOS' || runner.os == 'Windows')
+        continue-on-error: true
+        timeout-minutes: 5
+        run: cargo test --locked --test backup_schedule -- --ignored --nocapture
+
+      - name: Report a failed native backup scheduler check
+        if: steps.backup-scheduler.outcome == 'failure'
+        run: echo "::warning::Native backup scheduler integration failed. See the scheduler test log."
 
       - name: Run clippy
         if: matrix.rust != '1.88'

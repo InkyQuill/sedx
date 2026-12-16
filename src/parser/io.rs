@@ -1,57 +1,32 @@
 use crate::command::Command;
-use crate::parser::address::parse_address;
+use crate::parser::address::parse_address_field;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow, bail};
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn is_inside_pattern_address(cmd: &str, pos: usize) -> bool {
-    let bytes = cmd.as_bytes();
-    let limit = pos.min(bytes.len());
-
-    // Scan the address prefix up to the candidate command character.
-    // A pattern address opens with `/` (or `\X` backslash-custom-delim).
-    // Once open, `\X` escapes the next char; the matching opener char closes.
-    let mut i = 0;
-    let mut current_opener: Option<u8> = None;
-    while i < limit {
-        let byte = bytes[i];
-        match current_opener {
-            None => {
-                if byte == b'/' || byte == b'\\' {
-                    current_opener = Some(byte);
-                }
-            }
-            Some(opener) => {
-                if byte == b'\\' && i + 1 < limit {
-                    i += 2;
-                    continue;
-                }
-                if byte == opener {
-                    current_opener = None;
-                }
-            }
-        }
-        i += 1;
+    let mut limit = pos.min(cmd.len());
+    while !cmd.is_char_boundary(limit) {
+        limit -= 1;
     }
-
-    // Delimiters after the command belong to its arguments.
-    current_opener.is_some()
+    super::address::scan_address_prefix(&cmd[..limit]).is_err()
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_file(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
-    let r_pos = cmd
-        .char_indices()
-        .find(|&(pos, ch)| ch == 'r' && !is_inside_pattern_address(cmd, pos))
+    let r_pos = super::commands::find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'r')
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Read file command missing 'r'"))?;
 
-    let address_part = &cmd[..r_pos];
-    let rest_part = &cmd[r_pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address(address_part.trim())?)
-    };
+    parse_read_file_at(cmd, r_pos, false)
+}
+
+pub(super) fn parse_read_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
+    let range = parse_address_field(address_part, sed, true)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -75,21 +50,21 @@ pub fn parse_read_file(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_write_file(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
-    let w_pos = cmd
-        .char_indices()
-        .find(|&(pos, ch)| ch == 'w' && !is_inside_pattern_address(cmd, pos))
+    let w_pos = super::commands::find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'w')
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Write file command missing 'w'"))?;
 
-    let address_part = &cmd[..w_pos];
-    let rest_part = &cmd[w_pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address(address_part.trim())?)
-    };
+    parse_write_file_at(cmd, w_pos, false)
+}
+
+pub(super) fn parse_write_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -113,21 +88,21 @@ pub fn parse_write_file(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_line(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
-    let r_pos = cmd
-        .char_indices()
-        .find(|&(pos, ch)| ch == 'R' && !is_inside_pattern_address(cmd, pos))
+    let r_pos = super::commands::find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'R')
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Read line command missing 'R'"))?;
 
-    let address_part = &cmd[..r_pos];
-    let rest_part = &cmd[r_pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address(address_part.trim())?)
-    };
+    parse_read_line_at(cmd, r_pos, false)
+}
+
+pub(super) fn parse_read_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();
@@ -151,21 +126,21 @@ pub fn parse_read_line(cmd: &str) -> Result<Command> {
     })
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_write_first_line(cmd: &str) -> Result<Command> {
     let cmd = cmd.trim();
-    let w_pos = cmd
-        .char_indices()
-        .find(|&(pos, ch)| ch == 'W' && !is_inside_pattern_address(cmd, pos))
+    let w_pos = super::commands::find_command_char(cmd)
+        .filter(|&(_, ch)| ch == 'W')
         .map(|(pos, _)| pos)
         .ok_or_else(|| anyhow!("Write first line command missing 'W'"))?;
 
-    let address_part = &cmd[..w_pos];
-    let rest_part = &cmd[w_pos..];
-    let range = if address_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address(address_part.trim())?)
-    };
+    parse_write_first_line_at(cmd, w_pos, false)
+}
+
+pub(super) fn parse_write_first_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
+    let address_part = &cmd[..pos];
+    let rest_part = &cmd[pos..];
+    let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
     let filename = filename_part.trim();

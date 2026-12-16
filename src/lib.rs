@@ -4,6 +4,7 @@
 //! The main binary is at src/main.rs.
 
 pub mod backup_manager;
+mod batch_resources;
 pub mod bre_converter;
 pub mod cli;
 pub mod command;
@@ -14,7 +15,9 @@ pub mod ere_converter;
 pub mod file_processor;
 pub mod logger;
 pub mod parser;
+mod path_policy;
 pub mod regex_error;
+mod transliteration;
 
 // Re-export commonly used types for convenience
 pub use backup_manager::{BackupManager, BackupMetadata, FileBackup};

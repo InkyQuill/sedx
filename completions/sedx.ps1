@@ -7,7 +7,7 @@ Register-ArgumentCompleter -Native -CommandName 'sedx' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $commands = @('rollback', 'history', 'status', 'backup', 'config')
-    $backupCommands = @('list', 'show', 'restore', 'remove', 'prune')
+    $backupCommands = @('list', 'show', 'restore', 'remove', 'prune', 'status', 'schedule')
     $options = @(
         '--help', '-h',
         '--version', '-V',
@@ -31,7 +31,9 @@ Register-ArgumentCompleter -Native -CommandName 'sedx' -ScriptBlock {
     $commandCmd = if ($commandElements.Count -gt 1) { $commandElements[1].Extent.Text } else { $null }
 
     if ($commandCmd -eq 'backup') {
-        # Complete backup subcommands
+        if ($commandElements.Count -gt 2 -and $commandElements[2].Extent.Text -eq 'schedule') {
+            $backupCommands = @('enable', 'disable', 'status')
+        }
         $backupCommands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [CompletionResult]::new($_, $_, [CompletionResultType]::ParameterValue, "Backup subcommand: $_")
         }

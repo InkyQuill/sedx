@@ -1,7 +1,7 @@
+use crate::batch_resources::{ScratchBudget, ScratchFile};
 use crate::file_processor::{ChangeType, FileDiff, LineChange};
 use colored::*;
 use serde::Serialize;
-use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Seek, Write};
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -26,14 +26,19 @@ impl ChangeSummary {
 
 /// Buffer change records on disk until the command can emit its JSON report.
 pub struct JsonChanges {
-    records: BufWriter<File>,
+    records: BufWriter<ScratchFile>,
     summary: ChangeSummary,
 }
 
 impl JsonChanges {
+    #[allow(dead_code, reason = "library entry point")]
     pub fn new() -> io::Result<Self> {
+        Self::with_budget(&ScratchBudget::default()).map_err(io::Error::other)
+    }
+
+    pub(crate) fn with_budget(budget: &ScratchBudget) -> anyhow::Result<Self> {
         Ok(Self {
-            records: BufWriter::new(tempfile::tempfile()?),
+            records: BufWriter::new(ScratchFile::new(&std::env::temp_dir(), budget)?),
             summary: ChangeSummary::default(),
         })
     }
@@ -87,43 +92,55 @@ impl DiffFormatter {
         diffs: &mut [(FileDiff, Option<JsonChanges>)],
         expression: &str,
     ) -> io::Result<()> {
-        writer.write_all(br#"{"expression":"#)?;
-        serde_json::to_writer(&mut writer, expression)?;
-        writer.write_all(br#","files":["#)?;
+        Self::write_json_header(&mut writer, expression)?;
         for (index, (diff, changes)) in diffs.iter_mut().enumerate() {
             if index > 0 {
                 writer.write_all(b",")?;
             }
-            writer.write_all(br#"{"path":"#)?;
-            serde_json::to_writer(&mut writer, &diff.file_path)?;
-            writer.write_all(br#","is_streaming":"#)?;
-            serde_json::to_writer(&mut writer, &diff.is_streaming)?;
-            writer.write_all(br#","printed_lines":"#)?;
-            serde_json::to_writer(&mut writer, &diff.printed_lines)?;
-            writer.write_all(br#","changes":["#)?;
-            let summary = if let Some(changes) = changes {
-                io::copy(changes.records.get_mut(), &mut writer)?;
-                changes.summary
-            } else {
-                let mut summary = ChangeSummary::default();
-                for (index, change) in diff.changes.iter().enumerate() {
-                    if index > 0 {
-                        writer.write_all(b",")?;
-                    }
-                    write_json_change(&mut writer, change)?;
-                    summary.record(change);
-                }
-                summary
-            };
-            writer.write_all(br#"],"summary":"#)?;
-            serde_json::to_writer(&mut writer, &summary)?;
-            writer.write_all(b"}")?;
+            Self::write_json_file(&mut writer, diff, changes.as_mut())?;
         }
         writer.write_all(b"]}")?;
         if !diffs.is_empty() {
             writer.write_all(b"\n")?;
         }
         writer.flush()
+    }
+
+    pub(crate) fn write_json_header(mut writer: impl Write, expression: &str) -> io::Result<()> {
+        writer.write_all(br#"{"expression":"#)?;
+        serde_json::to_writer(&mut writer, expression)?;
+        writer.write_all(br#","files":["#)
+    }
+
+    pub(crate) fn write_json_file(
+        mut writer: impl Write,
+        diff: &FileDiff,
+        changes: Option<&mut JsonChanges>,
+    ) -> io::Result<()> {
+        writer.write_all(br#"{"path":"#)?;
+        serde_json::to_writer(&mut writer, &diff.file_path)?;
+        writer.write_all(br#","is_streaming":"#)?;
+        serde_json::to_writer(&mut writer, &diff.is_streaming)?;
+        writer.write_all(br#","printed_lines":"#)?;
+        serde_json::to_writer(&mut writer, &diff.printed_lines)?;
+        writer.write_all(br#","changes":["#)?;
+        let summary = if let Some(changes) = changes {
+            io::copy(changes.records.get_mut(), &mut writer)?;
+            changes.summary
+        } else {
+            let mut summary = ChangeSummary::default();
+            for (index, change) in diff.changes.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                write_json_change(&mut writer, change)?;
+                summary.record(change);
+            }
+            summary
+        };
+        writer.write_all(br#"],"summary":"#)?;
+        serde_json::to_writer(&mut writer, &summary)?;
+        writer.write_all(b"}")
     }
 
     /// Auto-detect if we should use colors
@@ -459,6 +476,7 @@ mod tests {
     // Helper function to create a test backup metadata
     fn create_test_backup(id: &str, expression: &str, files: Vec<&str>) -> BackupMetadata {
         BackupMetadata {
+            format_version: 0,
             id: id.to_string(),
             timestamp: Timestamp::now(),
             expression: expression.to_string(),
@@ -467,6 +485,7 @@ mod tests {
                 .map(|f| FileBackup {
                     original_path: PathBuf::from(f),
                     backup_path: PathBuf::from(format!("/tmp/backup/{}", f)),
+                    integrity: None,
                 })
                 .collect(),
         }
@@ -738,6 +757,7 @@ mod tests {
     #[test]
     fn test_format_history_with_no_files() {
         let backup = BackupMetadata {
+            format_version: 0,
             id: "backup-empty".to_string(),
             timestamp: Timestamp::now(),
             expression: "s/nochange/nochange/".to_string(),

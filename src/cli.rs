@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use std::ops::Range;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -48,7 +49,10 @@ EXAMPLES:
   sedx -E 's/(foo|baz)/bar/g' file.txt     ERE: alternation
   sedx -B 's/\\(foo\\|baz\\)/bar/g' file.txt BRE: escaped metacharacters
   sedx '/error/s/test/fix/' file.txt       Only in lines matching 'error'
+  sedx 'y/abc/ABC/' file.txt              Translate characters
   sedx '5,10d' file.txt                    Delete lines 5-10
+  sedx '1i heading' file.txt             Insert text before the first line
+  sedx '$a footer' file.txt              Append text after the last line
   sedx '{s/a/A/g; s/b/B/g}' file.txt      Multiple commands
   sedx --rollback backup.ID                Undo last change"
 )]
@@ -63,18 +67,18 @@ struct Cli {
     /// Add an expression (can be used multiple times)
     #[arg(short = 'e', long = "expression", value_name = "EXPR")]
     #[arg(
-        help = "Add a sed expression (can be specified multiple times)\nExpressions are applied in the order given\nExample: sedx -e 's/foo/bar/' -e 's/baz/qux/' file.txt"
+        help = "Add a sed expression (can be specified multiple times)\nExpressions and script files are applied in argument order\nExample: sedx -e 's/foo/bar/' -e 's/baz/qux/' file.txt"
     )]
     expressions: Vec<String>,
 
     /// Read script from file
     #[arg(short = 'f', long = "file", value_name = "SCRIPT_FILE")]
     #[arg(
-        help = "Read sed script from a file\nThe file should contain sed commands, one per line\nSupports shebang: #!/usr/bin/sedx -f\nExample: sedx -f script.sed file.txt"
+        help = "Read a sed script file (can be specified multiple times)\nExpressions and script files are applied in argument order\nSupports shebang: #!/usr/bin/sedx -f\nExample: sedx -f script.sed file.txt"
     )]
-    script_file: Option<String>,
+    script_files: Vec<String>,
 
-    /// Files to process
+    /// Files to process. Missing inputs are skipped and cause exit status 2
     #[arg(value_name = "FILE")]
     files: Vec<String>,
 
@@ -102,15 +106,24 @@ struct Cli {
     )]
     quiet: bool,
 
+    /// Set the default width of the l command (default: 70, 0 disables wrapping)
+    #[arg(
+        short = 'l',
+        long = "line-length",
+        value_name = "N",
+        allow_hyphen_values = true
+    )]
+    line_length: Vec<String>,
+
     /// No context (show only changed lines)
     #[arg(long = "no-context", alias = "nc")]
     #[arg(help = "Show only changed lines without context\nEquivalent to --context=0")]
     no_context: bool,
 
-    /// Enable streaming mode for large files (>=100MB)
+    /// Request streaming for compatible file operations
     #[arg(long, alias = "force-streaming")]
     #[arg(
-        help = "Enable streaming mode for large files (auto-detects at 100MB)\nUse --no-streaming to disable"
+        help = "Request streaming for compatible files regardless of size\nBranching and file I/O use in-memory processing"
     )]
     streaming: bool,
 
@@ -118,6 +131,10 @@ struct Cli {
     #[arg(long = "no-streaming")]
     #[arg(help = "Disable auto-detection and force in-memory processing")]
     no_streaming: bool,
+
+    /// Prepare independent files concurrently, up to N workers (a positive integer)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    jobs: Option<std::num::NonZeroUsize>,
 
     /// Use Basic Regular Expressions (BRE) - GNU sed compatible
     #[arg(short = 'B', long, conflicts_with = "ere")]
@@ -146,7 +163,7 @@ struct Cli {
     force: bool,
 
     /// Custom backup directory
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     #[arg(
         help = "Use custom directory for backups\nDefault: ~/.sedx/backups/\nUseful when backup partition is full"
     )]
@@ -204,7 +221,7 @@ EXAMPLES:
     /// Manage backups
     #[command(long_about = "Manage SedX backups.
 
-Provides subcommands for listing, restoring, removing, and pruning backups.
+Provides subcommands for listing, restoring, removing, pruning, and scheduling backups.
 
 EXAMPLES:
   sedx backup list                 List all backups
@@ -229,8 +246,9 @@ If there are any errors, they will be displayed and the file will not be updated
 
 CONFIGURATION OPTIONS:
   [backup]
-    max_size_gb = 2              # Max backup size before warning (GB)
-    max_disk_usage_percent = 60   # Max % of free space to use
+    max_size_gb = 2              # Total snapshot size in decimal GB
+    keep_days = 7                 # Maximum snapshot age
+    keep_operations = 50          # Maximum snapshot count
     backup_dir = \"/path\"         # Custom backup directory (optional)
 
   [compatibility]
@@ -240,7 +258,7 @@ CONFIGURATION OPTIONS:
   [processing]
     context_lines = 2             # Context lines to show (max 10)
     max_memory_mb = 100           # Max memory for streaming (MB)
-    streaming = true              # Enable streaming for large files
+    streaming = true              # Request streaming even below the size threshold
     debug = false                 # Enable debug logging
 
 EXAMPLES:
@@ -258,8 +276,8 @@ EXAMPLES:
     },
 }
 
-#[derive(Subcommand)]
-enum BackupAction {
+#[derive(Subcommand, Debug)]
+pub enum BackupAction {
     /// List all backups
     #[command(long_about = "List all backups with details.
 
@@ -324,13 +342,27 @@ EXAMPLES:
         force: bool,
     },
 
+    /// Show storage usage, retention limits, and cleanup scheduling
+    Status,
+    /// Manage scheduled daily backup cleanup
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    #[command(hide = true)]
+    Maintenance {
+        #[arg(long)]
+        state_dir: std::path::PathBuf,
+    },
+
     /// Delete old backups without confirmation
     #[command(long_about = "Delete old backups immediately without confirmation.
 
-You can keep a certain number of recent backups, or backups from recent days.
+Without options this applies the configured age, size, and count limits.
+Explicit options retain their original behavior.
 
 OPTIONS:
-  --keep=N         Keep only N most recent backups (default: 10)
+  --keep=N         Keep only N most recent backups
   --keep-days=N    Keep only backups from last N days
 
 EXAMPLES:
@@ -352,111 +384,114 @@ EXAMPLES:
     },
 }
 
-/// Read sed script from file and extract expressions
-/// Skips empty lines, comments, and shebang lines
-fn read_script_file(path: &str) -> Result<Vec<String>> {
-    use std::fs;
+#[derive(Subcommand, Debug)]
+pub enum ScheduleAction {
+    /// Register or update daily cleanup for this backup directory
+    Enable,
+    /// Remove daily cleanup for this backup directory
+    Disable,
+    /// Show the registration and available scheduler information
+    Status,
+}
 
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read script file: {}", path))?;
+enum ScriptSource {
+    Expression(String),
+    File(String),
+}
 
-    let mut expressions = Vec::new();
+#[derive(Debug)]
+pub(crate) struct BatchScriptReadError;
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        // Skip empty lines
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Skip comments and shebang
-        if trimmed.starts_with('#') {
-            continue;
-        }
-
-        // Add the expression
-        expressions.push(trimmed.to_string());
+impl std::fmt::Display for BatchScriptReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Cannot load batch script")
     }
-
-    Ok(expressions)
 }
 
 pub fn parse_args() -> Result<Args> {
-    let cli = Cli::parse();
+    let mut matches = Cli::command().get_matches();
+    let expression_indices: Vec<_> = matches
+        .indices_of("expressions")
+        .into_iter()
+        .flatten()
+        .collect();
+    let file_indices: Vec<_> = matches
+        .indices_of("script_files")
+        .into_iter()
+        .flatten()
+        .collect();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
 
     match cli.command {
-        Some(Commands::Rollback { id }) => Ok(Args::Rollback { id }),
-        Some(Commands::History) => Ok(Args::History),
-        Some(Commands::Status) => Ok(Args::Status),
+        Some(Commands::Rollback { id }) => Ok(Args::Rollback {
+            id,
+            backup_dir: cli.backup_dir,
+        }),
+        Some(Commands::History) => Ok(Args::History {
+            backup_dir: cli.backup_dir,
+        }),
+        Some(Commands::Status) => Ok(Args::Status {
+            backup_dir: cli.backup_dir,
+        }),
         Some(Commands::Config { show, log_path }) => Ok(Args::Config { show, log_path }),
-        Some(Commands::Backup { action }) => match action {
-            BackupAction::List { verbose } => Ok(Args::BackupList { verbose }),
-            BackupAction::Show { id } => Ok(Args::BackupShow { id }),
-            BackupAction::Restore { id } => Ok(Args::BackupRestore { id }),
-            BackupAction::Remove { id, force } => Ok(Args::BackupRemove { id, force }),
-            BackupAction::Prune {
-                keep,
-                keep_days,
-                force,
-            } => Ok(Args::BackupPrune {
-                keep,
-                keep_days,
-                force,
-            }),
-        },
+        Some(Commands::Backup { action }) => Ok(Args::Backup {
+            action,
+            backup_dir: cli.backup_dir,
+        }),
         None => {
-            // Combine expressions from script file (-f), -e flags, and/or positional argument
-            let (expression, files) = if let Some(script_path) = &cli.script_file {
-                // When using -f flag, positional arguments are files, not expressions
-                // Read expressions from script file
-                let script_exprs = read_script_file(script_path)?;
+            let mut sources: Vec<_> = expression_indices
+                .into_iter()
+                .zip(cli.expressions.into_iter().map(ScriptSource::Expression))
+                .chain(
+                    file_indices
+                        .into_iter()
+                        .zip(cli.script_files.into_iter().map(ScriptSource::File)),
+                )
+                .collect();
+            sources.sort_unstable_by_key(|(index, _)| *index);
 
-                // Combine script file expressions with -e flags
-                let mut all_exprs = script_exprs;
-
-                // Add -e expressions if provided
-                if !cli.expressions.is_empty() {
-                    all_exprs.extend(cli.expressions.clone());
-                }
-
-                // If a positional expression was provided, treat it as a file (not an expression)
-                // This handles: sedx -f script.sed file.txt
-                let mut files = cli.files.clone();
-                if let Some(pos_expr) = &cli.expression {
-                    files.push(pos_expr.clone());
-                }
-
-                if all_exprs.is_empty() {
-                    anyhow::bail!(
-                        "Script file '{}' is empty or contains no valid commands",
-                        script_path
-                    );
-                }
-
-                // Join with semicolons (sed syntax for multiple commands)
-                let expr = all_exprs.join("; ");
-                (expr, files)
-            } else if !cli.expressions.is_empty() {
-                // -e flags were provided, combine them with semicolons
-                let exprs = cli.expressions.clone();
-
-                // Join with semicolons (sed syntax for multiple commands)
-                let expr = exprs.join("; ");
-
-                // If a positional expression was provided, treat it as a file (not an expression)
-                // This handles: sedx -e 's/foo/BAR/' file.txt
-                let mut files = cli.files.clone();
-                if let Some(pos_expr) = &cli.expression {
-                    files.push(pos_expr.clone());
-                }
-
-                (expr, files)
-            } else {
-                // No -e or -f flags, use positional expression
-                let expr = cli.expression
+            let mut script_file_ranges = Vec::new();
+            let mut script_boundaries = Vec::new();
+            let (expression, files) = if sources.is_empty() {
+                let expression = cli.expression
                     .context("Missing sed expression. Usage: sedx 's/old/new/g' file.txt or sedx -f script.sed file.txt")?;
-                (expr, cli.files.clone())
+                (expression, cli.files)
+            } else {
+                let mut expression = String::new();
+                for (index, (_, source)) in sources.into_iter().enumerate() {
+                    if index != 0 {
+                        script_boundaries.push(expression.len());
+                        expression.push('\n');
+                    }
+                    match source {
+                        ScriptSource::Expression(fragment) => expression.push_str(&fragment),
+                        ScriptSource::File(path) => {
+                            let fragment = std::fs::read_to_string(&path)
+                                .with_context(|| format!("Failed to read script file: {path}"));
+                            let fragment = match fragment {
+                                Ok(fragment) => fragment,
+                                Err(error)
+                                    if cli.json
+                                        && cli.jobs.is_some()
+                                        && cli.expression.is_some() =>
+                                {
+                                    return Err(error.context(BatchScriptReadError));
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            let start = expression.len();
+                            expression.push_str(&fragment);
+                            if start != expression.len() {
+                                script_file_ranges.push(start..expression.len());
+                            }
+                        }
+                    }
+                }
+                // With -e or -f, the first positional argument is the first input file.
+                (
+                    expression,
+                    cli.expression.into_iter().chain(cli.files).collect(),
+                )
             };
 
             // Note: Empty files vector means read from stdin (like sed)
@@ -488,20 +523,50 @@ pub fn parse_args() -> Result<Args> {
 
             Ok(Args::Execute {
                 expression,
+                script_file_ranges,
+                script_boundaries,
                 files,
                 dry_run: cli.dry_run,
                 interactive: cli.interactive,
                 context,
                 streaming,
                 no_streaming: cli.no_streaming,
+                jobs: cli.jobs,
                 regex_flavor,
                 no_backup: cli.no_backup,
                 backup_dir: cli.backup_dir,
                 quiet: cli.quiet,
+                list_width: cli
+                    .line_length
+                    .last()
+                    .map_or(crate::parser::DEFAULT_LIST_WIDTH, |value| {
+                        parse_line_length(value)
+                    }),
                 json: cli.json,
             })
         }
     }
+}
+
+// GNU sed parses a signed decimal prefix with strtoimax before using
+// the result as an unsigned width.
+fn parse_line_length(value: &str) -> usize {
+    // C isspace includes vertical tab, which Rust's ASCII predicate omits.
+    let value = value.trim_start_matches(|ch| matches!(ch, ' ' | '\t'..='\r'));
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let tail = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if digits.len() == tail.len() {
+        return 0;
+    }
+    let limit = if value.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    let width = value[..value.len() - tail.len()]
+        .parse::<i64>()
+        .unwrap_or(limit);
+    usize::try_from(width as u64).unwrap_or(usize::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,40 +585,35 @@ pub enum RegexFlavor {
 pub enum Args {
     Execute {
         expression: String,
+        script_file_ranges: Vec<Range<usize>>,
+        script_boundaries: Vec<usize>,
         files: Vec<String>,
         dry_run: bool,
         interactive: bool,
         context: usize,
         streaming: bool,
         no_streaming: bool,
+        jobs: Option<std::num::NonZeroUsize>,
         regex_flavor: RegexFlavor,
         no_backup: bool,
         backup_dir: Option<String>,
         quiet: bool,
+        list_width: usize,
         json: bool,
     },
     Rollback {
         id: Option<String>,
+        backup_dir: Option<String>,
     },
-    History,
-    Status,
-    BackupList {
-        verbose: bool,
+    History {
+        backup_dir: Option<String>,
     },
-    BackupShow {
-        id: String,
+    Status {
+        backup_dir: Option<String>,
     },
-    BackupRestore {
-        id: String,
-    },
-    BackupRemove {
-        id: String,
-        force: bool,
-    },
-    BackupPrune {
-        keep: Option<usize>,
-        keep_days: Option<usize>,
-        force: bool,
+    Backup {
+        action: BackupAction,
+        backup_dir: Option<String>,
     },
     Config {
         show: bool,

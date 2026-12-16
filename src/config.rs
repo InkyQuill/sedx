@@ -36,13 +36,21 @@ impl Default for Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupConfig {
-    /// Maximum backup size in GB before warning
+    /// Maximum total backup size in decimal GB
     #[serde(default = "default_max_size_gb")]
     pub max_size_gb: Option<f64>,
 
     /// Maximum percentage of free space to use
     #[serde(default = "default_max_disk_usage_percent")]
     pub max_disk_usage_percent: Option<f64>,
+
+    /// Maximum age of a snapshot in days.
+    #[serde(default = "default_keep_days")]
+    pub keep_days: u32,
+
+    /// Maximum number of snapshots.
+    #[serde(default = "default_keep_operations")]
+    pub keep_operations: usize,
 
     /// Custom backup directory
     #[serde(default)]
@@ -54,9 +62,25 @@ impl Default for BackupConfig {
         Self {
             max_size_gb: Some(2.0),
             max_disk_usage_percent: Some(60.0),
+            keep_days: default_keep_days(),
+            keep_operations: default_keep_operations(),
             backup_dir: None,
         }
     }
+}
+
+impl BackupConfig {
+    pub fn max_bytes(&self) -> u64 {
+        (self.max_size_gb.unwrap_or(2.0) * 1_000_000_000.0) as u64
+    }
+}
+
+fn default_keep_days() -> u32 {
+    7
+}
+
+fn default_keep_operations() -> usize {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,13 +180,10 @@ fn get_default_config_content() -> &'static str {
 # For more information, run: sedx config --help
 
 [backup]
-# Maximum backup size in GB before warning (default: 2)
-# When a single backup exceeds this size, you'll be warned before creation.
+# Total backup size limit in decimal GB (2 GB = 2,000,000,000 bytes).
 max_size_gb = 2
-
-# Maximum percentage of free space to use for backups (default: 60)
-# SedX will refuse to create backups if more than this % of free space would be used.
-max_disk_usage_percent = 60
+keep_days = 7
+keep_operations = 50
 
 # Custom backup directory (optional)
 # Uncomment to use a custom backup location instead of ~/.sedx/backups/
@@ -185,13 +206,11 @@ show_warnings = true
 # More context makes it easier to understand changes, but uses more memory.
 context_lines = 2
 
-# Maximum memory usage for streaming in MB (default: 100)
-# Files larger than this threshold will use streaming mode (constant memory).
+# Compatible scripts use streaming at or above this file size in MiB (default: 100).
 max_memory_mb = 100
 
-# Enable streaming mode for files >= threshold (default: true)
-# When true, large files are processed with constant memory usage.
-# When false, all files are loaded into memory (faster but uses more RAM).
+# Request streaming below the threshold too (default: true).
+# Branching and file I/O still use the in-memory processor.
 streaming = true
 
 # Enable debug logging (default: false)
@@ -218,29 +237,36 @@ pub fn save_default_config() -> Result<()> {
 /// Load configuration from file, creating default if needed
 ///
 /// If the config file doesn't exist, creates it with defaults and returns them.
-/// If the config file is malformed, recreates it with defaults.
+/// Invalid configuration is reported to prevent silent policy changes.
 pub fn load_config() -> Result<Config> {
-    let config_path = config_file_path()?;
+    load_config_at(&crate::backup_manager::sedx_home()?)
+}
 
-    // Create default config file if it doesn't exist
-    if !config_path.exists() {
-        save_default_config()?;
+pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
+    use crate::path_policy::{create_directory, open_regular_file, validate_file};
+    use std::io::{Read, Write};
+
+    if !state_dir.try_exists()? {
+        create_directory(state_dir)?;
+    }
+    let directory = state_dir.canonicalize()?.join(".sedx");
+    create_directory(&directory)?;
+    let path = directory.join("config.toml");
+
+    if validate_file(&path)?.is_none() {
+        let mut template = tempfile::NamedTempFile::new_in(&directory)?;
+        template.write_all(get_default_config_content().as_bytes())?;
+        if let Err(error) = template.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
     }
 
-    let config_str = fs::read_to_string(&config_path)
-        .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
-
-    // Try to parse the config
-    let config: Config = match toml::from_str(&config_str) {
-        Ok(config) => config,
-        Err(_) => {
-            // Config is malformed, recreate with defaults
-            save_default_config()?;
-            return Ok(Config::default());
-        }
-    };
-
-    Ok(config)
+    let mut content = String::new();
+    open_regular_file(&path)?.read_to_string(&mut content)?;
+    toml::from_str(&content)
+        .with_context(|| format!("Cannot read configuration {}", path.display()))
 }
 
 /// Ensure all config fields exist in the file
@@ -285,9 +311,12 @@ pub fn save_config(config: &Config) -> Result<()> {
 pub fn validate_config(config: &Config) -> Result<()> {
     // Validate backup settings
     if let Some(max_gb) = config.backup.max_size_gb
-        && max_gb < 0.0
+        && (!max_gb.is_finite() || max_gb < 0.0 || max_gb * 1_000_000_000.0 >= u64::MAX as f64)
     {
-        anyhow::bail!("Invalid max_size_gb: {} (must be positive)", max_gb);
+        anyhow::bail!(
+            "Invalid max_size_gb: {} (must be finite, nonnegative and fit in a byte count)",
+            max_gb
+        );
     }
 
     if let Some(max_percent) = config.backup.max_disk_usage_percent
@@ -509,6 +538,7 @@ mod tests {
                 max_size_gb: None,
                 max_disk_usage_percent: None,
                 backup_dir: None,
+                ..BackupConfig::default()
             },
             compatibility: CompatibilityConfig {
                 mode: None,
@@ -573,6 +603,7 @@ mod tests {
                 max_size_gb: Some(5.5),
                 max_disk_usage_percent: Some(80.0),
                 backup_dir: Some("/custom/path".to_string()),
+                ..BackupConfig::default()
             },
             compatibility: CompatibilityConfig {
                 mode: Some("ere".to_string()),
@@ -818,6 +849,7 @@ mod tests {
             max_size_gb: Some(5.0),
             max_disk_usage_percent: Some(80.0),
             backup_dir: Some("/mnt/backups".to_string()),
+            ..BackupConfig::default()
         };
         assert_eq!(config.max_size_gb, Some(5.0));
         assert_eq!(config.max_disk_usage_percent, Some(80.0));
@@ -1013,6 +1045,7 @@ mod tests {
                 max_size_gb: None,
                 max_disk_usage_percent: None,
                 backup_dir: None,
+                ..BackupConfig::default()
             },
             compatibility: CompatibilityConfig {
                 mode: None,

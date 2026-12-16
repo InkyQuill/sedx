@@ -68,6 +68,264 @@ fn rollback_restores_exact_original_bytes() {
 }
 
 #[test]
+fn script_outputs_protect_inputs_during_preview_and_backup() {
+    let original = "1\n2\n3\n";
+    let later_text = "4\n5\n";
+    let edited = "X\n2\n3\n";
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for destination in ["input", "./input", "later", "alias"] {
+                for (selection, write) in [("6", "w"), ("6,7", "W")] {
+                    let home = TempDir::new().unwrap();
+                    let dir = home.path();
+                    let input = write_file(dir, "input", original);
+                    let later = write_file(dir, "later", later_text);
+                    let alias = dir.join("alias");
+                    std::fs::hard_link(&input, &alias).unwrap();
+                    let unused = format!("{selection}{write} {destination}");
+                    let selected = format!("1{{{write} {destination}\n}}");
+                    let command = |script: &str| {
+                        let mut cmd = sedx_isolated(dir);
+                        cmd.current_dir(dir)
+                            .args([mode, dialect, "--json", "-e", script]);
+                        cmd
+                    };
+                    let mut files = vec!["input"];
+                    if destination == "later" {
+                        files.push("later");
+                    }
+                    let pristine = || {
+                        assert_eq!(read_file(&input), original);
+                        assert_eq!(read_file(&alias), original);
+                        assert_eq!(read_file(&later), later_text);
+                    };
+                    command(&selected)
+                        .arg("--dry-run")
+                        .args(&files)
+                        .assert()
+                        .success();
+                    pristine();
+                    command(&selected)
+                        .args(["-e", "s/1/X/"])
+                        .args(&files)
+                        .assert()
+                        .failure()
+                        .stderr(predicate::str::contains(
+                            "Script output refers to an input file",
+                        ));
+                    pristine();
+
+                    let unchanged = command(&unused).args(&files).assert().success();
+                    let report: Value =
+                        serde_json::from_slice(&unchanged.get_output().stdout).unwrap();
+                    for file in report["files"].as_array().unwrap() {
+                        assert_eq!(file["changes"], serde_json::json!([]));
+                        assert_eq!(file["is_streaming"], false);
+                    }
+                    pristine();
+                    command(&unused)
+                        .args(["--interactive", "-e", "s/1/X/"])
+                        .args(&files)
+                        .write_stdin("n\n")
+                        .assert()
+                        .success()
+                        .stderr(predicate::str::contains("Operation cancelled"));
+                    pristine();
+                    assert!(!backups_dir(dir).exists());
+
+                    let applied = command(&unused)
+                        .args(["--interactive", "-e", "s/1/X/"])
+                        .args(&files)
+                        .write_stdin("y\n")
+                        .assert()
+                        .success();
+                    let report: Value =
+                        serde_json::from_slice(&applied.get_output().stdout).unwrap();
+                    assert_eq!(report["files"][0]["changes"][0]["line_number"], 1);
+                    assert_eq!(read_file(&input), edited);
+                    assert_eq!(read_file(&alias), edited);
+                    assert_eq!(read_file(&later), later_text);
+                    sedx_isolated(dir)
+                        .args(["rollback", &newest_backup_id(dir)])
+                        .assert()
+                        .success();
+                    assert_eq!(read_file(&input), original);
+                    assert_eq!(read_file(&later), later_text);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn script_outputs_do_not_create_missing_positional_inputs() {
+    let original = "1\n2\n3\n";
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for write in ["w", "W"] {
+                let home = TempDir::new().unwrap();
+                let dir = home.path();
+                let input = write_file(dir, "input", original);
+                let later = dir.join("later");
+                std::fs::create_dir(dir.join("sub")).unwrap();
+                for destination in ["later", "./later", "sub/../later", later.to_str().unwrap()] {
+                    let command = |address: &str| {
+                        let script = format!("{address}{write} {destination}");
+                        let mut cmd = sedx_isolated(dir);
+                        cmd.current_dir(dir)
+                            .args([mode, dialect, "--json", "-e", &script, "-e", "s/1/X/"]);
+                        cmd
+                    };
+                    let pristine = || {
+                        assert_eq!(read_file(&input), original);
+                        assert!(!later.exists(), "{destination}");
+                        assert!(!backups_dir(dir).exists());
+                    };
+                    let selected = command("1")
+                        .args(["--interactive", "input", "later"])
+                        .write_stdin("n\n")
+                        .assert()
+                        .failure()
+                        .stderr(predicate::str::contains(
+                            "Script output refers to an input file",
+                        ));
+                    let report: Value =
+                        serde_json::from_slice(&selected.get_output().stdout).unwrap();
+                    assert_eq!(report["files"], serde_json::json!([]));
+                    pristine();
+
+                    let cancelled = command("4,5")
+                        .args(["--interactive", "input", "later"])
+                        .write_stdin("n\n")
+                        .assert()
+                        .code(2)
+                        .stderr(predicate::str::contains("File not found: 'later'"))
+                        .stderr(predicate::str::contains("Operation cancelled"));
+                    let report: Value =
+                        serde_json::from_slice(&cancelled.get_output().stdout).unwrap();
+                    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+                    assert_eq!(report["files"][0]["changes"][0]["line_number"], 1);
+                    pristine();
+
+                    command("1")
+                        .args(["--dry-run", "input", "later"])
+                        .assert()
+                        .code(2)
+                        .stderr(predicate::str::contains("File not found: 'later'"));
+                    pristine();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rollback_ignores_abandoned_staging_directory() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "a", "foo\r\n");
+    sedx_isolated(home.path())
+        .arg("s/foo/bar/")
+        .arg(&file)
+        .assert()
+        .success();
+
+    let staging = backups_dir(home.path()).join(".backup-abandoned");
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::write(staging.join("operation.json"), b"{").unwrap();
+
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), b"foo\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_or_interrupted_backup_leaves_previous_operation_available() {
+    use std::fs;
+    use std::io;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    for interrupt in [false, true] {
+        // Keep the absolute paths short enough for the gzip binding to fit
+        // below the limit, so the failure occurs during the metadata write.
+        let home = tempfile::Builder::new()
+            .prefix("sx-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let first = write_file(home.path(), "a", "foo\r\n");
+        let second = write_file(home.path(), "b", "foo\n");
+        sedx_isolated(home.path())
+            .arg("s/foo/bar/")
+            .arg(&first)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+
+        let mut edit = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        edit.env("SEDX_HOME", home.path())
+            .arg("s/foo/bar/")
+            .arg(&second);
+        // SAFETY: The child hook only invokes async-signal-safe operations.
+        unsafe {
+            edit.pre_exec(move || {
+                let disposition = if interrupt {
+                    libc::SIG_DFL
+                } else {
+                    libc::SIG_IGN
+                };
+                let limit = libc::rlimit {
+                    rlim_cur: 200,
+                    rlim_max: 200,
+                };
+                if libc::signal(libc::SIGXFSZ, disposition) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = edit.output().unwrap();
+        if interrupt {
+            assert_eq!(output.status.signal(), Some(libc::SIGXFSZ));
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("Failed to serialize metadata"),
+                "{output:?}"
+            );
+        }
+        let entries: Vec<_> = fs::read_dir(backups_dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != ".lock")
+            .collect();
+        if interrupt {
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().any(|name| name.starts_with(".backup-")));
+            assert!(entries.contains(&id));
+        } else {
+            assert_eq!(entries.as_slice(), std::slice::from_ref(&id));
+        }
+        sedx_isolated(home.path())
+            .args(["backup", "list"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&id));
+        assert_eq!(fs::read(&first).unwrap(), b"bar\r\n");
+        sedx_isolated(home.path())
+            .arg("rollback")
+            .assert()
+            .success();
+        assert_eq!(fs::read(first).unwrap(), b"foo\r\n");
+        assert_eq!(fs::read(second).unwrap(), b"foo\n");
+    }
+}
+
+#[test]
 fn history_lists_recent_backups() {
     let home = TempDir::new().unwrap();
     let file = write_file(home.path(), "in.txt", "aaa\n");
@@ -141,7 +399,6 @@ fn backup_prune_keeps_newest_backup_with_or_without_force() {
             .assert()
             .success();
         let old_id = newest_backup_id(home.path());
-        age_backup(home.path(), &old_id);
 
         sedx_isolated(home.path())
             .args(["s/bar/baz/", file_arg])
@@ -152,7 +409,7 @@ fn backup_prune_keeps_newest_backup_with_or_without_force() {
             .read_dir()
             .unwrap()
             .map(|entry| entry.unwrap())
-            .find(|entry| entry.file_name() != old_id.as_str())
+            .find(|entry| entry.path().is_dir() && entry.file_name() != old_id.as_str())
             .unwrap()
             .path();
 
@@ -278,7 +535,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
         let mut metadata: Value = serde_json::from_str(fixture).unwrap();
         metadata["id"] = Value::from(id);
         metadata["timestamp"] = Value::from(timestamp);
-        metadata["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+        metadata["files"][0]["original_path"] =
+            serde_json::to_value(file.canonicalize().unwrap()).unwrap();
         metadata["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
         std::fs::write(dir.join("operation.json"), metadata.to_string()).unwrap();
     }
@@ -323,7 +581,8 @@ fn legacy_backup_works_alongside_new_backup() {
         include_bytes!("fixtures/backup-v1.2.0/input.txt.gz"),
     )
     .unwrap();
-    legacy["files"][0]["original_path"] = serde_json::to_value(&file).unwrap();
+    legacy["files"][0]["original_path"] =
+        serde_json::to_value(file.canonicalize().unwrap()).unwrap();
     legacy["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
     std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
 
@@ -334,7 +593,7 @@ fn legacy_backup_works_alongside_new_backup() {
     let new_dir = std::fs::read_dir(backups_dir(home.path()))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| *path != legacy_dir)
+        .find(|path| *path != legacy_dir && path.is_dir())
         .unwrap();
     let new_id = new_dir.file_name().unwrap().to_str().unwrap();
     let new_path = new_dir.join("operation.json");
@@ -387,4 +646,905 @@ fn legacy_backup_works_alongside_new_backup() {
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
+}
+
+#[test]
+fn same_basename_backups_restore_exact_bytes_from_a_different_directory() {
+    for relative in [false, true] {
+        let home = TempDir::new().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let originals = [b"one foo\r\n\r\n".as_slice(), b"two foo".as_slice()];
+        let paths = [root.join("a/t"), root.join("b/t")];
+        for (path, original) in paths.iter().zip(originals) {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(path, original).unwrap();
+        }
+        let mut edit = sedx_isolated(&root);
+        edit.current_dir(&root).arg("s/foo/bar/");
+        if relative {
+            edit.args(["a/t", "b/t"]);
+        } else {
+            edit.args(&paths);
+        }
+        edit.assert().success();
+
+        let id = newest_backup_id(&root);
+        let archive = backups_dir(&root).join(&id);
+        let metadata: Value =
+            serde_json::from_slice(&std::fs::read(archive.join("operation.json")).unwrap())
+                .unwrap();
+        let entries = metadata["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = entries[0]["backup_path"].as_str().unwrap();
+        let second = entries[1]["backup_path"].as_str().unwrap();
+        assert_ne!(first, second);
+        assert!(archive.join(first).is_file() && archive.join(second).is_file());
+
+        // Recreate a removed destination from the same archive.
+        std::fs::remove_file(&paths[1]).unwrap();
+        sedx_isolated(&root)
+            .current_dir(root.join("a"))
+            .args(["rollback", &id])
+            .assert()
+            .success();
+        for (path, original) in paths.iter().zip(originals) {
+            assert_eq!(std::fs::read(path).unwrap(), original);
+        }
+        assert!(!archive.exists());
+    }
+}
+
+#[test]
+fn restores_a_real_pre_port_main_archive() {
+    restore_pre_port_main_archive(false);
+}
+
+#[test]
+fn restores_a_pre_port_main_archive_with_repeated_input() {
+    restore_pre_port_main_archive(true);
+}
+
+fn restore_pre_port_main_archive(repeated_input: bool) {
+    let home = TempDir::new().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let mut metadata: Value =
+        serde_json::from_str(include_str!("fixtures/backup-pre-port/operation.json")).unwrap();
+    let id = metadata["id"].as_str().unwrap().to_owned();
+    let archive = backups_dir(&root).join(&id);
+    std::fs::create_dir_all(&archive).unwrap();
+
+    let fixtures: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "alpha.txt",
+            include_bytes!("fixtures/backup-pre-port/alpha.txt.gz"),
+            b"one foo\r\n",
+        ),
+        (
+            "beta.txt",
+            include_bytes!("fixtures/backup-pre-port/beta.txt.gz"),
+            b"two foo",
+        ),
+    ];
+    for (entry, (name, gzip, _)) in metadata["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(fixtures)
+    {
+        let destination = write_file(&root, name, "changed");
+        let source = archive.join(format!("{name}.gz"));
+        std::fs::write(&source, gzip).unwrap();
+        entry["original_path"] = serde_json::to_value(destination).unwrap();
+        entry["backup_path"] = serde_json::to_value(source).unwrap();
+    }
+    if repeated_input {
+        // Pre-port main recorded identical entries for a file passed as t and ./t.
+        let files = metadata["files"].as_array_mut().unwrap();
+        files.insert(1, files[0].clone());
+    }
+    std::fs::write(
+        archive.join("operation.json"),
+        serde_json::to_vec(&metadata).unwrap(),
+    )
+    .unwrap();
+    sedx_isolated(&root)
+        .args(["backup", "restore", &id])
+        .assert()
+        .success();
+    for (name, _, original) in fixtures {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), original);
+    }
+    assert!(!archive.exists());
+}
+
+fn retention_config(home: &std::path::Path, policy: &str) {
+    std::fs::create_dir_all(home.join(".sedx")).unwrap();
+    std::fs::write(
+        home.join(".sedx/config.toml"),
+        format!("[backup]\n{policy}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn shared_policy_expires_the_last_snapshot_in_a_custom_store() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input", "before\r\n");
+    let store = home.path().join("custom backups");
+    retention_config(home.path(), "keep_days = 7\nkeep_operations = 1");
+    let edit = || {
+        sedx_isolated(home.path())
+            .args(["--backup-dir", store.to_str().unwrap(), "s/^/X/"])
+            .arg(&file)
+            .assert()
+            .success();
+    };
+    edit();
+    let ids = || {
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&store).unwrap().map(Result::unwrap) {
+            if entry.path().is_dir() {
+                ids.push(entry.path());
+            }
+        }
+        ids
+    };
+    let first = ids().pop().unwrap();
+    edit();
+    assert!(!first.exists());
+    let latest = ids().pop().unwrap();
+    let metadata_path = latest.join("operation.json");
+    let mut metadata: Value = serde_json::from_str(&read_file(&metadata_path)).unwrap();
+    let payload = latest.join(metadata["files"][0]["backup_path"].as_str().unwrap());
+    assert_eq!(
+        zstd::stream::decode_all(&*std::fs::read(payload).unwrap()).unwrap(),
+        b"Xbefore\r\n"
+    );
+    metadata["timestamp"] = Value::String("2000-01-01T00:00:00Z".into());
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    sedx_isolated(home.path())
+        .args(["backup", "prune", "--backup-dir"])
+        .arg(&store)
+        .assert()
+        .success()
+        .stdout("Pruned 1 backups.\n");
+    assert!(ids().is_empty());
+    assert_eq!(std::fs::read(file).unwrap(), b"XXbefore\r\n");
+}
+
+#[test]
+fn oversized_snapshot_preserves_source_and_prior_history() {
+    let home = TempDir::new().unwrap();
+    let file = write_file(home.path(), "input", "before\n");
+    sedx_isolated(home.path())
+        .arg("s/^/X/")
+        .arg(&file)
+        .assert()
+        .success();
+    let earlier = newest_backup_id(home.path());
+    let earlier_path = backups_dir(home.path()).join(&earlier);
+    let meta = std::fs::read(earlier_path.join("operation.json")).unwrap();
+
+    retention_config(home.path(), "max_size_gb = 0.000000001");
+    sedx_isolated(home.path())
+        .arg("s/^/X/")
+        .arg(&file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--no-backup --force"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"Xbefore\n");
+    assert_eq!(
+        std::fs::read(earlier_path.join("operation.json")).unwrap(),
+        meta
+    );
+    assert_eq!(newest_backup_id(home.path()), earlier);
+    sedx_isolated(home.path())
+        .args(["--no-backup", "--force", "s/^/X/"])
+        .arg(&file)
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(file).unwrap(), b"XXbefore\n");
+}
+
+fn restore_file_state(path: &std::path::Path, contents: &[u8]) -> Value {
+    let permissions = std::fs::metadata(path).unwrap().permissions();
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let permissions = u32::from(permissions.readonly());
+    serde_json::json!({"blake3": blake3::hash(contents).to_hex().to_string(), "permissions": permissions})
+}
+
+#[test]
+fn interrupted_restore_validates_all_destinations_before_resuming() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for action in ["rollback", "restore", "prune", "maintenance"] {
+            for damage in ["none", "first", "second", "payload", "stage"] {
+                let home = TempDir::new().unwrap();
+                let root = home.path().canonicalize().unwrap();
+                let store = backups_dir(&root);
+                let before = [b"baz\r\n".as_slice(), b"baz without newline"];
+                let after = [b"bar\r\n".as_slice(), b"bar without newline"];
+                let paths = [
+                    write_file(&root, "a", "foo\r\n"),
+                    write_file(&root, "b", "foo without newline"),
+                ];
+
+                for expression in ["s/foo/bar/", "s/bar/baz/"] {
+                    sedx_isolated(&root)
+                        .args([mode, "-B", expression])
+                        .args(&paths)
+                        .assert()
+                        .success();
+                }
+                let latest = newest_backup_id(&root);
+                let earlier = std::fs::read_dir(&store)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| {
+                        entry.file_type().unwrap().is_dir() && entry.file_name() != latest.as_str()
+                    })
+                    .unwrap()
+                    .path();
+                let token = "baca0b24-d45f-4343-8db5-330817071bf7";
+                let targets: Vec<_> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        serde_json::json!({
+                            "destination": path,
+                            "before": restore_file_state(path, before[index]),
+                            "after": restore_file_state(path, after[index])
+                        })
+                    })
+                    .collect();
+                // Simulate the first atomic replacement having consumed its stage.
+                std::fs::write(&paths[0], after[0]).unwrap();
+                let stage = root.join(format!(".sedx-restore-{token}-1"));
+                std::fs::write(&stage, after[1]).unwrap();
+                std::fs::set_permissions(
+                    &stage,
+                    std::fs::metadata(&paths[1]).unwrap().permissions(),
+                )
+                .unwrap();
+                for (file, payload) in [
+                    (
+                        ".restore",
+                        serde_json::json!({"id": latest, "token": token}),
+                    ),
+                    (
+                        ".restore-ready",
+                        serde_json::json!({"token": token, "targets": targets}),
+                    ),
+                ] {
+                    std::fs::write(store.join(file), payload.to_string()).unwrap();
+                }
+
+                let mut expected = [after[0], before[1]];
+                if let Some(index) = ["first", "second"].iter().position(|case| *case == damage) {
+                    // Same length, so checking existence or size alone cannot detect it.
+                    expected[index] = if index == 0 {
+                        b"new\r\n"
+                    } else {
+                        b"new without newline"
+                    };
+                    std::fs::write(&paths[index], expected[index]).unwrap();
+                }
+                if damage == "payload" {
+                    std::fs::write(store.join(&latest).join("payloads/file-1.zst"), "damaged")
+                        .unwrap();
+                }
+                if damage == "stage" {
+                    std::fs::write(&stage, "damaged").unwrap();
+                }
+                let mut command = sedx_isolated(&root);
+                match action {
+                    "rollback" => command.arg("rollback"),
+                    "restore" => command.args(["backup", "restore", &latest]),
+                    "prune" => command.args(["backup", "prune", "--keep=0", "--force"]),
+                    _ => command
+                        .args(["backup", "maintenance", "--backup-dir"])
+                        .arg(&store)
+                        .arg("--state-dir")
+                        .arg(&root),
+                };
+                if damage != "none" {
+                    let diagnostic = match damage {
+                        "payload" => "Cannot resume restore",
+                        "stage" => "Prepared restore file changed",
+                        _ => "Rollback conflict",
+                    };
+                    command
+                        .assert()
+                        .code(1)
+                        .stderr(predicate::str::contains(diagnostic));
+                    assert!(stage.exists());
+                    assert!(earlier.exists());
+                    assert!(store.join(&latest).exists());
+                    assert!(store.join(".restore-ready").exists());
+                } else {
+                    command.assert().success();
+                    expected = after;
+                    assert!(!stage.exists());
+                    assert!(!store.join(&latest).exists());
+                    assert!(!store.join(".restore").exists());
+                    assert!(!store.join(".restore-ready").exists());
+                    if action != "prune" {
+                        assert!(earlier.exists());
+                    }
+                }
+                for (path, contents) in paths.iter().zip(expected) {
+                    assert_eq!(std::fs::read(path).unwrap(), contents);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let original = ["foo A\n", "foo B\n"];
+    for mode in ["--streaming", "--no-streaming"] {
+        for format in ["zstd", "gzip", "raw"] {
+            for entry in ["rollback", "restore", "prune", "maintenance"] {
+                for permissions in [0o600, 0o400, 0o200, 0o000] {
+                    for scenario in [
+                        "fresh",
+                        "fresh-independent",
+                        "resume",
+                        "write",
+                        "unlink",
+                        "legacy",
+                    ] {
+                        let fresh = scenario.starts_with("fresh");
+                        if fresh && !matches!(entry, "rollback" | "restore") {
+                            continue;
+                        }
+                        let home = TempDir::new().unwrap();
+                        let root = home.path().canonicalize().unwrap();
+                        let paths = [
+                            write_file(&root, "a", original[0]),
+                            write_file(&root, "b", original[1]),
+                        ];
+                        sedx_isolated(&root)
+                            .args([mode, "-B", "s/foo/bar/"])
+                            .args(&paths)
+                            .assert()
+                            .success();
+                        let store = backups_dir(&root);
+                        let id = newest_backup_id(&root);
+                        let archive = store.join(&id);
+                        if format != "zstd" {
+                            fs::remove_dir_all(archive.join("payloads")).unwrap();
+                            let mut files = Vec::new();
+                            for (index, path) in paths.iter().enumerate() {
+                                let basename = path.file_name().unwrap().to_str().unwrap();
+                                let name = match format {
+                                    "gzip" => format!("{basename}.gz"),
+                                    _ => basename.to_owned(),
+                                };
+                                let payload = archive.join(&name);
+                                if format == "gzip" {
+                                    let mut encoder = flate2::write::GzEncoder::new(
+                                        fs::File::create(payload).unwrap(),
+                                        flate2::Compression::default(),
+                                    );
+                                    encoder.write_all(original[index].as_bytes()).unwrap();
+                                    encoder.finish().unwrap();
+                                } else {
+                                    fs::write(payload, original[index]).unwrap();
+                                }
+                                files.push(serde_json::json!({
+                                    "original_path": path, "backup_path": name
+                                }));
+                            }
+                            fs::write(
+                                archive.join("operation.json"),
+                                serde_json::json!({
+                                    "id": id, "timestamp": Timestamp::now(),
+                                    "expression": "", "files": files
+                                })
+                                .to_string(),
+                            )
+                            .unwrap();
+                        }
+                        if scenario != "fresh-independent" {
+                            fs::remove_file(&paths[1]).unwrap();
+                            fs::hard_link(&paths[0], &paths[1]).unwrap();
+                        }
+                        let extra = root.join("extra");
+                        fs::hard_link(&paths[0], &extra).unwrap();
+                        let set_mode = |path: &std::path::Path, permissions| {
+                            fs::set_permissions(path, fs::Permissions::from_mode(permissions))
+                                .unwrap();
+                        };
+                        for path in &paths {
+                            set_mode(path, 0o600);
+                        }
+                        let writer = fs::OpenOptions::new().write(true).open(&extra).unwrap();
+                        let modified = writer.metadata().unwrap().modified().unwrap();
+                        if permissions != 0o600 {
+                            set_mode(&paths[1], permissions);
+                            // An elevated test process may have access regardless of mode.
+                            if fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&paths[1])
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                            if !fresh {
+                                set_mode(&paths[1], 0o600);
+                            }
+                        }
+                        let mut expected = original;
+                        if !fresh {
+                            // Capture the same metadata as a ready journal and consume
+                            // its first stage with the real atomic replacement.
+                            let state = |path: &std::path::Path, contents: &str| {
+                                let m = fs::metadata(path).unwrap();
+                                let mut state = restore_file_state(path, contents.as_bytes());
+                                if scenario == "legacy" && path == paths[1] {
+                                    state["blake3"] = Value::Null;
+                                }
+                                state["identity"] = serde_json::json!({
+                                    "device": m.dev(), "inode": m.ino(), "size": m.len(),
+                                    "modified": [m.mtime(), m.mtime_nsec()],
+                                    "changed": [m.ctime(), m.ctime_nsec()], "links": m.nlink()
+                                });
+                                state
+                            };
+                            let token = "baca0b24-d45f-4343-8db5-330817071bf7";
+                            let stages =
+                                [0, 1].map(|i| root.join(format!(".sedx-restore-{token}-{i}")));
+                            let targets: Vec<_> = (0..2)
+                                .map(|i| {
+                                    fs::write(&stages[i], original[i]).unwrap();
+                                    set_mode(&stages[i], 0o600);
+                                    let mut after = state(&stages[i], original[i]);
+                                    after["blake3"] = blake3::hash(original[i].as_bytes())
+                                        .to_hex()
+                                        .to_string()
+                                        .into();
+                                    serde_json::json!({
+                                        "destination": paths[i],
+                                        "before": state(&paths[i], "bar A\n"),
+                                        "after": after,
+                                    })
+                                })
+                                .collect();
+                            for (name, data) in [
+                                (".restore", serde_json::json!({"id": id, "token": token})),
+                                (
+                                    ".restore-ready",
+                                    serde_json::json!({"token": token, "targets": targets}),
+                                ),
+                            ] {
+                                fs::write(store.join(name), data.to_string()).unwrap();
+                            }
+                            fs::rename(&stages[0], &paths[0]).unwrap();
+                            if permissions != 0o600 {
+                                set_mode(&paths[1], permissions);
+                            }
+                            if scenario == "write" {
+                                assert_eq!(writer.write_at(b"new A\n", 0).unwrap(), 6);
+                                writer.set_modified(modified).unwrap();
+                                assert_eq!(
+                                    writer.metadata().unwrap().modified().unwrap(),
+                                    modified
+                                );
+                                expected[1] = "new A\n";
+                            } else if scenario == "legacy" {
+                                expected[1] = "bar A\n";
+                            } else if scenario == "unlink" {
+                                fs::remove_file(&extra).unwrap();
+                                expected[1] = "bar A\n";
+                            }
+                        }
+                        let mut command = sedx_isolated(&root);
+                        match entry {
+                            "rollback" => {
+                                command.arg("rollback");
+                            }
+                            "restore" => {
+                                command.args(["backup", "restore", &id]);
+                            }
+                            "prune" => {
+                                command.args(["backup", "prune"]);
+                            }
+                            "maintenance" => {
+                                command
+                                    .args(["backup", "maintenance", "--backup-dir"])
+                                    .arg(&store)
+                                    .arg("--state-dir")
+                                    .arg(&root);
+                            }
+                            _ => unreachable!(),
+                        }
+                        if permissions != 0o600 {
+                            command
+                                .assert()
+                                .code(1)
+                                .stderr(predicate::str::contains("Permission denied"));
+                            assert!(archive.exists());
+                            assert_eq!(store.join(".restore-ready").exists(), !fresh);
+                            if fresh || scenario == "resume" {
+                                expected[1] = if scenario == "fresh-independent" {
+                                    "bar B\n"
+                                } else {
+                                    "bar A\n"
+                                };
+                            }
+                            if fresh {
+                                expected[0] = "bar A\n";
+                            }
+                        } else if matches!(scenario, "write" | "unlink" | "legacy") {
+                            command
+                                .assert()
+                                .code(1)
+                                .stderr(predicate::str::contains("Rollback conflict"));
+                            assert!(archive.exists() && store.join(".restore-ready").exists());
+                        } else {
+                            command.assert().success();
+                            assert!(!archive.exists() && !store.join(".restore").exists());
+                            sedx_isolated(&root)
+                                .args(["backup", "prune"])
+                                .assert()
+                                .success();
+                            sedx_isolated(&root)
+                                .args(["backup", "maintenance", "--backup-dir"])
+                                .arg(&store)
+                                .arg("--state-dir")
+                                .arg(&root)
+                                .assert()
+                                .success();
+                            let next = write_file(&root, "next", "foo\n");
+                            sedx_isolated(&root)
+                                .args([mode, "-B", "s/foo/bar/"])
+                                .arg(next)
+                                .assert()
+                                .success();
+                        }
+                        for (index, path) in paths.iter().enumerate() {
+                            let permissions =
+                                if index == 0 && (!fresh || scenario == "fresh-independent") {
+                                    0o600
+                                } else {
+                                    permissions
+                                };
+                            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, permissions);
+                        }
+                        for (path, expected) in paths.iter().zip(expected) {
+                            set_mode(path, 0o600);
+                            assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_keeps_staged_and_recreated_files_private() {
+    use std::io::Write;
+    use std::os::unix::{
+        fs::PermissionsExt,
+        process::{CommandExt, ExitStatusExt},
+    };
+    use std::process::Command;
+
+    let original = "foo\n".to_owned() + &"private line\n".repeat(128);
+    for mode in ["--streaming", "--no-streaming"] {
+        for format in ["zstd", "gzip", "raw"] {
+            for entry in ["rollback", "restore"] {
+                for permissions in [Some(0o640), None] {
+                    let home = TempDir::new().unwrap();
+                    let root = home.path().canonicalize().unwrap();
+                    let file = write_file(&root, "input", &original);
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
+                        .unwrap();
+                    sedx_isolated(&root)
+                        .args([mode, "-B", "s/foo/bar/"])
+                        .arg(&file)
+                        .assert()
+                        .success();
+                    let store = backups_dir(&root);
+                    let id = newest_backup_id(&root);
+                    let archive = store.join(&id);
+                    if format != "zstd" {
+                        std::fs::remove_dir_all(archive.join("payloads")).unwrap();
+                        let name = if format == "gzip" {
+                            "input.gz"
+                        } else {
+                            "input"
+                        };
+                        if format == "gzip" {
+                            let mut encoder = flate2::write::GzEncoder::new(
+                                std::fs::File::create(archive.join(name)).unwrap(),
+                                flate2::Compression::default(),
+                            );
+                            encoder.write_all(original.as_bytes()).unwrap();
+                            encoder.finish().unwrap();
+                        } else {
+                            std::fs::write(archive.join(name), &original).unwrap();
+                        }
+                        std::fs::write(
+                            archive.join("operation.json"),
+                            serde_json::json!({
+                                "id": id, "timestamp": Timestamp::now(), "expression": "",
+                                "files": [{"original_path": file, "backup_path": name}]
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                    }
+                    if let Some(permissions) = permissions {
+                        std::fs::set_permissions(
+                            &file,
+                            std::fs::Permissions::from_mode(permissions),
+                        )
+                        .unwrap();
+                    } else {
+                        std::fs::remove_file(&file).unwrap();
+                    }
+
+                    let restore = |interrupt| {
+                        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                        command.env("SEDX_HOME", &root);
+                        if entry == "rollback" {
+                            command.arg("rollback");
+                        } else {
+                            command.args(["backup", "restore", &id]);
+                        }
+                        // SAFETY: the child performs only async-signal-safe libc calls before exec.
+                        unsafe {
+                            command.pre_exec(move || {
+                                libc::umask(0o022);
+                                if interrupt {
+                                    libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                                    let limit = libc::rlimit {
+                                        rlim_cur: 512,
+                                        rlim_max: 512,
+                                    };
+                                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                                        return Err(std::io::Error::last_os_error());
+                                    }
+                                }
+                                Ok(())
+                            });
+                        }
+                        command.output().unwrap()
+                    };
+                    assert_eq!(restore(true).status.signal(), Some(libc::SIGXFSZ));
+                    let stage = std::fs::read_dir(&root)
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .find(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with(".sedx-restore-")
+                        })
+                        .unwrap()
+                        .path();
+                    assert_eq!(std::fs::read(&stage).unwrap(), original.as_bytes()[..512]);
+                    assert_eq!(
+                        std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777,
+                        0o600
+                    );
+                    assert!(archive.exists());
+                    if let Some(permissions) = permissions {
+                        assert_eq!(
+                            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                            permissions
+                        );
+                        if permissions & 0o400 != 0 {
+                            assert!(read_file(&file).starts_with("bar\n"));
+                        }
+                    } else {
+                        assert!(!file.exists());
+                    }
+                    let output = restore(false);
+                    assert!(output.status.success(), "{output:?}");
+                    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, permissions.unwrap_or(0o600));
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
+                    assert!(!stage.exists());
+                    assert!(!archive.exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn external_store_lock_serializes_create_prune_and_restore() {
+    use fs2::FileExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    for action in ["create", "prune", "restore"] {
+        let home = TempDir::new().unwrap();
+        let file = write_file(home.path(), "input", "foo\n");
+        sedx_isolated(home.path())
+            .arg("s/foo/bar/")
+            .arg(&file)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(backups_dir(home.path()).join(".lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        command
+            .env("SEDX_HOME", home.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match action {
+            "create" => command.arg("s/bar/baz/").arg(&file),
+            "prune" => command.args(["backup", "prune", "--keep=0"]),
+            _ => command.args(["backup", "restore", &id]),
+        };
+        let mut child = command.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let blocked = child.try_wait().unwrap().is_none();
+        let kept = backups_dir(home.path()).join(&id).is_dir();
+        let bytes = std::fs::read(&file).unwrap();
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{action} did not finish after releasing the lock");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(blocked && kept && status.success(), "{action}");
+        assert_eq!(bytes, b"bar\n");
+        match action {
+            "create" => assert_eq!(std::fs::read(file).unwrap(), b"baz\n"),
+            "prune" => assert!(!backups_dir(home.path()).join(&id).exists()),
+            _ => assert_eq!(std::fs::read(file).unwrap(), b"foo\n"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_journal_writes_are_cleaned_without_losing_the_snapshot() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for entry in ["rollback", "restore"] {
+            for cleanup in ["prune", "maintenance", "retry"] {
+                for (limit, initial_journal_written) in [(16, false), (256, true)] {
+                    let home = TempDir::new().unwrap();
+                    let root = home.path().canonicalize().unwrap();
+                    let paths = [
+                        write_file(&root, "a", "foo A\n"),
+                        write_file(&root, "b", "foo B\n"),
+                    ];
+                    sedx_isolated(&root)
+                        .args([mode, "-B", "s/foo/bar/"])
+                        .args(&paths)
+                        .assert()
+                        .success();
+                    let store = backups_dir(&root);
+                    let id = newest_backup_id(&root);
+                    let restore_args = if entry == "rollback" {
+                        vec!["rollback"]
+                    } else {
+                        vec!["backup", "restore", &id]
+                    };
+                    let unrelated = [
+                        store.join(".tmpAbCdEf"),
+                        store.join(".restore-journal-not-owned"),
+                    ];
+                    for file in &unrelated {
+                        std::fs::write(file, b"keep").unwrap();
+                    }
+                    let leftovers = || {
+                        std::fs::read_dir(&store)
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .filter(|file| {
+                                file.file_name().to_str().is_some_and(|name| {
+                                    name.starts_with(".restore-journal-")
+                                        && !name.ends_with("not-owned")
+                                })
+                            })
+                            .count()
+                    };
+                    for _ in 0..2 {
+                        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                        command.env("SEDX_HOME", &root).args(&restore_args);
+                        // SAFETY: the child performs only async-signal-safe libc calls before exec.
+                        unsafe {
+                            command.pre_exec(move || {
+                                libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+                                let limit = libc::rlimit {
+                                    rlim_cur: limit,
+                                    rlim_max: limit,
+                                };
+                                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                                    return Err(std::io::Error::last_os_error());
+                                }
+                                Ok(())
+                            });
+                        }
+                        assert_eq!(
+                            command.output().unwrap().status.signal(),
+                            Some(libc::SIGXFSZ)
+                        );
+                        assert_eq!(leftovers(), 1);
+                        assert_eq!(store.join(".restore").exists(), initial_journal_written);
+                        assert!(!store.join(".restore-ready").exists());
+                        assert!(store.join(&id).exists());
+                        assert_eq!(read_file(&paths[0]), "bar A\n");
+                        assert_eq!(read_file(&paths[1]), "bar B\n");
+                    }
+
+                    if cleanup != "retry" {
+                        let mut command = sedx_isolated(&root);
+                        if cleanup == "prune" {
+                            command.args(["backup", "prune"]);
+                        } else {
+                            command
+                                .args(["backup", "maintenance", "--backup-dir"])
+                                .arg(&store)
+                                .arg("--state-dir")
+                                .arg(&root);
+                        }
+                        command.assert().success();
+                        assert!(store.join(&id).exists());
+                        assert!(!store.join(".restore").exists());
+                        assert_eq!(leftovers(), 0);
+                        assert_eq!(read_file(&paths[0]), "bar A\n");
+                        assert_eq!(read_file(&paths[1]), "bar B\n");
+                    }
+                    sedx_isolated(&root).args(&restore_args).assert().success();
+                    assert_eq!(leftovers(), 0);
+                    assert!(!store.join(&id).exists());
+                    assert!(!store.join(".restore").exists());
+                    assert!(!store.join(".restore-ready").exists());
+                    assert_eq!(read_file(&paths[0]), "foo A\n");
+                    assert_eq!(read_file(&paths[1]), "foo B\n");
+                    assert_eq!(
+                        std::fs::read_dir(&root)
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .filter(|file| file
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".sedx-restore-"))
+                            .count(),
+                        0
+                    );
+                    for file in unrelated {
+                        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+                    }
+                }
+            }
+        }
+    }
 }

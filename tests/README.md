@@ -23,6 +23,22 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Native backup scheduler integration
+
+GitHub Actions runs the scheduler integration on its stable macOS and Windows
+runners as a non-blocking check. Run it locally from an account with an active
+user scheduler. Linux requires a systemd user manager for this test.
+
+```bash
+cargo test --locked --test backup_schedule -- --ignored --nocapture
+```
+
+The test registers a temporary job for an isolated store with spaces in its
+path, updates the executable, runs cleanup through the native scheduler, and
+verifies that disabling removes the job. The macOS run uses LaunchAgent's
+launch-on-load behavior. The Windows and Linux runs start the registered job
+through their schedulers. Hosted CI does not exercise sleep or logout.
+
 ## Integration Test Files
 
 | File | Description |
@@ -36,8 +52,66 @@ cargo test -- --ignored
 | `regex_flavors.rs` | PCRE/ERE/BRE regex mode behaviour |
 | `errors.rs` | Error handling: bad expressions, missing files, permissions |
 | `property_tests.rs` | Generated checks for parser and processor behavior |
+| `gnu_sed_diff.rs` | Fixed GNU sed byte fixtures across stdin and both file processors |
+
+## Replaying substitution properties
+
+Run `cargo test --locked --all-features --test property_tests` to replay the
+committed proptest seeds and generate new cases. Keep
+`property_tests.proptest-regressions` alongside the suite. Pure substitution
+properties compare the cycle output with literal replacement. File properties
+also read back the bytes written by each processor, including files with
+and without a final newline. The preview properties check that preview leaves
+the input copy intact and that the reported lines match a separate file after
+applying the same command.
 
 ## Recheck compatibility
+
+Run the differential suite from the repository root with GNU sed 4.10 and
+the `C` and `en_US.utf8` locales:
+
+```bash
+SEDX_REQUIRE_GNU_SED=1 cargo test --locked --all-features --test gnu_sed_diff -- --nocapture
+```
+
+Set `SEDX_GNU_SED` to an absolute executable path if GNU sed 4.10 is
+installed under a different name. The required run fails if the binary or
+UTF-8 locale is unavailable. The regular Cargo suite checks recorded GNU results without invoking sed.
+On glibc Linux, generate en_US.UTF-8 before running the recorded cases.
+The live suite repeats all 12 byte-loss cases in both dialects under C and
+available C, English and Russian UTF-8 locales. It checks captures, class
+escapes, multiline flags, previous-pattern reuse and adjacent valid and
+invalid bytes against the installed GNU sed. File checks verify the processor
+reported in JSON as well as edited bytes. The invalid-input recovery test
+also checks preview, apply and rollback.
+
+The [fixed corpus](fixtures/gnu_sed/cases.json) includes 20 stepped-range
+cases, 12 BRE audit cases, six BRE/ERE address and delimiter controls, six
+insertion combinations, five GNU text syntax cases, an explicit line-number
+print, five neighboring controls and 11 record and output cases. It also checks escaped listings, width options,
+UTF-8 and invalid bytes, addressed groups, and ordering with other output commands. The report
+logs each ID, input, locale, dialect and argument vector, with the first differing
+byte offset and final LF for byte differences. Each file run uses a fresh file. GNU sed writes its
+transformed data to stdout. SedX writes transformed bytes to disk and reports
+explicit prints in the JSON `printed_lines` array. The suite also checks
+preview and apply, backup payloads, rollback and identity of unchanged files.
+
+The insertion cases cover inline text with and without the command's
+backslash, multiline text, and groups containing both insertion and append.
+An unescaped physical newline separates the text from the next command.
+The line-number control runs both script forms through
+all three SedX routes. The test runner requires the audited IDs and controls
+independently of the fixture records. Both script forms are mandatory for the line-number control.
+
+For a new case, add an ID, source task, locale, dialect, input, scripts and
+the GNU sed 4.10 observation. JSON strings represent UTF-8 bytes and arrays
+represent raw bytes. Include expected file bytes and explicit prints when
+applicable. Use small fixed scripts without external commands or file I/O.
+An exception records the exact current observation for one case and route,
+with the responsible task ID under `known`. A changed result or newly
+passing exception fails the suite. Remove the corresponding exception when
+fixing a case and rerun the required comparison. The self-test deliberately
+alters one expected byte and checks the failure message.
 
 Use the CLI test suites for quiet mode, multiple expressions, multiline
 commands, and backup behavior. When comparing an older script, keep a small

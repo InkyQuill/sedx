@@ -6,8 +6,7 @@ This reference describes the current CLI. See the [user guide](USER_GUIDE.md) fo
 
 ```text
 sedx [OPTIONS] EXPRESSION [FILE ...]
-sedx [OPTIONS] -e EXPR [-e EXPR ...] [FILE ...]
-sedx [OPTIONS] -f SCRIPT_FILE [FILE ...]
+sedx [OPTIONS] {-e EXPR | -f SCRIPT_FILE} ... [FILE ...]
 sedx rollback [ID]
 sedx history
 sedx status
@@ -17,14 +16,16 @@ sedx config [--show|--log-path]
 
 | Option | Behavior |
 | --- | --- |
-| `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Auxiliary writes by `w` and `W` have their own destinations. |
+| `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Suppresses `w` and `W` writes, including on stdin. |
 | `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
 | `-n`, `--quiet` | Suppresses default pattern-space output. With streaming file edits, each explicit `p` saves the current pattern space in execution order. With `--json`, these prints appear in `printed_lines`. |
-| `--context NUM`, `--no-context` | Controls the displayed diff context. `--no-context` sets it to zero. |
+| `-l N`, `--line-length=N` | Sets the default display width for the `l` command. The default is 70. Zero disables wrapping. |
+| `--context NUM`, `--no-context` | Controls the displayed diff context independently of which files are rewritten. `--no-context` sets it to zero. |
 | `--json` | Emits structured file diffs on preview or apply. |
-| `-e EXPR`, `-f SCRIPT_FILE` | Supplies expressions in order or reads a script from a file. |
+| `-e EXPR`, `-f SCRIPT_FILE` | Adds an expression or reads a script file. Both options can be repeated and mixed. SedX executes their commands in argument order. |
 | `-B`, `-E` | Selects BRE or ERE syntax. They are mutually exclusive. |
 | `--streaming`, `--no-streaming` | Requests streaming for compatible expressions or forces in-memory processing. |
+| `--jobs N` | Prepares eligible files with up to N workers. Requires a positive integer. |
 | `--backup-dir DIR` | Selects a custom destination when creating a backup. |
 | `--no-backup --force` | Applies without saving a backup. Both flags are required. |
 
@@ -32,39 +33,160 @@ The default invocation with positional input files is apply. It computes a diff,
 
 Streaming uses a separate processor for supported scripts. Scripts with branching, file I/O, or other unsupported streaming operations use the in-memory processor. The automatic size threshold is `processing.max_memory_mb` in MiB. Treat this value as a selection threshold when sizing a workload.
 
+## Parallel file preparation
+
+File preparation is sequential by default. With `--jobs N`, eligible
+scripts contain only unaddressed substitutions with explicit, nonempty
+patterns. SedX checks the entire script and input list first. Stdin,
+addressed commands, reuse of a previous regular expression, file I/O and
+batches containing multiple names for one inode use the sequential path.
+Canonical duplicates still count once. The existing streaming selection
+rules apply to each file.
+
+`--jobs 1` prepares eligible files without starting worker threads and
+uses the same failure policy as other values of N. SedX can use fewer
+workers according to the number and size of remaining files, CPU
+availability and descriptor limits. Zero, negative numbers, fractions,
+missing values, and integers too large for the platform are CLI errors
+with exit status 2.
+
+File reports, explicit prints and writes follow operand order. Interactive
+mode asks for confirmation once. SedX verifies the prepared inputs before
+backup and again at each write. With `--jobs`, a missing operand or
+preparation failure stops the batch before applying input edits or publishing
+script output files, exits with status 1 and reports the error on stderr.
+For file operands, SedX stages `w` and `W` output under the shared scratch
+budget and publishes it after confirmation and successful input edits. SedX
+checks existing destinations and the parent directories of new destinations
+before backup and again when opening or creating each output. An
+interactive run also asks for confirmation when only script outputs will be
+written. A declined confirmation exits with status 0. If an apply fails
+after writing begins, SedX reports the applied files, the failed file,
+untouched destinations and the rollback command if a backup exists. JSON
+output uses one document. An error after the interactive preview is reported
+on stderr with the preview intact.
+See [resource limits](BATCH_RESOURCES.md).
+
+## File paths
+
+Without `--jobs`, SedX reports missing positional inputs on stderr and continues with the remaining files. After completing the preview or applying the available edits, it exits with status 2. File reports include the inputs that were processed.
+
+SedX checks all input paths before resolving them and checks `r`, `R`, `w`, and `W` operands even inside unselected groups. A symbolic link in any component, including a dangling final link, causes an error before processing starts. Use regular files. Output commands can create a new file in an existing directory.
+
+Absolute paths and relative paths such as `./data` and `../data` are supported. SedX checks components in order, so `link/../data` still fails if `link` is a symbolic link. Input operands that resolve to the same canonical path are processed once, in order of first appearance. Only inputs changed by the script are backed up and rewritten. Relative script paths start at the working directory. Scripts can access other directories and should be trusted. Restore retains its separate archive path restrictions.
+
+Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLAG_OPEN_REPARSE_POINT` and reject reparse points. Other platforms rely on metadata checks. Directory checks and the final rename are separate operations. Another process can still change a path between checks and use. Avoid directories writable by untrusted users. Hard links are outside this protection.
+
 ## Sed commands
 
 | Operation | Syntax |
 | --- | --- |
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
+| Character translation | `y/source/destination/` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
-| Insert, append, change | `i\text`, `a\text`, `c\text` |
+| Insert, append, change | `i text`, `a text`, `c\text` |
+| Escaped listing | `l`, `l N` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
 | Multiline pattern space | `n`, `N`, `P`, `D` |
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
 
-`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Supply a scratch destination for previews of scripts using auxiliary writes. Backups cover positional input files.
+`y` maps each source character to the destination character at the same position in one pass. For example, `y/ab/bc/` changes `ab` to `bc`. The two fields must contain the same number of characters after decoding escapes such as `\n` and `\x41`. Use an alternate single-byte delimiter or escape it with a backslash inside either field. The fields are literal and the command takes no flags. In the `C` locale it maps individual bytes and the last pairing wins for repeated source bytes. On glibc, multibyte locales use the system locale to determine character boundaries in both fields and in the input. On other builds, multibyte translation uses UTF-8 boundaries. The first pairing wins for repeated source characters in multibyte mode. Use BRE or ERE when the transformation needs to preserve non-UTF-8 bytes.
+
+`b` branches unconditionally. `t` branches on a successful substitution and `T` branches on no substitution. `r` appends file contents to output. `R` reads one line at a time. `w` writes pattern space to its destination and `W` writes its first line. Separate auxiliary outputs are prepared even when the script selects no lines. An output that refers to a positional input, including through a hard link, is left intact. An absent positional input is left absent. If the script selects a write to that destination, applying the script fails before editing the inputs. Explicit `--dry-run` suppresses auxiliary writes. Backups cover positional input files.
 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 
-The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE mode converts escaped group and alternation syntax. BRE and ERE convert traditional numbered replacement references. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
+On stdin and in both file processing modes, a regex end address is first checked on the visit after the range opens. The special range `0,/MARK/` starts open and can close on the first input line. A second visit on the same input line can close a range when a branch or `D` restarts execution. When the second line number precedes the first, as in `4,2p`, the range selects line four. Each command and each group maintains its own range state. Commands skipped by a branch or group address do not update their ranges. Range state starts fresh for each input file.
+
+In both file processors, `d` and `c` end the cycle, `q` stops input processing, and `n` or `N` stops the script when there is no next line. These exits also stop execution outside an enclosing group. At EOF, default output emits the current pattern space once, and `-n` keeps only output already selected or explicitly written. JSON reports each omitted trailing input line after `q` as a deletion. With `-n`, it also accounts for unprinted input at the point where `q` stops. A quiet script consisting only of reading or reporting commands, without a pattern-space print, leaves the input file intact. For such a script with `n` or `N`, JSON lists the suppressed physical input lines as deletions in both dry-run and apply. When the script selects output, JSON attributes suppressed lines to their original input positions, including repeated text. When `N` has joined input lines, `d` reports each discarded source line separately. For `c`, the first line of replacement text replaces the first discarded line of the pattern space, and the report lists additional replacement lines as additions and the remaining discarded source lines as deletions.
+
+SedX validates regex addresses before executing any command, even for empty input, nested groups, negated ranges and endpoints that would never be reached. An invalid regex address produces a diagnostic and a nonzero exit status. Input files remain unchanged.
+
+The `c` command emits one replacement when the selected range reaches its closing line. For example, `/MARK/,/MARK/c\replacement` replaces the two markers and the intervening lines with one line, and `4,2c\replacement` replaces line four. A range that opens at `$` and ends at a regex, a positive relative offset, or a line number beyond the input removes the final line without inserting replacement text, since its closing address requires a later line.
+
+In GNU sed, `1~2` alone selects odd lines. In `1~2,4`, odd lines are possible starts of continuous ranges ending at line 4. On five lines, the first range includes lines 1–4 and the next starts and ends on line 5 because line 4 has already passed. With `$` as the end address, the first range extends to the last line. A negated change such as `1~2,4!c\X` replaces each line outside those ranges with `X`. On six lines, it replaces line 6.
+
+A relative end address `+N` counts forward from the input line where the range actually opened. `~N` closes at the next multiple of `N`. A `c` with no address emits its replacement on every visit, including inside an addressed group. A range that remains open at EOF emits no replacement.
+
+Separate consecutive commands with a semicolon or a physical newline. After the text of an `a`, `i` or `c` command, use a physical newline. Groups can nest up to 128 levels, as in `{p;{s/foo/bar/;p};p};p`. A semicolon or brace within a regex address or either substitution field is part of that field. For example, `s@foo@};@;p` replaces `foo` with `};` before running `p`.
+
+Write consecutive commands as `s/foo/bar/;d` or `s/foo/bar/;/bar/d` when the next command has an address. The semicolon between commands is required even if the second substitution uses semicolons as field delimiters, as in `s/foo/bar/;1s;bar;baz;`.
+
+Close both fields of each substitution. A second substitution joined without a semicolon is rejected before any edits, including when its pattern is still open, as in `{s/foo/bar/sXbar}`. Write `{s/foo/bar/;sXbarXbazX}` to run both substitutions.
+
+In the default mode, legacy suffixes such as `sg` and `2s` are accepted at unambiguous command or group boundaries. In `s/foo/bar/sg;s/g/g/`, the semicolon separates the two substitutions. In `{{{s/foo/bar/2s}}}`, the braces close the nested groups and `2` selects the second match.
+
+A pattern address after a substitution requires a semicolon and a command letter. An unfinished address such as `{s/foo/bar//xyz}` reports a missing closing delimiter before editing any input.
+
+An ambiguous suffix is an error before any edits. For example, in `{s/foo/bar/2s; p; p; p}`, the semicolons after `2s` can also form the delimiters of an adjacent substitution. Write `{s/foo/bar/2; p; p; p}` to replace the second match and run three print commands. To run another substitution with `;` as its delimiter, write an explicit command separator before it, as in `{s/foo/bar/;2s;p;p;}`. A flag letter can also serve as a delimiter. In `{s/foo/bar/;sp;:xpBAZp}`, the first semicolon separates the commands and the second belongs to the pattern `;:x`. Omitting the first semicolon makes the script ambiguous.
+
+A substitution command may end with LF or CRLF. A carriage return in the flag suffix must be immediately followed by a line feed in the same script argument or script file. An invalid suffix stops the script before any files are edited.
+
+Use `s/FOO/bar/i;i\hello` to combine a case-insensitive substitution with an insertion.
+
+The substitution flag `p` emits the pattern space immediately after a successful match, including a replacement with identical text. With default output enabled, file reports show these snapshots and the file receives the final pattern space. With `-n`, the snapshots are also part of the output written to the file, and `a` still writes its appended text. In a text preview, each substitution print appears once under the file path. In JSON, `printed_lines` contains the explicit prints, including any embedded newlines. File changes report the extra lines created by a multiline replacement as additions, including when `N` has joined input lines. The output from `n` precedes insertions for the next input line, even when the script ends with `q`. The JSON report uses output line numbers for substitution output, text written by `a` and `i`, and `c` replacements, including when a multiline replacement in an earlier cycle shifts those positions. Both file processors track where a pattern space and its output rows came from. A deletion keeps its one-based input position. Modified and added rows use their one-based output positions in JSON and the text diff. For a range ended by `c`, preceding discarded records are reported as deletions. The first replacement row takes its `old_content` from the first discarded record of the closing pattern space that has not already been printed. Additional replacement rows are additions at their output positions. Existing JSON fields and types are preserved. Earlier versions sometimes reported the input position for a stepped `c` replacement. A byte-identical result produces an empty change report and leaves the original file and its backup history intact.
+
+The `l` command displays the current pattern space and leaves it available to subsequent commands. An embedded LF is displayed as `\n`, a tab as `\t`, and a backslash as `\\`. Other non-ASCII and nonprintable bytes without a named escape are shown as three octal digits after a backslash. The final `$` marks the end of the buffer, including when its last input record has no LF. When the next escaped byte would reach or exceed the display width, a backslash and a physical LF continue the listing. Each escape stays intact. A width after the command letter overrides the CLI width for that command, and `l 0` disables wrapping locally.
+
+The explicit prints from `l`, `p`, `P`, `=`, `F` and `s///p` appear in command order. When editing files, `l`, `=` and `F` report the escaped buffer, line number and filename without writing them into the file. With `--json`, each listing is one string in `printed_lines`, including any continuation newlines. With `-n`, pattern-space prints select the text to write. A selection with no output writes zero bytes. An empty pattern space writes one LF when its terminating separator is present. In LF mode, CR is part of the pattern space, and an unterminated record keeps its missing LF until the next output requires a separator. If `F` reports a file whose pattern spaces are unchanged and there is no selected output, the file is preserved. Multiple `a` commands queue text in command order. The queue is written after the current pattern output, including when `d` or `c` ends the cycle. When `N` successfully reads another input record, the pending append queue is written before the joined pattern space is emitted.
+
+A closing brace can also serve as a substitution delimiter inside a group. In `{{s/foo/bar/;s};p};{{{p}}}`, the second substitution uses `;p` as its pattern and `;{{{p` as its replacement. Keep the semicolon before the second `s` to distinguish it from a legacy suffix followed by a group boundary. This also applies when the second substitution has a legacy suffix, as in `{s/foo/bar/;s};:x}}s};p`.
+
+For `a` and `i`, write the text directly after the command, as in `1a text` or `1itext`. Spaces and tabs between the command and this inline text are skipped. All three commands `a`, `i` and `c` also accept a backslash introducing text on the same line or the next physical line. Use this form to preserve leading indentation. A backslash before a physical newline includes that newline in the text. A pair of backslashes writes one literal backslash. An unescaped newline ends the text, and semicolons and braces within the text are literal. Put a group's closing brace on a new line after the text.
+
+The text accepts `\a`, `\f`, `\n`, `\r`, `\t` and `\v`, plus `\c` followed by a byte to form a control character. Hexadecimal `\x` takes up to two digits. Decimal `\d` and octal `\o` take up to three digits. Numeric values wrap to one byte. When there are no valid digits or the escape is unrecognized, the backslash quotes the following character. A control escape can consume the final LF of appended text. Use BRE or ERE for text that decodes to non-UTF-8 bytes. Those bytes are preserved in output and file rewrites, and JSON displays invalid UTF-8 with the replacement character.
+
+For `a` and `i`, a physical newline immediately after the command and any spaces or tabs emits an empty line. Reaching the end of a script source at that point is an error. When the script ends immediately after the command's introducing backslash, `a` and `i` emit no text and `c` removes the addressed lines. When a physical newline follows that backslash and the script ends there, the command emits one empty line.
+
+An unfinished text command can continue into the next script source when using multiple `-e` arguments or `-f` followed by `-e`. A backslash that escapes the end of a source contributes a newline to the pending text. Escape decoding runs after the text is complete, so a series of backslashes at that boundary can produce different bytes from the same series before a physical newline.
+
+In `r`, `R`, `w` and `W` filenames and branch labels, brace pairs and the semicolons they enclose are literal. For example, `w {one;two}.txt` writes to `{one;two}.txt`. Inside a group, the first unescaped closing brace outside a literal brace pair, regex address, or substitution field ends the group.
+
+For an alternative address delimiter, write `\XpatternX` with `X` replaced by the chosen character. For example, `\#a,b#,\#end#p` uses only the comma between the addresses to separate the range endpoints. A space can serve as the delimiter, as in `\ foo p`. Substitution uses the character immediately after `s` as its field delimiter. A backslash before a delimiter inside a field prevents it from ending the field. Write any substitution flags directly after the closing delimiter, as in `s/foo/bar/g;d`.
+
+The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE and ERE use [byte-oriented matching](ARCHITECTURE.md#regular-expressions-in-scripts) with traditional numbered replacement references. Regex address modifiers I and M select case-insensitive and multiline matching. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
+
+### Substitution flags and replacement text
+
+Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. Default mode treats zero as global. BRE and ERE require a positive occurrence number. A missing occurrence leaves the line unchanged.
+
+Use `i` or `I` to ignore case, `m` or `M` for multiline matching in BRE and ERE, and `p` to print changed lines. Unknown flags, a second number such as `2g3`, and numbers that exceed the platform's `usize` range fail before any file is rewritten.
+
+- In default mode, `$&` and `$0` refer to the full match, and `$01` refers to capture 1. Both `$$&` and `$\&` write literal `$&`. Use `${1}bar` to append `bar` to capture 1, since `$1bar` is a single reference. For example, `s/(a)/$\1/` replaces `a` with `$a`. A standalone dollar next to an escaped dollar is literal. For example, `s/(a)b/$\$1/` replaces `ab` with `$$1`.
+- In BRE and ERE, `&` and `\0` refer to the full match, `\&` is literal, and dollar signs are ordinary text.
+- In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
+
+Hexadecimal byte escapes in BRE and ERE replacement text insert literal bytes.
+In those modes `\u` changes the next ASCII letter to uppercase when it immediately
+follows the escape. The default mode supports four-digit Unicode escapes.
+
+The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
+
 
 ## Backup storage
 
-By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json` metadata and gzip copies of the input files. Restore also recognizes legacy uncompressed copies. IDs identify operations, which may contain multiple files. Use the complete ID for restore.
+An edit stores one independent snapshot under `~/.sedx/backups/ID/` by default. SedX compresses the prepared input bytes with zstd level 1, streams a validation pass, and publishes the completed directory before changing the inputs. The version 2 `operation.json` records the timestamp, expression, absolute original paths, unique relative payload names, codec, original and compressed sizes, and BLAKE3 checksums. The decoded checksum also binds the bytes to the operation, entry and destination. Coordinated replacement of a payload and its metadata can evade these checks. Keep the store and destination directories under your control.
+
+Restore validates the full layout, destinations, and all payloads before replacing the first file. Missing, truncated or corrupt payloads leave the current files and snapshot available. SedX rejects symbolic links and can recreate missing files when their parent directories exist. A journal allows the next operation that changes the store to resume a rollback interrupted during replacement. Retrying that rollback finishes the same operation. Recovery checks for changes and preserves the current files and snapshot if it detects a conflict. SedX requires read and write access to existing targets before replacing any file. Automatic recovery checks the bytes and access of pending targets before continuing. If required access is denied, SedX stops and retains the snapshot. An interrupted permission record from an older development build requires manual recovery. On Unix, staging starts with owner-only permissions. Existing targets retain their permissions, and recreated targets are accessible only to the owner. The snapshot is removed once all replacements succeed. Individual target replacements are visible as they happen. Mutating backup commands remove abandoned temporary journal records.
+
+Version 1 bound gzip, older gzip and raw legacy archives remain readable. Legacy formats without a binding use the saved destination. Duplicate legacy records for the same payload and destination restore once. If an unreadable operation prevents SedX from choosing the newest backup, use an explicit ID.
+
+The store lock serializes snapshot publication and edits with restore, removal and pruning. After a successful backed-up edit, maintenance removes expired snapshots first, then the oldest remaining operations until both the byte and count limits fit. The last snapshot can expire. Size means the bytes of the compressed files plus archive metadata. An operation that alone exceeds the budget, or cannot be staged in available space, fails before rewriting the inputs. Existing snapshots are retained on that failure.
 
 | Command | Behavior |
 | --- | --- |
-| `backup list [-v]` | Lists backups, with optional metadata. |
+| `backup list [-v]`, `history` | Lists backups and operation history. |
 | `backup show ID` | Displays metadata for the selected backup. |
-| `backup restore ID`, `rollback [ID]` | Restores saved files to their recorded paths. `rollback` without an ID selects the newest backup. Successful restore removes the backup. |
+| `backup restore ID`, `rollback [ID]` | Restores files to their recorded paths. Without an ID, rollback selects the newest backup. |
 | `backup remove ID [-f]` | Removes a backup, with confirmation unless forced. |
-| `backup prune --keep=N` or `backup prune --keep-days=N` | Deletes backups outside the selected retention window without prompting. |
-| `status`, `history` | Displays backup status and operation history. |
+| `backup prune` | Applies configured age, size and count limits immediately, without prompting. |
+| `backup prune --keep=N` or `backup prune --keep-days=N` | Applies the explicitly selected count or age filter. With both, the age filter takes precedence. |
+| `backup status`, `status` | Displays the store path, volume, count, retention limits, and scheduling information. |
+| `backup schedule enable/disable/status` | Registers, removes, or inspects daily cleanup for the selected store. Repeating enable updates the executable and state directory for that store. |
 
-`SEDX_HOME` overrides the home directory used to resolve `.sedx/` for configuration and backups. Set it consistently across the complete workflow. `--backup-dir` and `backup.backup_dir` affect creation only in the current CLI. The management commands resolve the standard store under the selected home.
+The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and backup management. `SEDX_HOME` selects the home containing `.sedx/` for configuration and the default store. A scheduled job records the absolute executable, store and configuration home. Changing the store path creates a separate registration. Disable the old registration with its original path before moving or uninstalling SedX.
 
 ## Configuration
 
@@ -72,9 +194,11 @@ By default, each backup is stored in `~/.sedx/backups/ID/` with `operation.json`
 
 | TOML field | Default | Purpose |
 | --- | --- | --- |
-| `backup.max_size_gb` | `2.0` | Accepted setting. Backup creation uses a fixed warning threshold of 2 GiB. |
-| `backup.max_disk_usage_percent` | `60.0` | Accepted setting. Backup creation uses a fixed limit of 60% of free space. |
-| `backup.backup_dir` | Unset | Optional destination for backup creation. |
+| `backup.max_size_gb` | `2.0` | Total snapshot size in decimal GB (2,000,000,000 bytes by default). |
+| `backup.keep_days` | `7` | Snapshot expires once its age exceeds this many 24-hour days. |
+| `backup.keep_operations` | `50` | Maximum retained operations. |
+| `backup.max_disk_usage_percent` | `60.0` | Legacy field accepted for existing configurations. Staging uses actual available bytes. |
+| `backup.backup_dir` | Unset | Optional storage path for edits and backup management. |
 | `compatibility.show_warnings` | `true` | Enables compatibility warnings for default regex mode. |
 | `processing.context_lines` | `2` | Accepted setting. Use the CLI context flags to override the displayed default. |
 | `processing.max_memory_mb` | `100` | Size threshold used for streaming selection. |

@@ -1,22 +1,28 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod locale_regex;
+pub(crate) mod sed_regex;
 use crate::cli::RegexFlavor;
-use crate::command::{Address, Command, SubstitutionFlags};
+use crate::command::{
+    Address, AddressPattern, Command, CommandAddress, CommandText, SubstitutionFlags,
+};
 use crate::regex_error::compile_regex_with_context;
 use anyhow::{Context, Result};
 use regex::Regex;
-use std::fs;
+pub use sed_regex::PreviousRegex;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
-/// Preserve the destination file's mode across a write.
-/// Reads permissions BEFORE the write closure runs, then re-applies them after.
-/// Best-effort: silently ignores permission errors (e.g., when the file is new).
-/// Used for both in-memory `fs::write` and streaming `NamedTempFile::persist` — the
-/// rename-based atomic write loses the original mode on every filesystem, and
-/// `fs::write`'s in-place truncation only incidentally preserves it on local ext4.
+/// Preserve mode bits across a caller-supplied rewrite. The processors use their
+/// own open handles directly, so this remains for library callers.
+#[allow(dead_code)]
 pub fn preserve_perms_after<F: FnOnce() -> Result<()>>(path: &Path, write: F) -> Result<()> {
-    let perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let before = crate::path_policy::validate_operand(path)?;
     write()?;
-    if let Some(p) = perms {
-        let _ = fs::set_permissions(path, p);
+    if let Some(metadata) = before
+        && let Ok(file) = crate::path_policy::open_input(path)
+    {
+        let _ = file.set_permissions(metadata.permissions());
     }
     Ok(())
 }
@@ -28,8 +34,21 @@ pub struct AddressContext<'a> {
     pub is_last_line: bool,
 }
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool {
+    SubstitutionEngine::new(RegexFlavor::PCRE).matches_address(address, context)
+}
+
+fn matches_address_with(
+    address: &Address,
+    context: &AddressContext<'_>,
+    match_pattern: &impl Fn(AddressPattern<'_>, &str) -> bool,
+) -> bool {
     match address {
+        Address::Any => true,
+        Address::Offset(_) | Address::Pair(..) => false,
+        Address::RangeEnd(inner) => matches_address_with(inner, context, match_pattern),
+        Address::NextMultiple(step) => *step == 0 || context.line_number.is_multiple_of(*step),
         Address::LineNumber(n) => {
             if *n == 0 {
                 context.line_number == 0
@@ -37,88 +56,113 @@ pub fn matches_address(address: &Address, context: &AddressContext<'_>) -> bool 
                 context.line_number == *n
             }
         }
-        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => Regex::new(pattern)
-            .map(|re| re.is_match(context.line))
-            .unwrap_or(false),
+        Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
+            let pattern = address.pattern().expect("regex address");
+            match_pattern(pattern, context.line)
+        }
         Address::FirstLine => context.line_number == 1,
         Address::LastLine => context
             .total_lines
             .map_or(context.is_last_line, |total| context.line_number == total),
-        Address::Negated(inner) => !matches_address(inner, context),
+        Address::Negated(inner) => !matches_address_with(inner, context, match_pattern),
         Address::Relative { base, offset } => {
             let base_line = match base.as_ref() {
                 Address::LineNumber(n) => *n as isize,
                 _ => context.line_number as isize,
             };
-            base_line + *offset == context.line_number as isize
+            base_line.saturating_add(*offset) == context.line_number as isize
         }
         Address::Step { start, step } => {
-            context.line_number >= *start && (context.line_number - *start).is_multiple_of(*step)
+            *step != 0
+                && context.line_number >= *start
+                && (context.line_number - *start).is_multiple_of(*step)
         }
     }
 }
 
-fn validate_address_pattern(address: &Address) -> Result<()> {
+fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> Result<()> {
     match address {
-        Address::Pattern(pattern) | Address::RangeEndPattern(pattern) => {
-            Regex::new(pattern).with_context(|| format!("Invalid regex address /{pattern}/"))?;
+        Address::Pair(start, end) => {
+            validate_address_pattern(engine, start)?;
+            validate_address_pattern(engine, end)?;
         }
-        Address::Negated(inner) | Address::Relative { base: inner, .. } => {
-            validate_address_pattern(inner)?;
+        Address::Pattern(_) | Address::RangeEndPattern(_) | Address::Regex { .. } => {
+            let pattern = address.pattern().expect("regex address");
+            if engine.byte_mode() {
+                engine
+                    .sed
+                    .validate(
+                        pattern.sed_source,
+                        engine.extended(),
+                        pattern.case_insensitive,
+                        pattern.multiline,
+                        None,
+                    )
+                    .with_context(|| format!("Invalid regex address /{}/", pattern.source))?;
+            } else {
+                engine.address_regex(pattern.source)?;
+            }
         }
-        Address::LineNumber(_) | Address::FirstLine | Address::LastLine | Address::Step { .. } => {}
+        Address::Negated(inner)
+        | Address::RangeEnd(inner)
+        | Address::Relative { base: inner, .. } => {
+            validate_address_pattern(engine, inner)?;
+        }
+        Address::LineNumber(_)
+        | Address::FirstLine
+        | Address::LastLine
+        | Address::Step { .. }
+        | Address::Any
+        | Address::Offset(_)
+        | Address::NextMultiple(_) => {}
     }
     Ok(())
 }
 
-fn validate_command_address_patterns(command: &Command) -> Result<()> {
-    let range = match command {
-        Command::Substitution { range, .. }
-        | Command::Group { range, .. }
-        | Command::Hold { range }
-        | Command::HoldAppend { range }
-        | Command::Get { range }
-        | Command::GetAppend { range }
-        | Command::Exchange { range }
-        | Command::Next { range }
-        | Command::NextAppend { range }
-        | Command::PrintFirstLine { range }
-        | Command::DeleteFirstLine { range }
-        | Command::Branch { range, .. }
-        | Command::Test { range, .. }
-        | Command::TestFalse { range, .. } => range.as_ref(),
-        Command::Delete { range } | Command::Print { range } | Command::Change { range, .. } => {
-            Some(range)
-        }
-        Command::Insert { address, .. } | Command::Append { address, .. } => {
-            return validate_address_pattern(address);
-        }
-        Command::Quit { address }
-        | Command::QuitWithoutPrint { address }
-        | Command::ReadFile { range: address, .. }
-        | Command::WriteFile { range: address, .. }
-        | Command::ReadLine { range: address, .. }
-        | Command::WriteFirstLine { range: address, .. }
-        | Command::PrintLineNumber { range: address }
-        | Command::PrintFilename { range: address }
-        | Command::ClearPatternSpace { range: address } => {
-            return address.as_ref().map_or(Ok(()), validate_address_pattern);
-        }
-        Command::Label { .. } => None,
-    };
-
-    if let Some((start, end)) = range {
-        validate_address_pattern(start)?;
-        if end != start {
-            validate_address_pattern(end)?;
+fn validate_command_address_patterns(engine: &SubstitutionEngine, command: &Command) -> Result<()> {
+    match command.address() {
+        CommandAddress::Any => Ok(()),
+        CommandAddress::Single(address) => validate_address_pattern(engine, address),
+        CommandAddress::Range(start, end) => {
+            validate_address_pattern(engine, start)?;
+            validate_address_pattern(engine, end)
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_diff_preserves_types_positions_and_contents() {
+        let changes = diff_line_changes(
+            "drop\nfirst\nold\nsecond\n",
+            "first\nnew\nsecond\nappend\n",
+            true,
+        );
+        let rows: Vec<_> = changes
+            .iter()
+            .map(|line| {
+                (
+                    line.line_number,
+                    &line.change_type,
+                    line.content.as_str(),
+                    line.old_content.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, &ChangeType::Deleted, "drop", None),
+                (1, &ChangeType::Unchanged, "first", None),
+                (2, &ChangeType::Modified, "new", Some("old")),
+                (3, &ChangeType::Unchanged, "second", None),
+                (4, &ChangeType::Added, "append", None),
+            ]
+        );
+    }
 
     #[test]
     fn matches_last_line_from_total_line_count() {
@@ -160,7 +204,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ChangeType {
     Unchanged, // Line not modified
     Modified,  // Line content changed
@@ -168,7 +212,7 @@ pub enum ChangeType {
     Deleted,   // Line removed
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LineChange {
     pub line_number: usize,
     pub change_type: ChangeType,
@@ -183,6 +227,474 @@ pub struct LineChange {
     pub old_content: Option<String>,
 }
 
+pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
+    LineChange {
+        line_number,
+        change_type: ChangeType::Deleted,
+        content,
+        old_content: None,
+    }
+}
+
+pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
+    if flavor == RegexFlavor::PCRE {
+        return;
+    }
+    for command in commands {
+        match command {
+            Command::Group { commands, .. } => store_literals(commands, flavor),
+            Command::Append { text, .. }
+            | Command::Change { text, .. }
+            | Command::Insert { text, .. } => {
+                *text = CommandText::Utf8(sed_regex::store(text.as_bytes()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// GNU sed measures the escaped byte sequence and reserves a column for a
+/// continuation backslash. The final dollar simply follows the last byte.
+pub(super) fn list_pattern(text: &str, byte_mode: bool, width: usize) -> String {
+    use std::borrow::Cow;
+
+    let bytes = if byte_mode {
+        Cow::Owned(sed_regex::bytes(text))
+    } else {
+        Cow::Borrowed(text.as_bytes())
+    };
+    let mut output = String::new();
+    let mut column = 0;
+    for &byte in bytes.iter() {
+        let octal = [
+            b'\\',
+            b'0' + (byte >> 6),
+            b'0' + ((byte >> 3) & 7),
+            b'0' + (byte & 7),
+        ];
+        let literal = [byte];
+        let escaped: &[u8] = match byte {
+            b'\\' => br"\\",
+            7 => br"\a",
+            8 => br"\b",
+            b'\t' => br"\t",
+            b'\n' => br"\n",
+            11 => br"\v",
+            12 => br"\f",
+            b'\r' => br"\r",
+            b' '..=b'~' => &literal,
+            _ => &octal,
+        };
+        if width != 0 && column + escaped.len() >= width {
+            output.push_str("\\\n");
+            column = 0;
+        }
+        output.extend(escaped.iter().copied().map(char::from));
+        column += escaped.len();
+    }
+    output.push('$');
+    output
+}
+
+pub(super) fn display_text(text: &str, byte_mode: bool) -> String {
+    if byte_mode {
+        String::from_utf8_lossy(&sed_regex::bytes(text)).into_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+pub(super) fn display_changes(changes: &mut [LineChange]) {
+    for change in changes {
+        change.content = display_text(&change.content, true);
+        if let Some(old) = &mut change.old_content {
+            *old = display_text(old, true);
+        }
+    }
+}
+
+pub fn can_rewrite_files(commands: &[Command], quiet: bool) -> bool {
+    commands_can_modify_files(commands) || quiet && contains_explicit_print(commands)
+}
+
+fn commands_can_modify_files(commands: &[Command]) -> bool {
+    for cmd in commands {
+        match cmd {
+            Command::Print { .. }
+            | Command::Quit { .. }
+            | Command::QuitWithoutPrint { .. }
+            | Command::Next { .. }
+            | Command::NextAppend { .. }
+            | Command::PrintFirstLine { .. }
+            | Command::Label { .. }
+            | Command::Branch { .. }
+            | Command::Test { .. }
+            | Command::TestFalse { .. }
+            | Command::List { .. }
+            | Command::PrintLineNumber { .. }
+            | Command::PrintFilename { .. } => continue,
+            Command::Group {
+                commands: inner, ..
+            } => {
+                if commands_can_modify_files(inner) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn contains_explicit_print(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Print { .. } | Command::PrintFirstLine { .. } => true,
+        Command::Substitution { flags, .. } => flags.print,
+        Command::Group { commands, .. } => contains_explicit_print(commands),
+        _ => false,
+    })
+}
+
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn contains_external_write(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::WriteFile { .. } | Command::WriteFirstLine { .. } => true,
+        Command::Group { commands, .. } => contains_external_write(commands),
+        _ => false,
+    })
+}
+
+pub fn contains_input_read(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Next { .. } | Command::NextAppend { .. } => true,
+        Command::Group { commands, .. } => contains_input_read(commands),
+        _ => false,
+    })
+}
+
+/// Byte offsets at which physical input records entered a buffer.
+#[derive(Clone, Default)]
+pub(super) struct Origins(Vec<(usize, usize)>);
+
+impl Origins {
+    pub fn input(index: usize) -> Self {
+        Self(vec![(0, index)])
+    }
+
+    pub fn append(&mut self, offset: usize, other: &Self) {
+        self.0
+            .extend(other.0.iter().map(|&(at, index)| (offset + at, index)));
+    }
+
+    pub fn discard_prefix(&mut self, offset: usize) {
+        self.0.retain_mut(|(at, _)| {
+            if let Some(new_offset) = at.checked_sub(offset) {
+                *at = new_offset;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn sources(&self, text: &str) -> Vec<Option<usize>> {
+        let mut anchors = self.0.iter().peekable();
+        let mut offset = 0;
+        text.split('\n')
+            .map(|line| {
+                let end = offset + line.len();
+                let mut source = None;
+                while let Some(&(_, index)) = anchors.next_if(|&&(at, _)| at <= end) {
+                    source.get_or_insert(index);
+                }
+                offset = end + 1;
+                source
+            })
+            .collect()
+    }
+
+    fn substitute(&mut self, edits: &[(std::ops::Range<usize>, usize)]) {
+        let mut edits = edits.iter().peekable();
+        let mut before = 0;
+        let mut after = 0;
+        self.0.retain_mut(|(at, _)| {
+            while let Some((old, new_len)) = edits.peek()
+                && old.end <= *at
+                // An insertion at an anchor precedes the original text.
+                && (old.start < *at || old.is_empty())
+            {
+                after += old.start - before + new_len;
+                before = old.end;
+                edits.next();
+            }
+            if edits
+                .peek()
+                .is_some_and(|(old, _)| old.start < *at && *at < old.end)
+            {
+                return false;
+            }
+            *at = after + (*at - before);
+            true
+        });
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SelectedPrefix {
+    pub output_start: usize,
+    pub sources: Vec<Option<usize>>,
+}
+
+/// A pattern space can span multiple physical input lines after N.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PatternEdit {
+    pub input: std::ops::Range<usize>,
+    pub output: std::ops::Range<usize>,
+    pub replacement: Option<usize>,
+    pub selection: Option<Vec<SelectedPrefix>>,
+}
+
+impl PatternEdit {
+    pub fn insertion(input: usize, output: std::ops::Range<usize>) -> Self {
+        Self {
+            input: input..input,
+            output,
+            replacement: None,
+            selection: None,
+        }
+    }
+
+    pub fn selected_changes<T: PartialEq>(
+        &self,
+        old: &[T],
+        new: &[T],
+        include_unchanged: bool,
+        old_text: impl Fn(&T) -> String,
+        new_text: impl Fn(&T) -> String,
+    ) -> Vec<LineChange> {
+        let prefixes = self.selection.as_deref().expect("selected pattern");
+        let mut sources = vec![None; new.len()];
+        let mut retained = vec![false; old.len()];
+        for prefix in prefixes {
+            let start = prefix.output_start - self.output.start;
+            for (slot, origin) in sources.iter_mut().skip(start).zip(&prefix.sources) {
+                let Some(index) = origin.and_then(|origin| origin.checked_sub(self.input.start))
+                else {
+                    continue;
+                };
+                if let Some(seen) = retained.get_mut(index)
+                    && !*seen
+                {
+                    *slot = Some(index);
+                    *seen = true;
+                }
+            }
+        }
+
+        // c replaces the first consumed input record that was not printed.
+        if let Some(replacement) = self.replacement
+            && let Some(index) = retained.iter().position(|&seen| !seen)
+            && let Some(slot) = sources.get_mut(replacement - self.output.start)
+        {
+            *slot = Some(index);
+            retained[index] = true;
+        }
+
+        let mut changes = Vec::new();
+        for (index, (line, source)) in new.iter().zip(sources).enumerate() {
+            let previous = source.map(|source| &old[source]);
+            let change_type = match previous {
+                Some(previous) if previous == line && include_unchanged => ChangeType::Unchanged,
+                Some(previous) if previous == line => continue,
+                Some(_) => ChangeType::Modified,
+                None => ChangeType::Added,
+            };
+            changes.push(LineChange {
+                line_number: self.output.start + index + 1,
+                old_content: previous
+                    .filter(|_| change_type == ChangeType::Modified)
+                    .map(&old_text),
+                change_type,
+                content: new_text(line),
+            });
+        }
+        changes.extend(
+            old.iter()
+                .enumerate()
+                .filter(|(index, _)| !retained[*index])
+                .map(|(index, line)| deleted_line(self.input.start + index + 1, old_text(line))),
+        );
+        changes
+    }
+
+    pub fn changes(
+        &self,
+        old: impl IntoIterator<Item = String>,
+        new: impl IntoIterator<Item = String>,
+    ) -> impl Iterator<Item = LineChange> {
+        let mut old = old.into_iter();
+        let added_or_replaced = self
+            .output
+            .clone()
+            .zip(new)
+            .map(|(index, content)| {
+                let replaced = self.replacement == Some(index);
+                LineChange {
+                    line_number: index + 1,
+                    change_type: if replaced {
+                        ChangeType::Modified
+                    } else {
+                        ChangeType::Added
+                    },
+                    content,
+                    old_content: replaced.then(|| old.next()).flatten(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let first_deleted = self.input.start + usize::from(self.replacement.is_some());
+        added_or_replaced.into_iter().chain(
+            (first_deleted..)
+                .zip(old)
+                .map(|(index, line)| deleted_line(index + 1, line)),
+        )
+    }
+}
+
+/// File-writing effects observed during execution, independent of stdout.
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileEffects {
+    pub edited: bool,
+    pub selected: bool,
+    pub metadata: bool,
+    pub listed: bool,
+    pub input_read: bool,
+    pub quit: bool,
+    pub quit_added_lf: bool,
+}
+
+impl FileEffects {
+    pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
+        // A list display cannot suppress a rewrite to an empty selection.
+        !(self.edited || quiet && self.selected)
+            && (self.quit
+                || quiet && (self.metadata || self.listed && !can_rewrite_files(commands, quiet)))
+    }
+
+    pub fn reports_selection(self, preview_selection: bool) -> bool {
+        // Metadata alone has no selection. Reads and exits can suppress
+        // physical input records even when the script also prints metadata.
+        preview_selection && (!(self.metadata || self.listed) || self.input_read || self.quit)
+    }
+}
+
+/// A record in LF mode. A carriage return is ordinary payload.
+#[derive(Clone, Copy)]
+pub(super) struct Record<T> {
+    pub text: T,
+    pub terminated: bool,
+}
+
+impl<'a> Record<&'a str> {
+    pub fn from_source(raw: &'a str) -> Self {
+        Self {
+            text: raw.strip_suffix('\n').unwrap_or(raw),
+            terminated: raw.ends_with('\n'),
+        }
+    }
+
+    pub fn first(self) -> Self {
+        self.text.split_once('\n').map_or(self, |(text, _)| Self {
+            text,
+            terminated: true,
+        })
+    }
+}
+
+/// Each output channel defers a missing LF until the next emission.
+pub(super) fn write_record(
+    writer: &mut impl std::io::Write,
+    pending_lf: &mut bool,
+    record: Record<&[u8]>,
+) -> std::io::Result<()> {
+    if *pending_lf {
+        writer.write_all(b"\n")?;
+    }
+    writer.write_all(record.text)?;
+    if record.terminated {
+        writer.write_all(b"\n")?;
+    }
+    *pending_lf = !record.terminated;
+    Ok(())
+}
+
+pub(super) fn original_line_text(line: &[u8]) -> String {
+    output_line_text(line)
+}
+
+pub(super) fn output_line_text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(line)).into_owned()
+}
+
+pub(super) fn source_line_content(line: &str) -> &str {
+    Record::from_source(line).text
+}
+
+pub(super) fn diff_line_changes(
+    old_text: &str,
+    new_text: &str,
+    include_unchanged: bool,
+) -> Vec<LineChange> {
+    use similar::{DiffTag, TextDiff};
+
+    let diff = TextDiff::from_lines(old_text, new_text);
+    let old_lines = diff.old_lookup();
+    let new_lines = diff.new_lookup();
+    let mut changes = Vec::new();
+
+    for op in diff.ops() {
+        let (tag, old, mut new) = op.as_tag_tuple();
+        if tag == DiffTag::Equal {
+            if include_unchanged {
+                changes.extend(new.map(|index| LineChange {
+                    line_number: index + 1,
+                    change_type: ChangeType::Unchanged,
+                    content: new_lines[index].trim_end_matches('\n').to_owned(),
+                    old_content: None,
+                }));
+            }
+            continue;
+        }
+
+        // Pair replacements within this operation. An earlier insertion or
+        // deletion can shift the new range without changing the pairing.
+        for old_index in old {
+            let old_content = old_lines[old_index].trim_end_matches('\n').to_owned();
+            changes.push(match new.next() {
+                Some(new_index) => LineChange {
+                    line_number: new_index + 1,
+                    change_type: ChangeType::Modified,
+                    content: new_lines[new_index].trim_end_matches('\n').to_owned(),
+                    old_content: Some(old_content),
+                },
+                None => LineChange {
+                    line_number: old_index + 1,
+                    change_type: ChangeType::Deleted,
+                    content: old_content,
+                    old_content: None,
+                },
+            });
+        }
+        changes.extend(new.map(|index| LineChange {
+            line_number: index + 1,
+            change_type: ChangeType::Added,
+            content: new_lines[index].trim_end_matches('\n').to_owned(),
+            old_content: None,
+        }));
+    }
+
+    changes
+}
+
 #[derive(Debug)]
 pub struct FileDiff {
     pub file_path: String,
@@ -192,43 +704,291 @@ pub struct FileDiff {
     pub is_streaming: bool, // True if processed in streaming mode (all_lines may be empty)
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
-pub struct MixedRangeKey {
-    pub command_index: usize,
-    pub group_command_index: Option<usize>,
+pub(super) fn flatten_commands<'a>(
+    commands: &'a [Command],
+    entries: &mut Vec<(&'a Command, usize)>,
+) {
+    for command in commands {
+        let index = entries.len();
+        entries.push((command, 0));
+        if let Command::Group { commands, .. } = command {
+            flatten_commands(commands, entries);
+        }
+        entries[index].1 = entries.len();
+    }
 }
 
-#[derive(Clone, PartialEq)]
-pub enum MixedRangeState {
-    LookingForPattern,
-    InRangeUntilLine { target_line: usize },
-    InRangeUntilPattern { end_pattern: String },
-    Finished,
+#[derive(Clone, Copy, Default)]
+pub(super) enum RangeState {
+    #[default]
+    Initial,
+    Open {
+        target: Option<usize>,
+    },
+    Closed,
 }
 
-#[derive(Clone, PartialEq)]
-pub enum PatternRangeState {
-    LookingForStart,
-    InRange,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RangeMatch {
+    Outside,
+    /// The command is selected and its range is still open.
+    Inside,
+    /// The command is selected with a closed range or no range at all.
+    End,
 }
 
-/// Shared substitution logic to ensure consistency between streaming and in-memory modes.
+impl RangeMatch {
+    fn single(selected: bool) -> Self {
+        if selected { Self::End } else { Self::Outside }
+    }
+}
+
+impl RangeState {
+    pub(super) fn visit(
+        &mut self,
+        address: CommandAddress<'_>,
+        engine: &SubstitutionEngine,
+        context: &AddressContext<'_>,
+    ) -> RangeMatch {
+        let (start, mut end) = match address {
+            CommandAddress::Any => return RangeMatch::End,
+            CommandAddress::Single(address) => {
+                return RangeMatch::single(engine.matches_address(address, context));
+            }
+            CommandAddress::Range(start, end) => (start, end),
+        };
+        let mut negated = false;
+        while let Address::Negated(inner) = end {
+            end = inner;
+            negated = !negated;
+        }
+        let selected = self.visit_range(start, end, engine, context);
+        if selected == negated {
+            RangeMatch::Outside
+        } else if matches!(self, Self::Open { .. }) {
+            RangeMatch::Inside
+        } else {
+            RangeMatch::End
+        }
+    }
+
+    fn visit_range(
+        &mut self,
+        start: &Address,
+        end: &Address,
+        engine: &SubstitutionEngine,
+        context: &AddressContext<'_>,
+    ) -> bool {
+        let line = context.line_number;
+        if let (Address::LineNumber(first), Address::Relative { offset, .. }) = (start, end)
+            && *offset < 0
+        {
+            if line < first.saturating_add_signed(*offset) || line > *first {
+                *self = Self::Closed;
+                return false;
+            }
+            *self = if line == *first {
+                Self::Closed
+            } else {
+                Self::Open { target: None }
+            };
+            return true;
+        }
+
+        let mut opened_now = false;
+        if !matches!(self, Self::Open { .. }) {
+            let opens = match start {
+                Address::LineNumber(first) => matches!(self, Self::Initial) && line >= *first,
+                // The special 0,/regex/ range starts open before the first visit.
+                Address::FirstLine => matches!(self, Self::Initial),
+                _ => engine.matches_address(start, context),
+            };
+            if !opens {
+                return false;
+            }
+            let target = match end {
+                Address::Relative { offset, .. } => Some(line.saturating_add_signed(*offset)),
+                Address::Offset(offset) => Some(line.saturating_add(*offset)),
+                Address::NextMultiple(step) if *step != 0 => {
+                    Some(line.saturating_add(step - line % step))
+                }
+                _ => None,
+            };
+            *self = Self::Open { target };
+            opened_now = !matches!(start, Address::FirstLine);
+        }
+
+        if let Address::LineNumber(last) = end {
+            if line >= *last {
+                *self = Self::Closed;
+            }
+            // On a fresh opening past the end, include this visit only if
+            // the start itself matches (as opposed to a skipped numeric start).
+            return line <= *last
+                || opened_now && !matches!(start, Address::LineNumber(first) if line != *first);
+        }
+
+        let Self::Open { target } = *self else {
+            unreachable!("range is open");
+        };
+        let closes = match end {
+            Address::Relative { offset, .. } => {
+                (!opened_now || *offset <= 0) && target.is_some_and(|target| line >= target)
+            }
+            Address::Offset(_) => !opened_now && target.is_some_and(|target| line >= target),
+            Address::NextMultiple(_) => target.is_none_or(|target| !opened_now && line >= target),
+            _ if end.pattern().is_some() && opened_now => false,
+            _ => engine.matches_address(end, context),
+        };
+        if closes {
+            *self = Self::Closed;
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct RegexCache(Mutex<HashMap<String, Regex>>);
+
+impl RegexCache {
+    fn get_or_compile(
+        &self,
+        pattern: &str,
+        compile: impl FnOnce() -> Result<Regex>,
+    ) -> Result<Regex> {
+        let mut compiled = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(regex) = compiled.get(pattern) {
+            return Ok(regex.clone());
+        }
+        let regex = compile()?;
+        compiled.insert(pattern.to_owned(), regex.clone());
+        Ok(regex)
+    }
+}
+
+/// Regex compilation and substitution shared by both processors.
 pub struct SubstitutionEngine {
     regex_flavor: RegexFlavor,
+    sed: sed_regex::Engine,
+    address_regexes: RegexCache,
+    substitution_regexes: [RegexCache; 2],
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    translation_locale: std::cell::OnceCell<locale_regex::Locale>,
 }
 
 impl SubstitutionEngine {
     pub fn new(regex_flavor: RegexFlavor) -> Self {
-        Self { regex_flavor }
+        Self {
+            regex_flavor,
+            sed: sed_regex::Engine::default(),
+            address_regexes: RegexCache::default(),
+            substitution_regexes: Default::default(),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            translation_locale: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(super) fn set_previous_regex(&mut self, previous: PreviousRegex) {
+        self.sed = sed_regex::Engine::with_previous(previous);
+    }
+
+    pub(super) fn byte_mode(&self) -> bool {
+        self.regex_flavor != RegexFlavor::PCRE
+    }
+    fn extended(&self) -> bool {
+        self.regex_flavor == RegexFlavor::ERE
+    }
+    pub(super) fn reset_search(&self) {
+        self.sed.reset();
+    }
+    pub(super) fn check_search(&self) -> Result<()> {
+        self.sed.check()
+    }
+
+    fn address_regex(&self, pattern: &str) -> Result<Regex> {
+        self.address_regexes.get_or_compile(pattern, || {
+            compile_regex_with_context(pattern, self.regex_flavor, false)
+                .with_context(|| format!("Invalid regex address /{pattern}/"))
+        })
+    }
+
+    fn substitution_regex(&self, pattern: &str, case_insensitive: bool) -> Result<Regex> {
+        self.substitution_regexes[usize::from(case_insensitive)].get_or_compile(pattern, || {
+            compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)
+        })
+    }
+
+    /// Test a regex address against the current pattern space.
+    pub(super) fn matches_pattern(&self, pattern: AddressPattern<'_>, line: &str) -> Result<bool> {
+        if self.byte_mode() {
+            return self.sed.matches(pattern, line, self.extended());
+        }
+        Ok(self.address_regex(pattern.source)?.is_match(line))
+    }
+
+    pub(super) fn matches_address(&self, address: &Address, context: &AddressContext<'_>) -> bool {
+        matches_address_with(address, context, &|pattern, line| {
+            self.matches_pattern(pattern, line).unwrap_or_else(|error| {
+                self.sed.record_error(error);
+                false
+            })
+        })
     }
 
     /// Validate address and substitution patterns before processing any file lines.
     pub fn validate_patterns(&self, commands: &[Command]) -> Result<()> {
         for command in commands {
-            validate_command_address_patterns(command)?;
+            validate_command_address_patterns(self, command)?;
             match command {
+                Command::Substitution {
+                    pattern,
+                    flags,
+                    replacement,
+                    ..
+                } if self.byte_mode() => {
+                    if let Err(error) = self.sed.validate(
+                        pattern,
+                        self.extended(),
+                        flags.case_insensitive,
+                        flags.multiline,
+                        Some(replacement),
+                    ) {
+                        // The generic Rust parser can mistake a literal BRE
+                        // '[' for an unclosed nested class and hide the BRE error.
+                        let bre_class_error = self.regex_flavor == RegexFlavor::BRE
+                            && matches!(
+                                error.to_string().as_str(),
+                                "Invalid range end"
+                                    | "Invalid character class name"
+                                    | "Invalid collation character"
+                                    | "Locale-dependent BRE bracket element is unsupported by the Rust regex backend"
+                            );
+                        if !(pattern.is_empty() || bre_class_error)
+                            && let Err(diagnostic) = compile_regex_with_context(
+                                pattern,
+                                self.regex_flavor,
+                                flags.case_insensitive,
+                            )
+                        {
+                            return Err(diagnostic);
+                        }
+                        anyhow::bail!(
+                            "Regex Error in {:?} pattern {pattern:?}: {error}",
+                            self.regex_flavor
+                        );
+                    }
+                }
                 Command::Substitution { pattern, flags, .. } => {
-                    compile_regex_with_context(pattern, self.regex_flavor, flags.case_insensitive)?;
+                    self.substitution_regex(pattern, flags.case_insensitive)?;
+                }
+                Command::Append { text, .. }
+                | Command::Change { text, .. }
+                | Command::Insert { text, .. } => {
+                    text.as_str()
+                        .context("Command text contains non-UTF-8 bytes; use -B or -E")?;
                 }
                 Command::Group { commands, .. } => self.validate_patterns(commands)?,
                 _ => {}
@@ -238,6 +998,7 @@ impl SubstitutionEngine {
     }
 
     /// Apply substitution to a single line
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply(
         &self,
         line: &str,
@@ -245,137 +1006,268 @@ impl SubstitutionEngine {
         replacement: &str,
         flags: &SubstitutionFlags,
     ) -> Result<String> {
+        if self.byte_mode() {
+            let (result, _) = self.apply_with_origins(
+                &sed_regex::store(line.as_bytes()),
+                pattern,
+                replacement,
+                flags,
+                &mut Origins::default(),
+            )?;
+            return Ok(String::from_utf8(sed_regex::bytes(&result))?);
+        }
+        self.apply_with_origins(line, pattern, replacement, flags, &mut Origins::default())
+            .map(|(text, _)| text)
+    }
+
+    pub(super) fn apply_with_origins(
+        &self,
+        line: &str,
+        pattern: &str,
+        replacement: &str,
+        flags: &SubstitutionFlags,
+        origins: &mut Origins,
+    ) -> Result<(String, bool)> {
+        if self.byte_mode() {
+            return self.sed.substitute(
+                line,
+                pattern,
+                replacement,
+                flags,
+                self.extended(),
+                origins,
+            );
+        }
         let global = flags.global;
         let case_insensitive = flags.case_insensitive;
         let nth_occurrence = flags.nth;
 
-        // Process escape sequences in replacement
-        let processed_replacement = self.process_replacement_escapes(replacement);
+        let processed_replacement = prepare_replacement(replacement);
 
-        let re = compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)?;
+        let re = self.substitution_regex(pattern, case_insensitive)?;
 
-        match nth_occurrence {
-            Some(n) if n > 0 => {
-                // Replace only the Nth occurrence
-                let mut result = line.to_string();
-                let mut count = 0;
-                for mat in re.find_iter(line) {
-                    count += 1;
-                    if count == n {
-                        result = format!(
-                            "{}{}{}",
-                            &line[..mat.start()],
-                            processed_replacement,
-                            &line[mat.end()..]
-                        );
-                        break;
-                    }
-                }
-                Ok(result)
+        let replacement = processed_replacement.as_str();
+        let some_or_all = global || nth_occurrence == Some(0);
+        let mut captures = re
+            .captures_iter(line)
+            .skip(nth_occurrence.unwrap_or(1).saturating_sub(1))
+            .peekable();
+        if captures.peek().is_none() {
+            return Ok((line.to_owned(), false));
+        }
+
+        let mut result = String::with_capacity(line.len());
+        let mut last_end = 0;
+        let mut edits = Vec::new();
+        for captures in captures {
+            let matched = captures
+                .get(0)
+                .expect("a capture set includes the whole match");
+            result.push_str(&line[last_end..matched.start()]);
+            let start = result.len();
+            captures.expand(replacement, &mut result);
+            if matched.as_str() != &result[start..] {
+                edits.push((matched.range(), result.len() - start));
             }
-            Some(_) => Ok(line.to_string()), // 0 means no substitution
-            None => {
-                // Standard behavior
-                if global {
-                    Ok(re
-                        .replace_all(line, processed_replacement.as_str())
-                        .to_string())
-                } else {
-                    Ok(re.replace(line, processed_replacement.as_str()).to_string())
-                }
+            last_end = matched.end();
+            if !some_or_all {
+                break;
             }
         }
+        result.push_str(&line[last_end..]);
+        origins.substitute(&edits);
+        Ok((result, true))
+    }
+
+    pub(super) fn transliterate(
+        &self,
+        text: &mut String,
+        table: &crate::transliteration::TranslationTable,
+        origins: &mut Origins,
+    ) -> Result<()> {
+        if table.is_empty() {
+            return Ok(());
+        }
+        let stored;
+        let input = if self.byte_mode() {
+            stored = sed_regex::bytes(text);
+            stored.as_slice()
+        } else {
+            text.as_bytes()
+        };
+        let mut edits = Vec::new();
+        let mut output = Vec::with_capacity(input.len());
+        let mut offset = 0;
+        let mut translate = || {
+            for character in table.characters(input) {
+                let replacement = table.translate(character);
+                let old_len = if self.byte_mode() {
+                    sed_regex::stored_len(character)
+                } else {
+                    character.len()
+                };
+                let new_len = if self.byte_mode() {
+                    sed_regex::stored_len(replacement)
+                } else {
+                    replacement.len()
+                };
+                if old_len != new_len {
+                    edits.push((offset..offset + old_len, new_len));
+                }
+                output.extend_from_slice(replacement);
+                offset += old_len;
+            }
+        };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if table.is_multibyte() {
+            let locale = match self.translation_locale.get() {
+                Some(locale) => locale,
+                None => {
+                    let locale = locale_regex::Locale::from_environment()?;
+                    self.translation_locale.get_or_init(|| locale)
+                }
+            };
+            locale.with_active(translate)?;
+        } else {
+            translate();
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        translate();
+        *text = if self.byte_mode() {
+            sed_regex::store(&output)
+        } else {
+            String::from_utf8(output).context("'y' produced non-UTF-8 output (use -B or -E)")?
+        };
+        origins.substitute(&edits);
+        Ok(())
     }
 
     /// Process escape sequences in replacement string
     /// Supports: \n, \t, \r, \\, \xHH, \uHHHH
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_replacement_escapes(&self, replacement: &str) -> String {
-        let mut result = String::with_capacity(replacement.len());
-        let mut chars = replacement.chars().peekable();
-
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.peek() {
-                    Some('n') => {
-                        result.push('\n');
-                        chars.next();
-                    }
-                    Some('t') => {
-                        result.push('\t');
-                        chars.next();
-                    }
-                    Some('r') => {
-                        result.push('\r');
-                        chars.next();
-                    }
-                    Some('\\') => {
-                        result.push('\\');
-                        chars.next();
-                    }
-                    Some('x') => {
-                        // Hex escape: \xHH
-                        chars.next(); // consume 'x'
-                        let mut hex = String::new();
-                        for _ in 0..2 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                            result.push(byte as char);
-                        }
-                    }
-                    Some('u') => {
-                        // Unicode escape: \uHHHH
-                        chars.next(); // consume 'u'
-                        let mut hex = String::new();
-                        for _ in 0..4 {
-                            if let Some(&c) = chars.peek()
-                                && c.is_ascii_hexdigit()
-                            {
-                                hex.push(c);
-                                chars.next();
-                            }
-                        }
-                        if let Ok(codepoint) = u32::from_str_radix(&hex, 16)
-                            && let Some(c) = char::from_u32(codepoint)
-                        {
-                            result.push(c);
-                        }
-                    }
-                    Some(&c) => {
-                        // Unknown escape, keep as-is
-                        result.push('\\');
-                        result.push(c);
-                        chars.next();
-                    }
-                    None => {
-                        result.push('\\');
-                    }
-                }
-            } else if c == '$' {
-                // Handle backreferences: $1, $2, ${name}
-                let mut reference = String::from('$');
-                while let Some(&next_c) = chars.peek() {
-                    if next_c.is_ascii_digit() || next_c == '{' {
-                        reference.push(next_c);
-                        chars.next();
-                        if next_c == '}' {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                result.push_str(&reference);
-            } else {
-                result.push(c);
-            }
-        }
-
-        result
+        decode_replacement_escapes(replacement, false)
     }
+}
+
+pub(crate) fn prepare_replacement(replacement: &str) -> String {
+    decode_replacement_escapes(replacement, true)
+}
+
+fn decode_replacement_escapes(replacement: &str, for_expansion: bool) -> String {
+    let mut result = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    let mut fragment_start = 0;
+
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('n') => {
+                    result.push('\n');
+                    chars.next();
+                }
+                Some('t') => {
+                    result.push('\t');
+                    chars.next();
+                }
+                Some('r') => {
+                    result.push('\r');
+                    chars.next();
+                }
+                Some('\\') => {
+                    result.push('\\');
+                    chars.next();
+                }
+                Some(&kind @ ('x' | 'u')) => {
+                    chars.next();
+                    let width = if kind == 'x' { 2 } else { 4 };
+                    let mut codepoint = 0;
+                    let mut digits = 0;
+                    for _ in 0..width {
+                        let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                            break;
+                        };
+                        chars.next();
+                        codepoint = codepoint * 16 + digit;
+                        digits += 1;
+                    }
+                    if for_expansion {
+                        // A decoded character is literal. Finish any preceding reference
+                        // before appending it so it cannot change the reference's name.
+                        let fragment = delimit_replacement_references(&result[fragment_start..]);
+                        result.truncate(fragment_start);
+                        result.push_str(&fragment);
+                    }
+                    if digits != 0
+                        && let Some(decoded) = char::from_u32(codepoint)
+                    {
+                        if for_expansion && decoded == '$' {
+                            result.push('$');
+                        }
+                        result.push(decoded);
+                    }
+                    fragment_start = result.len();
+                }
+                Some(&c) => {
+                    // Unknown escape, keep as-is
+                    result.push('\\');
+                    result.push(c);
+                    chars.next();
+                }
+                None => {
+                    result.push('\\');
+                }
+            }
+        } else if c == '$' {
+            match chars.peek() {
+                Some('$') => {
+                    chars.next();
+                    result.push_str("$$");
+                }
+                Some('&') => {
+                    chars.next();
+                    result.push_str("${0}");
+                }
+                _ => result.push('$'),
+            }
+        } else {
+            result.push(c);
+        }
+    }
+
+    result
+}
+
+// Make a replacement fragment safe to join with literal text. Capture
+// names must end within the fragment, and stray dollars must stay literal.
+pub(crate) fn delimit_replacement_references(mut fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    while let Some((literal, suffix)) = fragment.split_once('$') {
+        out.push_str(literal);
+        if let Some(after_pair) = suffix.strip_prefix('$') {
+            out.push_str("$$");
+            fragment = after_pair;
+            continue;
+        }
+        if let Some((_, rest)) = suffix
+            .strip_prefix('{')
+            .and_then(|name| name.split_once('}'))
+        {
+            out.push('$');
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            fragment = rest;
+            continue;
+        }
+        let rest = suffix.trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_');
+        if rest.len() == suffix.len() {
+            out.push_str("$$");
+        } else {
+            out.push_str("${");
+            out.push_str(&suffix[..suffix.len() - rest.len()]);
+            out.push('}');
+        }
+        fragment = rest;
+    }
+    out.push_str(fragment);
+    out
 }
