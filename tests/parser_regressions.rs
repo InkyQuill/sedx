@@ -20,10 +20,12 @@ fn pattern_address_with_b_before_branch_does_not_panic() {
 fn pattern_address_with_t_before_test_branch_does_not_panic() {
     let home = TempDir::new().unwrap();
     common::sedx_isolated(home.path())
-        .arg("/test/t done")
+        .arg("/test/t done; :done")
         .write_stdin("test\n")
         .assert()
-        .success();
+        .success()
+        .stdout("test\n")
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]

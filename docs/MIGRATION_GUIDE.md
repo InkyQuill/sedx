@@ -43,6 +43,14 @@ SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `
 
 Test multiline and hold-space scripts and scripts mixing output commands with default output before using them on real data. On stdin and with `--no-streaming`, `/start/,/end/s/old/new/` applies the substitution throughout the selected range, including its endpoints. See the [command list](SPECIFICATION.md#sed-commands) and [examples](EXAMPLES.md).
 
+A range can also address a branch. With input lines `x`, `start`, `x`, `end`, `x`,
+the script `/start/,/end/b;s/x/X/` leaves the middle three lines intact and
+changes the first and last lines to `X`. The two slash-delimited patterns
+and comma select the range including both markers. Within that range, `b`
+with no label skips the remaining command for the current line. Outside it,
+the command after the semicolon replaces the first `x` with `X`. File runs
+with branches use the in-memory processor, including with `--streaming`.
+
 ## Upgrading an older SedX installation
 
 Save a copy of `~/.sedx/config.toml` if you have local settings. Check the [changelog](../CHANGELOG.md) and [release notes](https://github.com/InkyQuill/sedx/releases) for the versions you are moving between. For older scripts that depend on BRE or ERE, select that flavor explicitly. Rehearse preview, apply and restore on a copy before upgrading an automation that edits important files.
