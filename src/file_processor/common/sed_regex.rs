@@ -274,7 +274,7 @@ impl Engine {
             Some(pattern.occurrence),
         )?;
         let regex = &state.compile(&selected.key, extended)?.regex;
-        Ok(regex.search(&bytes(line), 0)?.is_some())
+        Ok(regex.search(&mut bytes(line), 0)?.is_some())
     }
 
     pub(super) fn record_error(&self, error: anyhow::Error) {
@@ -309,7 +309,7 @@ impl Engine {
             replacement.validate(regex.groups)?;
             history.prepared_addresses.insert(address);
         }
-        let input = bytes(line);
+        let mut input = bytes(line);
         let mut output = String::new();
         let mut edits = Vec::new();
         let mut start = 0;
@@ -318,7 +318,7 @@ impl Engine {
         let mut count = 0;
         let mut last_end = None;
         while start <= input.len() {
-            let Some(groups) = regex.search(&input, start)? else {
+            let Some(groups) = regex.search(&mut input, start)? else {
                 break;
             };
             // GNU sed reuses its capture registers across substitutions.

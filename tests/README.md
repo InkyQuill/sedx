@@ -204,32 +204,27 @@ bash tests/tools/fuzz.sh replay execution fuzz/artifacts/execution/crash-HASH
 cargo +nightly fuzz tmin execution fuzz/artifacts/execution/crash-HASH
 ```
 
-### Confirmed sanitizer finding
+### Sanitizer regression
 
-The committed `fuzz/seeds/execution/ere-literal-global` input replays the
-AddressSanitizer report described below. It represents this ERE substitution:
+The committed `fuzz/seeds/execution/ere-literal-global` input covers an
+AddressSanitizer heap-buffer-overflow report in `regexec`. It represents this
+ERE substitution:
 
 ```bash
 printf 'a\nz\n' | target/debug/sedx -E 's/a/z/g'
 ```
 
 `s/a/z/g` replaces every `a` with `z` on each input line, so the expected output
-is `z\nz\n`. GNU sed 4.10 and the ordinary SedX build produce it. The fuzz target
-instead stops in `regexec`, called from `LocaleRegex::search`, with a
-heap-buffer-overflow report. Replay it directly:
+is `z\nz\n`. `LocaleRegex::search` now gives `regexec` accessible NUL-terminated
+storage while keeping the original `REG_STARTEND` bounds, then restores the
+input buffer. Replay the regression directly:
 
 ```bash
 bash tests/tools/fuzz.sh replay execution fuzz/seeds/execution/ere-literal-global
 ```
 
-The cause is still unresolved. Until it is triaged, an `all` or `execution` run
-stops on this seed; run `parser` independently for additional parser coverage.
-To continue checking functional assertions while retaining the ASan finding,
-use:
-
-```bash
-SEDX_FUZZ_SANITIZER=none bash tests/tools/fuzz.sh execution 60
-```
+For functional fuzzing without AddressSanitizer, set
+`SEDX_FUZZ_SANITIZER=none` in the run command.
 
 ### GNU upstream tests
 

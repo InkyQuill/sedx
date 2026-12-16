@@ -116,7 +116,7 @@ impl LocaleRegex {
 
     pub(super) fn search(
         &self,
-        bytes: &[u8],
+        bytes: &mut Vec<u8>,
         offset: usize,
     ) -> Result<Option<super::sed_regex::Captures>> {
         let mut bounds = [libc::regmatch_t {
@@ -125,9 +125,11 @@ impl LocaleRegex {
         }; 10];
         bounds[0].rm_so = offset.try_into()?;
         bounds[0].rm_eo = bytes.len().try_into()?;
+        bytes.push(0);
         let code = self.locale.with_active(|| {
-            // SAFETY: REG_STARTEND bounds the read to the supplied slice, even
-            // across NUL. The ten entries hold the match and sed's groups 1..9.
+            // SAFETY: the buffer has accessible NUL termination. REG_STARTEND limits
+            // matching to the original bytes, including embedded NUL. The ten entries
+            // hold the match and sed's groups 1..9.
             unsafe {
                 libc::regexec(
                     &self.regex,
@@ -137,7 +139,9 @@ impl LocaleRegex {
                     libc::REG_STARTEND,
                 )
             }
-        })?;
+        });
+        bytes.pop();
+        let code = code?;
         if code == libc::REG_NOMATCH {
             return Ok(None);
         }
@@ -208,5 +212,31 @@ impl Drop for RestoreLocale {
     fn drop(&mut self) {
         // SAFETY: the previous locale remains live for the duration of with_active.
         unsafe { libc::uselocale(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_restores_input_after_matching_at_allocation_boundary() {
+        let regex = LocaleRegex::new(b"a", true, false, false).unwrap();
+        let mut input = b"a".to_vec();
+        let captures = regex.search(&mut input, 0).unwrap().unwrap();
+        assert_eq!((captures[0].clone(), input), (Some(0..1), b"a".to_vec()));
+    }
+
+    #[test]
+    fn search_preserves_embedded_nul_and_empty_input_boundaries() {
+        let regex = LocaleRegex::new(b"b", true, false, false).unwrap();
+        let mut input = b"a\0b".to_vec();
+        let captures = regex.search(&mut input, 0).unwrap().unwrap();
+        assert_eq!((captures[0].clone(), input), (Some(2..3), b"a\0b".to_vec()));
+
+        let regex = LocaleRegex::new(b"", true, false, false).unwrap();
+        let mut input = Vec::new();
+        let captures = regex.search(&mut input, 0).unwrap().unwrap();
+        assert_eq!((captures[0].clone(), input), (Some(0..0), Vec::new()));
     }
 }
