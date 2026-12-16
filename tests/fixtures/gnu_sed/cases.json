@@ -2512,5 +2512,637 @@
     "printed": [
       "a$"
     ]
+  },
+  {
+    "id": "next-substitution-test-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "next-substitution-test-false-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;T end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "next-substitution-no-match-before-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/z/b/;n;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\ny\n",
+      "stderr": ""
+    },
+    "file": "a\ny\n"
+  },
+  {
+    "id": "next-substitution-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/x/y/;T end;t end;s/y/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nz\n",
+      "stderr": ""
+    },
+    "file": "b\nz\n"
+  },
+  {
+    "id": "next-substitution-no-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/z/y/;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "next-substitution-identity-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/x/x/;t next;s/x/y/;:next;T end;s/x/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "next-substitution-eof-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;n;t end;s/b/c/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
+    "id": "next-substitution-repeated-read-no-final-lf-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\nz",
+    "gnu_script": "s/a/b/;n;s/x/y/;n;t end;s/z/w/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\nw",
+      "stderr": ""
+    },
+    "file": "b\ny\nw"
+  },
+  {
+    "id": "next-substitution-quiet-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;t end;s/x/y/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "y\n",
+      "stderr": ""
+    },
+    "file": "y\n",
+    "printed": [
+      "y"
+    ]
+  },
+  {
+    "id": "next-substitution-quiet-eof-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;p;n;t end;s/b/c/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n",
+    "printed": [
+      "b"
+    ]
+  },
+  {
+    "id": "append-next-substitution-test-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "append-next-substitution-test-false-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;T end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "append-next-substitution-no-match-before-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/z/b/;N;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\ny\n",
+      "stderr": ""
+    },
+    "file": "a\ny\n"
+  },
+  {
+    "id": "append-next-substitution-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/x/y/;T end;t end;s/y/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nz\n",
+      "stderr": ""
+    },
+    "file": "b\nz\n"
+  },
+  {
+    "id": "append-next-substitution-no-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/z/y/;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "append-next-substitution-identity-match-after-read-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/x/x/;t next;s/x/y/;:next;T end;s/x/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "append-next-substitution-eof-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;N;t end;s/b/c/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
+    "id": "append-next-substitution-repeated-read-no-final-lf-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\nz",
+    "gnu_script": "s/a/b/;N;s/x/y/;N;t end;s/z/w/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\nw",
+      "stderr": ""
+    },
+    "file": "b\ny\nw"
+  },
+  {
+    "id": "append-next-substitution-quiet-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;t end;s/x/y/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n",
+    "printed": [
+      "b\ny"
+    ]
+  },
+  {
+    "id": "append-next-substitution-quiet-eof-bre",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "BRE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;p;N;t end;s/b/c/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n",
+    "printed": [
+      "b"
+    ]
+  },
+  {
+    "id": "next-substitution-test-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "next-substitution-test-false-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;T end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "next-substitution-no-match-before-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/z/b/;n;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\ny\n",
+      "stderr": ""
+    },
+    "file": "a\ny\n"
+  },
+  {
+    "id": "next-substitution-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/x/y/;T end;t end;s/y/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nz\n",
+      "stderr": ""
+    },
+    "file": "b\nz\n"
+  },
+  {
+    "id": "next-substitution-no-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/z/y/;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "next-substitution-identity-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;s/x/x/;t next;s/x/y/;:next;T end;s/x/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "next-substitution-eof-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;n;t end;s/b/c/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
+    "id": "next-substitution-repeated-read-no-final-lf-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\nz",
+    "gnu_script": "s/a/b/;n;s/x/y/;n;t end;s/z/w/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\nw",
+      "stderr": ""
+    },
+    "file": "b\ny\nw"
+  },
+  {
+    "id": "next-substitution-quiet-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;n;t end;s/x/y/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "y\n",
+      "stderr": ""
+    },
+    "file": "y\n",
+    "printed": [
+      "y"
+    ]
+  },
+  {
+    "id": "next-substitution-quiet-eof-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;p;n;t end;s/b/c/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n",
+    "printed": [
+      "b"
+    ]
+  },
+  {
+    "id": "append-next-substitution-test-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "append-next-substitution-test-false-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;T end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "append-next-substitution-no-match-before-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/z/b/;N;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "a\ny\n",
+      "stderr": ""
+    },
+    "file": "a\ny\n"
+  },
+  {
+    "id": "append-next-substitution-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/x/y/;T end;t end;s/y/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nz\n",
+      "stderr": ""
+    },
+    "file": "b\nz\n"
+  },
+  {
+    "id": "append-next-substitution-no-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/z/y/;t end;s/x/y/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n"
+  },
+  {
+    "id": "append-next-substitution-identity-match-after-read-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;s/x/x/;t next;s/x/y/;:next;T end;s/x/z/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\nx\n",
+      "stderr": ""
+    },
+    "file": "b\nx\n"
+  },
+  {
+    "id": "append-next-substitution-eof-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;N;t end;s/b/c/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n"
+  },
+  {
+    "id": "append-next-substitution-repeated-read-no-final-lf-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\nz",
+    "gnu_script": "s/a/b/;N;s/x/y/;N;t end;s/z/w/;:end",
+    "streaming_fallback": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\nw",
+      "stderr": ""
+    },
+    "file": "b\ny\nw"
+  },
+  {
+    "id": "append-next-substitution-quiet-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\nx\n",
+    "gnu_script": "s/a/b/;N;t end;s/x/y/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\ny\n",
+      "stderr": ""
+    },
+    "file": "b\ny\n",
+    "printed": [
+      "b\ny"
+    ]
+  },
+  {
+    "id": "append-next-substitution-quiet-eof-ere",
+    "source": "de32e408-0384-4b08-9d0b-8e72960e4644",
+    "locale": "C",
+    "dialect": "ERE",
+    "input": "a\n",
+    "gnu_script": "s/a/b/;p;N;t end;s/b/c/;:end;p",
+    "streaming_fallback": true,
+    "quiet": true,
+    "gnu": {
+      "status": 0,
+      "stdout": "b\n",
+      "stderr": ""
+    },
+    "file": "b\n",
+    "printed": [
+      "b"
+    ]
   }
 ]

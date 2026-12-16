@@ -1639,6 +1639,7 @@ impl FileProcessor {
             state.pattern_origins = Origins::input(state.line_num);
             state.pattern_terminated = state.line_iter.terminated();
             state.line_num += 1;
+            state.substitution_made = false;
             Ok(CycleResult::Continue)
         } else {
             state.deleted = true;
@@ -1662,6 +1663,7 @@ impl FileProcessor {
             state.pattern_space.push_str(&next);
             state.pattern_terminated = state.line_iter.terminated();
             state.line_num += 1;
+            state.substitution_made = false;
             Ok(CycleResult::Continue)
         } else {
             ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);

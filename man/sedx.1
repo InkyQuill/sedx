@@ -368,11 +368,10 @@ Branch to label if a substitution has succeeded since the record was cleared.
 .br
 Branch to label if no substitution has succeeded since the record was cleared.
 .PP
-The record starts clear at the beginning of each input cycle.
+The record starts clear at the beginning of each input cycle and clears when
+\fBn\fR or \fBN\fR successfully reads another line.
 An executed \fBt\fR or \fBT\fR clears it after testing, even when execution
 continues without a jump.
-GNU sed also clears it when \fBn\fR or \fBN\fR successfully reads another line
-within the cycle. SedX currently retains it across that read.
 .RE
 .RS
 .EX
