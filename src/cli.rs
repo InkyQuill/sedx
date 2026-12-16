@@ -526,7 +526,8 @@ pub fn parse_args() -> Result<Args> {
 // GNU sed parses a signed decimal prefix with strtoimax before using
 // the result as an unsigned width.
 fn parse_line_length(value: &str) -> usize {
-    let value = value.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    // C isspace includes vertical tab, which Rust's ASCII predicate omits.
+    let value = value.trim_start_matches(|ch| matches!(ch, ' ' | '\t'..='\r'));
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
     let tail = digits.trim_start_matches(|ch: char| ch.is_ascii_digit());
     if digits.len() == tail.len() {

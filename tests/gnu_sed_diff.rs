@@ -4740,13 +4740,24 @@ fn list_does_not_change_quiet_file_selection() {
 }
 
 #[test]
-fn list_cli_width_matches_gnu_at_signed_boundaries() {
+fn list_cli_width_matches_gnu_signed_decimal_prefix() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
     let input = b"abcdef\n";
     for (width, expected) in [
         ("5", "abcd\\\nef$"),
         ("+5", "abcd\\\nef$"),
+        (" 5", "abcd\\\nef$"),
+        ("\t5", "abcd\\\nef$"),
+        ("\n5", "abcd\\\nef$"),
+        ("\x0b5", "abcd\\\nef$"),
+        ("\x0c5", "abcd\\\nef$"),
+        ("\r5", "abcd\\\nef$"),
+        (" \t\x0b+5tail", "abcd\\\nef$"),
+        ("\x0b-5", "abcdef$"),
+        ("\x0b0", "abcdef$"),
+        ("\x0b", "abcdef$"),
+        ("\u{a0}5", "abcdef$"),
         ("0", "abcdef$"),
         ("-0", "abcdef$"),
         ("-5", "abcdef$"),
