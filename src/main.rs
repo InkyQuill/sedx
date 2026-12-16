@@ -215,6 +215,10 @@ fn execute_command(
     };
 
     if let Err(error) = path_policy::validate_script(&commands) {
+        if !dry_run && jobs.is_none() && error.is::<path_policy::ScriptOutputContext>() {
+            eprintln!("{error:#}");
+            return report_empty_failure(expression, json);
+        }
         return report_startup_error(error, expression, json, jobs.is_some());
     }
     let mut independent = jobs.is_some() && commands.iter().all(|command| {
@@ -825,6 +829,9 @@ fn report_empty_failure(expression: &str, json: bool) -> Result<ExitCode> {
 }
 
 fn format_processing_error(file_path: &std::path::Path, error: &anyhow::Error) -> String {
+    if error.is::<path_policy::ScriptOutputContext>() {
+        return format!("{error:#}");
+    }
     for cause in error.chain() {
         if let Some(io_error) = cause.downcast_ref::<io::Error>() {
             return error_helpers::file_error(file_path, "processing", io_error);

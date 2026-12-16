@@ -9,7 +9,7 @@ use crate::file_processor::common::{
     diff_line_changes, flatten_commands, original_line_text, output_line_text, source_line_content,
     write_record,
 };
-use crate::path_policy;
+use crate::path_policy::{self, ScriptOutputContext};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs::File;
@@ -521,17 +521,15 @@ impl WriteOutputs {
                     .with_context(|| format!("Cannot finish script output {}", path.display()))?;
             }
         } else {
-            for output in outputs.values_mut() {
-                output.writer.flush()?;
+            for (name, output) in outputs.iter_mut() {
+                output
+                    .writer
+                    .flush()
+                    .with_context(|| ScriptOutputContext::new("finish", Path::new(name)))?;
             }
         }
         Ok(())
     }
-}
-
-fn script_output_error(path: &Path, error: anyhow::Error) -> anyhow::Error {
-    // The CLI's generic I/O diagnostic would attribute this error to the input operand.
-    anyhow::anyhow!("Cannot prepare script output {}: {error:#}", path.display())
 }
 
 struct WriteOutput {
@@ -904,10 +902,13 @@ impl FileProcessor {
                 | Command::WriteFirstLine { filename, .. } = cmd
                 {
                     let path = Path::new(filename);
+                    let output_context = || ScriptOutputContext::new("prepare", path);
                     if !self.write_outputs.input_locations.is_empty()
-                        && path_policy::file_location(path)?.is_some_and(|location| {
-                            self.write_outputs.input_locations.contains(&location)
-                        })
+                        && path_policy::file_location(path)
+                            .with_context(output_context)?
+                            .is_some_and(|location| {
+                                self.write_outputs.input_locations.contains(&location)
+                            })
                     {
                         input_outputs.insert(filename.as_str());
                         continue;
@@ -937,14 +938,18 @@ impl FileProcessor {
                                         Ok(None)
                                     }
                                 })()
-                                .map_err(|error| script_output_error(path, error))?
+                                .with_context(output_context)?
                             } else {
-                                Some(path_policy::open_untruncated_output(path, true)?)
+                                Some(
+                                    path_policy::open_untruncated_output(path, true)
+                                        .with_context(output_context)?,
+                                )
                             };
                             let identity = file
                                 .as_ref()
                                 .map(path_policy::FileIdentity::of)
-                                .transpose()?;
+                                .transpose()
+                                .with_context(output_context)?;
                             if identity.is_some_and(is_input) {
                                 input_outputs.insert(filename.as_str());
                                 continue;
@@ -954,18 +959,19 @@ impl FileProcessor {
                                     .lock()
                                     .expect("staged outputs lock")
                                     .open(path, file.as_ref().zip(identity))
-                                    .map_err(|error| script_output_error(path, error))?;
+                                    .with_context(output_context)?;
                                 (file, Some((index, 0)))
                             } else {
                                 let file = file.expect("opened script output");
-                                path_policy::truncate_output(&file, path)?;
+                                path_policy::truncate_output(&file, path)
+                                    .with_context(output_context)?;
                                 (file, None)
                             };
                             entry.insert(WriteOutput {
                                 identity,
                                 staged_position,
                                 #[cfg(unix)]
-                                writer: SideWriter::new(file)?,
+                                writer: SideWriter::new(file).with_context(output_context)?,
                                 #[cfg(not(unix))]
                                 writer: SideWriter::with_capacity(4096, file),
                                 pending_lf: false,
@@ -1524,7 +1530,8 @@ impl FileProcessor {
                         text,
                         terminated: record.terminated,
                     },
-                )?;
+                )
+                .with_context(|| ScriptOutputContext::new("write to", Path::new(filename)))?;
                 Ok(CycleResult::Continue)
             }
             Command::ReadFile { filename, range } => {
