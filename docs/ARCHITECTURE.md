@@ -548,7 +548,9 @@ For each input line:
 
 ## Future Directions
 
-1. **Parallel Processing**: Process multiple files concurrently
+1. **Parallel preparation**: The [evaluation](PARALLEL_PREPARATION.md) supports
+   an opt-in follow-up for independent files, with ordered serial apply and
+   whole-operation resource bounds. The CLI currently processes files sequentially.
 2. **Backup Performance and Retention**: See the [backup evaluation](backup-evaluation/README.md) for measurements and design options.
 3. **Integrations**: Evaluate external workflows using stdin, stdout, scripts and JSON. Keep the GNU sed command language intact.
 
