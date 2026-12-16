@@ -559,14 +559,14 @@ fn execute_command(
         }
     }
 
-    let apply = || -> Result<Option<String>> {
+    let mut apply = || -> Result<Option<String>> {
         if !has_changes {
             Ok(None)
         } else if no_backup {
             backup_manager::apply_prepared(&files_to_apply, &mut prepared_rewrites, None)?;
             Ok(None)
         } else {
-            let manager = backup_manager::BackupManager::configured(backup_dir)?;
+            let manager = backup_manager::BackupManager::configured(backup_dir.clone())?;
             manager
                 .edit_with_backup(expression, &files_to_apply, &mut prepared_rewrites)
                 .map(Some)
@@ -574,7 +574,10 @@ fn execute_command(
     };
     let backup_id = match apply() {
         Ok(id) => id,
-        Err(error) => {
+        Err(mut error) => {
+            if let Some(paths) = write_outputs.staged_output_paths() {
+                error = error.context(format!("Untouched script outputs: [{paths}]"));
+            }
             return report_apply_error(error, expression, json, jobs.is_some(), interactive);
         }
     };
@@ -589,8 +592,15 @@ fn execute_command(
             error = error.context(format!("Already applied input edits to: {paths}"));
         }
         if let Some(id) = &backup_id {
+            let directory_arg = backup_dir.as_deref().map_or_else(String::new, |path| {
+                #[cfg(unix)]
+                let path = path.replace('\'', "'\\''");
+                #[cfg(windows)]
+                let path = path.replace('\'', "''");
+                format!(" --backup-dir '{path}'")
+            });
             error = error.context(format!(
-                "Backup ID: {id}. Rollback with: sedx rollback {id}"
+                "Backup ID: {id}. Rollback with: sedx rollback {id}{directory_arg}"
             ));
         }
         return report_apply_error(error, expression, json, jobs.is_some(), interactive);

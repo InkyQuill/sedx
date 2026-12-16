@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -234,9 +235,147 @@ pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
         .with_context(|| format!("Cannot remove output probe for {}", path.display()))
 }
 
-pub(crate) fn create_output(path: &Path) -> Result<File> {
-    validate_operand(path)?;
-    open_checked(path, OpenOptions::new().write(true).create_new(true))
+pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
+    let parent = output_parent(path);
+    validate_directory(parent)?;
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        let access = libc::O_PATH;
+        #[cfg(target_vendor = "apple")]
+        let access = libc::O_SEARCH;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let access = 0;
+        options
+            .read(true)
+            .custom_flags(access | libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_TRAVERSE,
+        };
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let directory = options
+        .open(parent)
+        .with_context(|| format!("Cannot open script output directory: {}", parent.display()))?;
+    let metadata = directory.metadata()?;
+    ensure!(
+        metadata.is_dir() && !is_link(&metadata),
+        "Expected a directory without symlinks: {}",
+        parent.display()
+    );
+    Ok(directory)
+}
+
+pub(crate) fn create_output_in(directory: &File, path: &Path) -> Result<File> {
+    let name = path.file_name().context("Expected a file name")?;
+    create_output_relative(directory, name)
+        .with_context(|| format!("Cannot create script output: {}", path.display()))
+}
+
+#[cfg(unix)]
+fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(name.as_bytes())?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // The fd is borrowed, the name is a single NUL-terminated component, and
+    // the mode is supplied as required by O_CREAT. The OS applies the umask.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o666) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // openat returned a new descriptor owned by this call.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<File> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use std::ptr::{null, null_mut};
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+                UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+    let mut name: Vec<_> = name.encode_wide().collect();
+    // Accept a single ordinary file name, excluding alternate stream syntax.
+    if name
+        .iter()
+        .any(|&unit| unit == 0 || unit == u16::from(b':'))
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "Invalid script output name",
+        ));
+    }
+    let length = u16::try_from(name.len() * size_of::<u16>())
+        .map_err(|error| std::io::Error::new(ErrorKind::InvalidInput, error))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: directory.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle: HANDLE = null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // The directory, name buffer and attribute structure outlive the call.
+    // The output slots are writable and the optional inputs are absent.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_GENERIC_WRITE,
+            &attributes,
+            &mut status_block,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // The conversion accepts any NTSTATUS returned by NtCreateFile.
+        return Err(std::io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // On success the call transfers ownership of the new file handle.
+    Ok(unsafe { File::from_raw_handle(handle) })
 }
 
 fn output_parent(path: &Path) -> &Path {

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Verify ordered batch preparation and rollback on Linux scratch files."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import resource
+import re
 import select
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -105,12 +109,12 @@ def check(target, jobs):
         def published_backups():
             return set(backup.glob("*/operation.json"))
 
-        def interactive(common, files, reply, *, options=(), before_reply=None):
-            preview = run(*common, "--json", "--dry-run", SCRIPT, *files)
+        def interactive(common, files, reply, *, options=(), before_reply=None, script=SCRIPT):
+            preview = run(*common, "--json", "--dry-run", script, *files)
             assert preview.returncode == 0 and not preview.stderr
             assert paths(preview.stdout) == list(map(str, files))
             result = subprocess.Popen(
-                with_jobs([*common, "--json", "-i", *options, SCRIPT, *files]), env=env,
+                with_jobs([*common, "--json", "-i", *options, script, *files]), env=env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             output, prompt = bytearray(), bytearray()
@@ -331,12 +335,19 @@ def check(target, jobs):
         alias = root / "alias.rs"
         alias.hardlink_to(inputs[0])
         previous_backups = published_backups()
+        side = root / "side"
+        side.write_bytes(b"keep\n")
+        script = SCRIPT + f"\nw {side}" if jobs else SCRIPT
         code, err = interactive(
             (cli, "-B", "--no-streaming"), [inputs[0], alias, last], b"y\n",
+            script=script,
         )
         assert code == 1 and b"changed after preview" in err and os.fsencode(alias) in err
         assert inputs[0].read_bytes() == alias.read_bytes() == AFTER[0]
         assert last.read_bytes() == BEFORE[0]
+        if jobs:
+            assert b"Untouched script outputs: [" + os.fsencode(side) + b"]" in err
+            assert side.read_bytes() == b"keep\n"
         manifest, = published_backups() - previous_backups
         assert os.fsencode(manifest.parent.name) in err
         assert run(cli, "rollback", manifest.parent.name).returncode == 0
@@ -831,6 +842,124 @@ def check_staged_script_outputs(target):
         print("Script outputs: operand order, preparation failure, decline/accept, destination snapshots, one JSON and GNU sed bytes")
 
 
+@contextmanager
+def at_jobs_prompt(args, root, env):
+    child = subprocess.Popen(
+        args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        prompt = bytearray()
+        deadline = time.monotonic() + 10
+        while not prompt.endswith(b"[y/N] "):
+            assert select.select([child.stderr], [], [], max(0, deadline - time.monotonic()))[0], prompt
+            chunk = os.read(child.stderr.fileno(), 4096)
+            assert chunk, prompt
+            prompt.extend(chunk)
+        yield child
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+
+
+def check_new_output_parents_and_late_errors(target):
+    cli = target / "sedx"
+    for dialect, gnu_flags in (("-B", ()), ("-E", ("-E",))):
+        for mode in ((), ("--streaming",), ("--no-streaming",)):
+            for jobs in (1, 2, 4, 8):
+                args = [cli, dialect, *mode, "--jobs", str(jobs), "--json", "--interactive"]
+                for command in ("w {path}", "W {path}", "1{{\nW {path}\n}}"):
+                    for transform in ("", "s/x/y/\n"):
+                        script = transform + command.format(path="box/side")
+                        for change in ("replace", "remove", "symlink", "accept"):
+                            with tempfile.TemporaryDirectory(prefix="sedx-output-parent-") as directory:
+                                root = Path(directory).resolve()
+                                (root / "box").mkdir()
+                                (root / "tmp").mkdir()
+                                first = root / "first"
+                                first.write_bytes(b"x\n")
+                                env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"),
+                                           TMPDIR=str(root / "tmp"))
+                                if change == "accept":
+                                    reference = subprocess.run(
+                                        ["sed", *gnu_flags, "-s", script, "first"],
+                                        cwd=root, env=env, capture_output=True, timeout=10,
+                                        check=True,
+                                    )
+                                    expected = b"y\n" if transform else b"x\n"
+                                    assert reference.stdout == (root / "box/side").read_bytes() == expected
+                                    (root / "box/side").unlink()
+                                with at_jobs_prompt([*args, script, "first"], root, env) as child:
+                                    if change != "accept":
+                                        (root / "box").rename(root / "original")
+                                    if change == "replace":
+                                        (root / "box").mkdir()
+                                    elif change == "symlink":
+                                        (root / "box").symlink_to("original", target_is_directory=True)
+                                    report, diagnostic = child.communicate(b"y\n", timeout=10)
+                                files = json.loads(report)["files"]
+                                assert len(files) == 1 and bool(files[0]["changes"]) == bool(transform), report
+                                assert not list((root / "tmp").iterdir())
+                                assert not list(root.rglob(".sedx-rewrite-*"))
+                                if change == "accept":
+                                    assert child.returncode == 0, diagnostic
+                                    assert first.read_bytes() == (root / "box/side").read_bytes() == expected
+                                else:
+                                    assert child.returncode == 1 and b"box" in diagnostic, diagnostic
+                                    assert first.read_bytes() == b"x\n"
+                                    assert not (root / "box/side").exists()
+                                    assert not (root / "original/side").exists()
+                                    assert not list((root / "home").rglob("operation.json"))
+
+                for command in ("w", "W"):
+                    with tempfile.TemporaryDirectory(prefix="sedx-late-output-") as directory:
+                        root = Path(directory).resolve()
+                        store = root / "backup's store"
+                        store.mkdir()
+                        (root / "tmp").mkdir()
+                        first, side, tail = (root / name for name in ("first", "side", "tail"))
+                        first.write_bytes(b"x\n")
+                        side.write_bytes(b"old\n")
+                        tail.write_bytes(b"keep\n")
+                        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"),
+                                   TMPDIR=str(root / "tmp"))
+                        script = f"s/x/y/\n{command} side\n{command} tail"
+                        backup_args = ["--backup-dir", str(store)]
+                        with (store / ".lock").open("wb") as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX)
+                            with at_jobs_prompt([*args, *backup_args, script, "first"], root, env) as child:
+                                child.stdin.write(b"y\n")
+                                child.stdin.flush()
+                                deadline = time.monotonic() + 10
+                                while child.poll() is None and time.monotonic() < deadline:
+                                    if "lock" in Path(f"/proc/{child.pid}/wchan").read_text():
+                                        break
+                                    time.sleep(0.005)
+                                else:
+                                    raise AssertionError("SedX did not block on the backup lock")
+                                side.write_bytes(b"edit\n")
+                                fcntl.flock(lock, fcntl.LOCK_UN)
+                                report, diagnostic = child.communicate(timeout=10)
+                        assert child.returncode == 1 and len(json.loads(report)["files"]) == 1
+                        assert [path.read_bytes() for path in (first, side, tail)] == [b"y\n", b"edit\n", b"keep\n"]
+                        assert b"Already applied input edits to:" in diagnostic and b"first" in diagnostic
+                        assert b"Cannot publish script output side. Published: []. Untouched: [tail]." in diagnostic
+                        match = re.search(rb"Rollback with: (sedx rollback .+)", diagnostic)
+                        assert match, diagnostic
+                        recovery = shlex.split(os.fsdecode(match[1]))
+                        assert recovery[3:] == backup_args and b"Backup ID: " + os.fsencode(recovery[2]) in diagnostic
+                        rollback = subprocess.run(
+                            [cli, *recovery[1:]], cwd=root,
+                            env=env, capture_output=True, timeout=10,
+                        )
+                        assert rollback.returncode == 0, rollback
+                        assert [path.read_bytes() for path in (first, side, tail)] == [b"x\n", b"edit\n", b"keep\n"]
+                        assert not list((root / "tmp").iterdir())
+                        assert not list(root.rglob(".sedx-rewrite-*"))
+    print("New output directories: 288 confirmation cases. Late output failures: 48 cases with rollback")
+
+
 def check_expanding_replacement(target):
     with tempfile.TemporaryDirectory(prefix="sedx-expanding-") as directory:
         root = Path(directory)
@@ -973,5 +1102,6 @@ if __name__ == "__main__":
         check_source_tree(target)
         check_preparation_errors(target)
         check_staged_script_outputs(target)
+        check_new_output_parents_and_late_errors(target)
         check_expanding_replacement(target)
         check_short_line_memory(target)

@@ -481,6 +481,18 @@ impl WriteOutputs {
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn staged_output_paths(&self) -> Option<String> {
+        let staged = self.staged.as_ref()?.lock().expect("staged outputs lock");
+        (!staged.is_empty()).then(|| {
+            staged
+                .names()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.flush()?;
         self.outputs = Arc::default();
