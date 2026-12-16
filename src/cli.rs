@@ -390,6 +390,15 @@ enum ScriptSource {
     File(String),
 }
 
+#[derive(Debug)]
+pub(crate) struct BatchScriptReadError;
+
+impl std::fmt::Display for BatchScriptReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Cannot load batch script")
+    }
+}
+
 pub fn parse_args() -> Result<Args> {
     let mut matches = Cli::command().get_matches();
     let expression_indices: Vec<_> = matches
@@ -449,7 +458,18 @@ pub fn parse_args() -> Result<Args> {
                         ScriptSource::Expression(fragment) => expression.push_str(&fragment),
                         ScriptSource::File(path) => {
                             let fragment = std::fs::read_to_string(&path)
-                                .with_context(|| format!("Failed to read script file: {path}"))?;
+                                .with_context(|| format!("Failed to read script file: {path}"));
+                            let fragment = match fragment {
+                                Ok(fragment) => fragment,
+                                Err(error)
+                                    if cli.json
+                                        && cli.jobs.is_some()
+                                        && cli.expression.is_some() =>
+                                {
+                                    return Err(error.context(BatchScriptReadError));
+                                }
+                                Err(error) => return Err(error),
+                            };
                             let start = expression.len();
                             expression.push_str(&fragment);
                             if start != expression.len() {

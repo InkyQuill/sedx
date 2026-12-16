@@ -52,11 +52,14 @@ When `--jobs` is eligible, all workers share the same scratch budget and
 the coordinator still retains an ordered report. Linux reserves 12
 additional descriptor slots for each additional worker. CPU availability
 also caps the worker count. SedX admits a window of files whose estimated
-working set fits within `processing.max_memory_mb`. The estimate charges
-2 MiB plus 16 times the input size per file. A file that exceeds this estimate
-is processed on its own. Actual memory depends on line lengths, replacement
-expansion and the processor. The scratch and metadata limits continue to
-apply across the whole batch.
+working set fits within `processing.max_memory_mb`. The estimate includes a
+2 MiB allowance per file and scales with the maximum expansion of its literal
+replacements, buffers for explicit prints and previews awaiting collection.
+Replacements that can copy captures or contain escapes use one worker.
+A file whose estimate exceeds the window budget is prepared on its own.
+The window budget controls concurrency. A single file's actual memory use
+still depends on the processor and line lengths. The scratch and metadata
+limits apply across the whole batch.
 
 ## Verification and cleanup
 

@@ -1,7 +1,75 @@
+use crate::command::Command;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+
+pub(crate) struct ReplacementGrowth {
+    multiplier: u64,
+    extra: u64,
+    copies: u64,
+}
+
+impl ReplacementGrowth {
+    pub(crate) fn for_commands(commands: &[Command]) -> Self {
+        let mut growth = Self {
+            multiplier: 1,
+            extra: 0,
+            copies: 1,
+        };
+        for command in commands {
+            let Command::Substitution {
+                pattern,
+                replacement,
+                flags,
+                ..
+            } = command
+            else {
+                growth.multiplier = u64::MAX;
+                break;
+            };
+            if replacement.contains(['&', '$', '\\']) {
+                // Captures can copy arbitrary input, including outside a match
+                // in lookarounds. Serialize it rather than estimate by length.
+                growth.multiplier = u64::MAX;
+                break;
+            }
+            let replacement = replacement.len() as u64;
+            let plain_literal = !flags.case_insensitive
+                && !pattern.is_empty()
+                && pattern
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            let (factor, extra) = if plain_literal {
+                (replacement.div_ceil(pattern.len() as u64).max(1), 0)
+            } else {
+                // Allow a zero-width match at each byte boundary.
+                (replacement.saturating_add(1), replacement)
+            };
+            growth.multiplier = growth.multiplier.saturating_mul(factor);
+            growth.extra = growth.extra.saturating_mul(factor).saturating_add(extra);
+            if flags.print {
+                growth.copies += 1;
+            }
+        }
+        growth
+    }
+
+    pub(crate) fn working_set(&self, input: u64) -> u64 {
+        if self.multiplier == u64::MAX {
+            return u64::MAX;
+        }
+        // Include processor buffers and finished previews awaiting collection.
+        // Size+1 also covers the final line without a delimiter.
+        input
+            .saturating_add(1)
+            .saturating_mul(self.multiplier)
+            .saturating_add(self.extra)
+            .saturating_mul(16)
+            .saturating_mul(self.copies)
+            .saturating_add(2 * 1024 * 1024)
+    }
+}
 
 // Keep only one bounded window of unconsumed results. Jobs start in operand
 // order within it, and failures prevent later windows from being dispatched.
@@ -10,6 +78,7 @@ pub(crate) fn prepare_in_order<'a, T: Send>(
     sizes: &[u64],
     mut workers: usize,
     memory: u64,
+    working_set: impl Fn(u64) -> u64,
     prepare: impl Fn(&Path, u64) -> Result<T> + Sync,
     mut consume: impl FnMut(usize, T) -> Result<()>,
 ) -> std::result::Result<(), (&'a PathBuf, anyhow::Error)> {
@@ -18,13 +87,11 @@ pub(crate) fn prepare_in_order<'a, T: Send>(
         let mut end = start;
         let mut estimate = 0u64;
         for &size in sizes[start..].iter().take(workers) {
-            // Processors and reports can expand the input. This estimates the
-            // extra concurrency cost, while preserving the single-file path.
-            estimate =
-                estimate.saturating_add(size.saturating_mul(16).saturating_add(2 * 1024 * 1024));
-            if end > start && estimate > memory {
+            let required = working_set(size);
+            if end > start && required > memory.saturating_sub(estimate) {
                 break;
             }
+            estimate = estimate.saturating_add(required);
             end += 1;
         }
         if end == start + 1 {
@@ -91,8 +158,23 @@ pub(crate) fn prepare_in_order<'a, T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{cli::RegexFlavor, parser::Parser};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn estimates_composed_replacements_and_serializes_captures() {
+        let parser = Parser::new(RegexFlavor::BRE);
+        let estimate = |script: &str| {
+            ReplacementGrowth::for_commands(&parser.parse(script).unwrap()).working_set(8192)
+        };
+        assert!(estimate("s/old_name/new_name/g") < 3 * 1024 * 1024);
+        assert!(estimate("s/x/xxxx/g;s/x/xxxxxxxx/g") > estimate("s/x/xxxx/g"));
+        assert!(estimate("s/x/yyyy/p") > estimate("s/x/yyyy/"));
+        assert!(estimate("s/^/yyyy/g") > estimate("s/x/yyyy/g"));
+        assert!(estimate(&format!("s/x/{}/g", "y".repeat(1024))) > 16 * 1024 * 1024);
+        assert_eq!(estimate("s/x/&&/g"), u64::MAX);
+    }
 
     #[test]
     fn joins_in_flight_work_and_returns_first_operand_error() {
@@ -104,6 +186,7 @@ mod tests {
             &[0; 3],
             2,
             u64::MAX,
+            |_| 1,
             |path, _| -> Result<()> {
                 match path.to_str().unwrap() {
                     "first" => {
@@ -137,6 +220,7 @@ mod tests {
             &[1024 * 1024; 2],
             8,
             10 * 1024 * 1024,
+            |size| size * 16,
             |_, _| {
                 assert_eq!(thread::current().id(), coordinator);
                 Ok(())
@@ -155,6 +239,7 @@ mod tests {
             &[0; 3],
             2,
             u64::MAX,
+            |_| 1,
             |path, _| Ok(path.to_path_buf()),
             |index, path| {
                 assert_eq!(paths[index], path);

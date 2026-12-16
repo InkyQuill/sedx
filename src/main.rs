@@ -19,7 +19,7 @@ mod transliteration;
 use anyhow::{Context, Result};
 use backup_manager::BackupManager;
 use batch_resources::{ScratchBudget, ScratchFile};
-use cli::{Args, BackupAction, RegexFlavor, parse_args};
+use cli::{Args, BackupAction, BatchScriptReadError, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
@@ -38,26 +38,13 @@ use std::process::{Command as ProcessCommand, ExitCode};
 use std::thread;
 
 fn main() -> Result<ExitCode> {
-    let args = parse_args()?;
-
-    // Initialize debug logging early (before any operations)
-    let log_path = if let Args::Execute { .. } = args {
-        let config = load_config();
-        match config {
-            Ok(cfg) => {
-                let debug_enabled = cfg.processing.debug.unwrap_or(false);
-                init_debug_logging(debug_enabled)?
-            }
-            Err(_) => None,
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(error) if error.is::<BatchScriptReadError>() => {
+            return report_startup_error(error, "", true, true);
         }
-    } else {
-        None
+        Err(error) => return Err(error),
     };
-
-    if let Some(ref path) = log_path {
-        tracing::info!("Debug logging enabled. Log file: {}", path.display());
-    }
-
     match args {
         Args::Execute {
             expression,
@@ -76,6 +63,24 @@ fn main() -> Result<ExitCode> {
             quiet,
             json,
         } => {
+            let config = load_config();
+            if let Ok(config) = &config {
+                match init_debug_logging(config.processing.debug.unwrap_or(false)) {
+                    Ok(Some(path)) => {
+                        tracing::info!("Debug logging enabled. Log file: {}", path.display());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return report_startup_error(
+                            error,
+                            &expression,
+                            json,
+                            jobs.is_some() && !files.is_empty(),
+                        );
+                    }
+                }
+                emit_compatibility_warnings(&expression, regex_flavor, config);
+            }
             let parser = Parser::new(regex_flavor).with_script_sources(
                 &expression,
                 script_boundaries,
@@ -84,6 +89,12 @@ fn main() -> Result<ExitCode> {
             if files.is_empty() {
                 execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {
+                let config = match config {
+                    Ok(config) => config,
+                    Err(error) => {
+                        return report_startup_error(error, &expression, json, jobs.is_some());
+                    }
+                };
                 return execute_command(
                     &expression,
                     &parser,
@@ -99,6 +110,7 @@ fn main() -> Result<ExitCode> {
                     backup_dir,
                     quiet,
                     json,
+                    config,
                 );
             }
         }
@@ -158,10 +170,6 @@ fn execute_stdin(
     quiet: bool,
     dry_run: bool,
 ) -> Result<()> {
-    if let Ok(config) = load_config() {
-        emit_compatibility_warnings(expression, regex_flavor, &config);
-    }
-
     let commands = parser
         .parse(expression)
         .context("Failed to parse expression")?;
@@ -196,32 +204,24 @@ fn execute_command(
     backup_dir: Option<String>,
     quiet: bool,
     json: bool,
+    config: config::Config,
 ) -> Result<ExitCode> {
-    let config = load_config()?;
     let backup_dir = backup_dir.or_else(|| config.backup.backup_dir.clone());
-    emit_compatibility_warnings(expression, regex_flavor, &config);
     let commands = match parser
         .parse(expression)
         .context("Failed to parse expression")
     {
         Ok(commands) => commands,
-        Err(error) if jobs.is_some() => {
-            eprintln!("{error:#}");
-            return report_empty_failure(expression, json);
-        }
-        Err(error) => return Err(error),
+        Err(error) => return report_startup_error(error, expression, json, jobs.is_some()),
     };
 
     if let Err(error) = path_policy::validate_script(&commands) {
-        if jobs.is_some() {
-            eprintln!("{error:#}");
-            return report_empty_failure(expression, json);
-        }
-        return Err(error);
+        return report_startup_error(error, expression, json, jobs.is_some());
     }
-    let mut independent = jobs.is_some() && commands.iter().all(|command| {
+    let independent_script = jobs.is_some() && commands.iter().all(|command| {
         matches!(command, Command::Substitution { pattern, range: None, .. } if !pattern.is_empty())
     });
+    let mut independent = independent_script;
     let can_rewrite =
         commands_can_modify_files(&commands) || quiet && contains_explicit_print(&commands);
     let has_quit = contains_quit(&commands);
@@ -245,33 +245,22 @@ fn execute_command(
     let mut file_paths = Vec::new();
     let mut identities = HashSet::new();
     let mut sizes = Vec::new();
+    let mut input_error = None;
     for f in files {
-        let path = PathBuf::from(f);
-        let metadata = match path_policy::validate_operand(&path) {
-            Ok(Some(metadata)) => Some(metadata),
-            Ok(None) if jobs.is_none() => None,
-            Ok(None) => {
-                return report_processing_error(
-                    &path,
-                    &io::Error::from(io::ErrorKind::NotFound).into(),
-                    expression,
-                    json,
-                );
-            }
-            Err(error) if jobs.is_some() => {
-                return report_processing_error(&path, &error, expression, json);
-            }
-            Err(error) => return Err(error),
-        };
-        let path = if jobs.is_some() {
-            match fs::canonicalize(&path) {
-                Ok(path) => path,
-                Err(error) => {
-                    return report_processing_error(&path, &error.into(), expression, json);
+        let operand = PathBuf::from(f);
+        let (path, metadata) = if jobs.is_some() {
+            match path_policy::resolve_readable_operand(&operand) {
+                Ok((path, metadata)) => (path, Some(metadata)),
+                Err(error) if independent_script => {
+                    // Earlier independent preparations can still fail before this operand.
+                    input_error = Some((operand, error));
+                    break;
                 }
+                Err(error) => return report_processing_error(&operand, &error, expression, json),
             }
         } else {
-            fs::canonicalize(&path).unwrap_or(path)
+            path_policy::validate_operand(&operand)?;
+            (fs::canonicalize(&operand).unwrap_or(operand), None)
         };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
@@ -296,6 +285,12 @@ fn execute_command(
             }
             file_paths.push(path);
         }
+    }
+
+    if file_paths.is_empty()
+        && let Some((path, error)) = input_error
+    {
+        return report_processing_error(&path, &error, expression, json);
     }
 
     drop(seen);
@@ -407,6 +402,7 @@ fn execute_command(
     };
 
     if independent {
+        let growth = parallel_prepare::ReplacementGrowth::for_commands(&commands);
         let workers = jobs
             .map_or(1, NonZeroUsize::get)
             .min(descriptor_limit)
@@ -416,6 +412,7 @@ fn execute_command(
             &sizes,
             workers,
             max_mem_bytes,
+            |size| growth.working_set(size),
             |path, size| {
                 preparation.file(
                     path,
@@ -461,6 +458,9 @@ fn execute_command(
         }
     }
 
+    if let Some((path, error)) = input_error {
+        return report_processing_error(&path, &error, expression, json);
+    }
     if let Err(error) = write_outputs.flush() {
         return report_apply_error(error, expression, json, jobs.is_some(), false);
     }
@@ -743,7 +743,16 @@ fn report_apply_error(
     new_batch: bool,
     preview_shown: bool,
 ) -> Result<ExitCode> {
-    if new_batch && !preview_shown {
+    report_startup_error(error, expression, json, new_batch && !preview_shown)
+}
+
+fn report_startup_error(
+    error: anyhow::Error,
+    expression: &str,
+    json: bool,
+    batch: bool,
+) -> Result<ExitCode> {
+    if batch {
         eprintln!("{error:#}");
         report_empty_failure(expression, json)
     } else {

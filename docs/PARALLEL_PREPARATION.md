@@ -117,6 +117,59 @@ blocks for both the sequential CLI and four requested workers.
 The production measurements include 912 complete trials. All variants
 within each comparison produced identical JSON digests.
 
+### Retest after accounting for replacement growth
+
+The CLI was retested on Btrfs with zstd, fresh inputs for every trial, and
+three repetitions with a rotating starting variant. The copied source tree
+contained 33 Rust files, 18 of which changed. Times are median seconds
+[minimum–maximum]. Each series produced identical JSON for every variant.
+
+| Workload with zstd | Processor | Sequential | Jobs 1 | Jobs 2 | Jobs 4 | Jobs 8 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 × 1 MiB | Auto | 2.057 [1.889–2.269] | 1.787 [1.745–1.987] | 1.380 [1.242–1.571] | 0.953 [0.879–1.528] | 0.877 [0.836–1.470] |
+| 100 × 1 MiB | Streaming | 1.882 [1.758–2.144] | 1.953 [1.890–2.221] | 1.527 [1.272–2.179] | 0.976 [0.880–1.105] | 0.903 [0.805–1.104] |
+| 100 × 1 MiB | In memory | 1.619 [1.618–1.733] | 1.568 [1.558–1.617] | 1.120 [1.119–1.192] | 0.842 [0.828–0.890] | 0.795 [0.790–0.880] |
+| 1,000 × 4 KiB | Auto | 1.402 [1.258–1.447] | 2.290 [1.519–2.423] | 1.616 [1.606–1.905] | 1.514 [1.446–1.814] | 1.375 [1.221–1.567] |
+| 1,000 × 4 KiB | Streaming | 1.572 [1.315–1.839] | 1.614 [1.396–1.777] | 1.537 [1.247–1.884] | 1.304 [1.163–1.776] | 1.750 [1.180–1.889] |
+| 1,000 × 4 KiB | In memory | 1.198 [1.196–1.809] | 1.205 [1.171–1.270] | 1.182 [1.166–1.293] | 1.132 [1.116–1.186] | 1.123 [1.096–1.133] |
+| Source tree | Auto | 0.052 [0.052–0.053] | 0.057 [0.056–0.200] | 0.048 [0.048–0.054] | 0.044 [0.043–0.044] | 0.041 [0.041–0.041] |
+| Source tree | Streaming | 0.053 [0.052–0.057] | 0.053 [0.052–0.057] | 0.050 [0.049–0.058] | 0.046 [0.044–0.049] | 0.045 [0.040–0.052] |
+| Source tree | In memory | 0.055 [0.052–0.055] | 0.057 [0.052–0.059] | 0.051 [0.051–0.054] | 0.045 [0.045–0.046] | 0.042 [0.038–0.042] |
+
+With four workers, the priority workload saved 53.7% in auto, 48.2% with
+streaming forced, and 48.0% in memory. In auto the peak RSS was 20.5 MiB
+in both variants, sampled descriptors rose from 9 to 24 and temporary
+files and the archive occupied 307.64 MiB in both variants. In memory peak
+RSS rose from 20.5 to 40.0 MiB and sampled descriptors from 7 to 10.
+The benchmark observed four worker threads and the coordinator in each
+priority mode. The automatic processor on the copied source tree saved
+15.7% with four workers. On 1,000 small files with zstd, every combination
+of worker count and processor stayed below 20% savings. Short runs can
+finish between descriptor and temporary space samples.
+
+Single-repeat smoke runs also covered preview and apply across the three
+processor selections, mixed files with zstd, and the zero-match and
+rare-match profiles. On 100 files of 1 MiB the plain literal search still
+ran on four workers. The BRE pattern profile ran one file at a time
+because the estimator allows a replacement at every byte boundary for
+patterns whose consumed width it cannot prove. This raises each 1 MiB
+file's estimate above the 100 MiB window budget.
+
+All 354 runs in this retest produced matching JSON within their series.
+The eight 128 MiB files with rare matches were prepared one at a time at
+every requested worker count. With zstd the sequential trial took 11.752 s
+and the four-job trial took 11.829 s. Both peaked at eight sampled descriptors
+and 2.02 GiB of temporary and archive space.
+
+The final release build repeated the priority auto/zstd series (15 trials).
+Median seconds [minimum–maximum] were 1.742 [1.731–1.777] sequentially,
+1.737 [1.701–1.750] with one job, 1.195 [1.158–1.306] with two,
+0.862 [0.846–0.881] with four, and 0.775 [0.767–0.809] with eight.
+Four jobs saved 50.5%. Peak RSS was 20.6 MiB in both the sequential and
+four-job trials. The sampled descriptor peak rose from 9 to 23, and the
+temporary files and archive occupied 307.64 MiB in both cases.
+All 15 reports had the same JSON digest.
+
 ## Prototype research
 
 Measured base was `ba9454b2a9cbce27c31aea5dd965dd0930490561` on Linux

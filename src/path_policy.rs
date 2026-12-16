@@ -128,6 +128,14 @@ pub(crate) fn open_input(path: &Path) -> Result<File> {
     open_input_with(path, OpenOptions::new().read(true))
 }
 
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn resolve_readable_operand(path: &Path) -> Result<(PathBuf, Metadata)> {
+    let file = open_input(path)?;
+    let resolved = fs::canonicalize(path)?;
+    let metadata = file.metadata()?;
+    Ok((resolved, metadata))
+}
+
 pub(crate) fn open_for_setting_permissions(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);

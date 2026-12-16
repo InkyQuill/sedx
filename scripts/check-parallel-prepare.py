@@ -547,6 +547,108 @@ def check_source_tree(target):
         print(f"Source tree: {len(files)} Rust files, {len(changed)} changed, GNU bytes and zstd rollback")
 
 
+def check_preparation_errors(target):
+    with tempfile.TemporaryDirectory(prefix="sedx-preparation-errors-") as directory:
+        root = Path(directory)
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
+        cli = target / "sedx"
+        unreadable = root / "unreadable"
+        valid = root / "valid"
+        invalid = root / "utf16"
+        for path in (unreadable, valid):
+            path.write_bytes(b"x\n")
+        unreadable.chmod(0)
+        invalid.write_bytes(b"\xff\xfex\0\n\0")
+        missing = root / "missing"
+        folder = root / "folder"
+        folder.mkdir()
+        link = root / "symlink"
+        link.symlink_to(valid)
+
+        def fail(*args, dialect=("-B",)):
+            result = subprocess.run([cli, *dialect, "--json", *args], env=env,
+                                    capture_output=True, timeout=15)
+            assert result.returncode == 1, (args, result.stderr)
+            assert json.loads(result.stdout)["files"] == [], (args, result.stdout)
+            assert valid.read_bytes() == b"x\n"
+            assert not list(root.rglob(".sedx-rewrite-*"))
+            assert not list(root.rglob("operation.json"))
+            return result.stderr
+
+        processors = ((), ("--streaming",), ("--no-streaming",))
+        for jobs in (1, 2, 4, 8):
+            for mode in processors:
+                options = ("--jobs", str(jobs), *mode)
+                for later in (missing, folder, link):
+                    first_files = (invalid,) if os.geteuid() == 0 else (unreadable, invalid)
+                    for first in first_files:
+                        for pair in ((first, later), (later, first)):
+                            dialect = () if first == invalid else ("-B",)
+                            error = fail(*options, "s/x/y/", *pair, valid, dialect=dialect)
+                            assert os.fsencode(pair[0]) in error, (pair, error)
+
+        script = root / "script.sed"
+        for jobs in (1, 8):
+            options = ("--jobs", str(jobs))
+            script.unlink(missing_ok=True)
+            assert b"Failed to read script file" in fail(*options, "-f", script, valid)
+            script.write_bytes(b"\xff")
+            assert b"Failed to read script file" in fail(*options, "-f", script, valid)
+            if os.geteuid() != 0:
+                script.write_bytes(b"s/x/y/")
+                script.chmod(0)
+                assert b"Failed to read script file" in fail(*options, "-f", script, valid)
+            assert b"Failed to parse expression" in fail(*options, "s/x", valid)
+
+        config = root / "home/.sedx/config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("[processing\n")
+        for jobs in (1, 8):
+            assert b"config.toml" in fail("--jobs", str(jobs), "s/x/y/", valid)
+        print("Preparation errors: first invalid operand, one JSON on script and config errors")
+
+
+def check_expanding_replacement(target):
+    with tempfile.TemporaryDirectory(prefix="sedx-expanding-") as directory:
+        root = Path(directory)
+        home = root / "home"
+        config = home / ".sedx/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[processing]\nmax_memory_mb=16\n")
+        env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(home), TMPDIR=str(root))
+        cli = target / "sedx"
+        inputs = [root / f"input-{i}" for i in range(8)]
+        before = b"x" * 8192 + b"\n"
+        script = "s/x/" + "y" * 1024 + "/g"
+        reference = subprocess.run(["sed", script], input=before, env=env,
+                                   capture_output=True, check=True, timeout=15)
+        expected = b"y" * (8192 * 1024) + b"\n"
+        assert reference.stdout == expected and not reference.stderr
+
+        for mode, megabytes in (((), 150), (("--streaming",), 150), (("--no-streaming",), 220)):
+            def limit_memory():
+                limit = megabytes * 1024 * 1024
+                resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+            for options, final in ((("--dry-run",), before), (("--no-backup", "--force"), expected)):
+                baseline = None
+                for jobs in ((), ("--jobs", "1"), ("--jobs", "8")):
+                    for path in inputs:
+                        path.write_bytes(before)
+                    result = subprocess.run(
+                        [cli, "-B", "--json", "--context=0", *mode, *options, *jobs, script, *inputs],
+                        env=env, capture_output=True, preexec_fn=limit_memory, timeout=120,
+                    )
+                    assert result.returncode == 0, (mode, jobs, result.returncode, result.stderr)
+                    if baseline is None:
+                        baseline = result.stdout
+                        assert len(json.loads(baseline)["files"]) == len(inputs)
+                    assert result.stdout == baseline
+                    assert all(path.read_bytes() == final for path in inputs)
+                    assert not list(root.rglob(".sedx-rewrite-*"))
+        print("Expanding replacement: GNU bytes, preview and apply under RLIMIT_AS in all processors")
+
+
 def check_low_space(target):
     """Run on a new 1 MiB scratch filesystem for each processor."""
     with tempfile.TemporaryDirectory(prefix="sedx-batch-space-") as directory:
@@ -587,3 +689,5 @@ if __name__ == "__main__":
         check(target, jobs=8)
         check_matrix(target)
         check_source_tree(target)
+        check_preparation_errors(target)
+        check_expanding_replacement(target)
