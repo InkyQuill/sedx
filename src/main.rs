@@ -474,7 +474,11 @@ fn execute_command(
     }
 
     if let Err(error) = write_outputs.finish() {
-        return report_apply_error(error, expression, json, jobs.is_some(), false);
+        if !json && jobs.is_none() {
+            return Err(error);
+        }
+        eprintln!("{error:#}");
+        return report_empty_failure(expression, json);
     }
     if let Some((path, error)) = input_error {
         return report_processing_error(&path, &error, expression, json);
