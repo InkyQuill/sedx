@@ -158,16 +158,27 @@ fn default_streaming() -> Option<bool> {
 
 /// Get the configuration file path
 pub fn config_file_path() -> Result<PathBuf> {
-    let home_dir = crate::backup_manager::sedx_home()?;
-    let config_dir = home_dir.join(".sedx");
-    fs::create_dir_all(&config_dir).with_context(|| {
-        format!(
-            "Failed to create config directory: {}",
-            config_dir.display()
-        )
-    })?;
+    Ok(config_directory_at(&crate::backup_manager::sedx_home()?)?.join("config.toml"))
+}
 
-    Ok(config_dir.join("config.toml"))
+fn config_directory_at(state_dir: &std::path::Path) -> Result<PathBuf> {
+    use crate::path_policy::create_directory;
+
+    if !state_dir.try_exists()? {
+        create_directory(state_dir)?;
+    }
+    let directory = state_dir.canonicalize()?.join(".sedx");
+    create_directory(&directory)?;
+    Ok(directory)
+}
+
+fn write_config_file(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write;
+
+    let mut file = crate::path_policy::open_private_output(path)?;
+    file.set_len(0)?;
+    file.write_all(content.as_bytes())?;
+    Ok(())
 }
 
 /// Get the default configuration file content with comments
@@ -224,7 +235,7 @@ debug = false
 pub fn save_default_config() -> Result<()> {
     let config_path = config_file_path()?;
 
-    fs::write(&config_path, get_default_config_content()).with_context(|| {
+    write_config_file(&config_path, get_default_config_content()).with_context(|| {
         format!(
             "Failed to write default config file: {}",
             config_path.display()
@@ -243,14 +254,10 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
-    use crate::path_policy::{create_directory, open_regular_file, validate_file};
+    use crate::path_policy::{open_regular_file, validate_file};
     use std::io::{Read, Write};
 
-    if !state_dir.try_exists()? {
-        create_directory(state_dir)?;
-    }
-    let directory = state_dir.canonicalize()?.join(".sedx");
-    create_directory(&directory)?;
+    let directory = config_directory_at(state_dir)?;
     let path = directory.join("config.toml");
 
     if validate_file(&path)?.is_none() {
@@ -301,7 +308,7 @@ pub fn save_config(config: &Config) -> Result<()> {
 
     let config_str = toml::to_string_pretty(config).context("Failed to serialize config")?;
 
-    fs::write(&config_path, config_str)
+    write_config_file(&config_path, &config_str)
         .with_context(|| format!("Failed to write config file: {}", config_path.display()))?;
 
     Ok(())
