@@ -349,7 +349,8 @@ fn validate_backup_id(id: &str) -> Result<()> {
             && id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
-        "Invalid backup ID: {id}"
+        "Invalid backup ID: {}",
+        visible(id)
     );
     Ok(())
 }

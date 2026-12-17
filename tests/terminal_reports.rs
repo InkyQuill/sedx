@@ -172,6 +172,21 @@ fn parser_regex_and_argument_errors_keep_readable_context() {
     assert!(report(&result.get_output().stderr).contains(r"\x1b"));
 }
 
+#[test]
+fn restore_commands_escape_controls_in_invalid_backup_ids() {
+    let home = TempDir::new().unwrap();
+    for command in [&["rollback"][..], &["backup", "restore"][..]] {
+        sedx_isolated(home.path())
+            .env("LC_ALL", "C")
+            .args(command)
+            .arg("bad\nname\r\x1b[2J")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("Error: Invalid backup ID: bad\\nname\\r\\x1b[2J\n");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn filenames_are_escaped_in_reports_but_preserved_in_json() {
