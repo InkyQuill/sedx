@@ -283,3 +283,71 @@ fn preview_keeps_generated_listing_line_breaks() {
         assert!(report(&result.get_output().stdout).ends_with("abcd\\\nefgh$\n"));
     }
 }
+
+#[test]
+fn regex_suggestions_escape_pattern_controls_without_breaking_diagnostic_layout() {
+    let home = TempDir::new().unwrap();
+    for (flags, opener, closer) in [
+        (&["-E"][..], '(', ')'),
+        (&[][..], '(', ')'),
+        (&[][..], '[', ']'),
+    ] {
+        let pattern = format!("abc\r\t\\\n{opener}");
+        let result = sedx_isolated(home.path())
+            .args(flags)
+            .arg(format!("s/{pattern}/X/"))
+            .write_stdin("abc\n")
+            .assert()
+            .failure()
+            .code(1);
+        let stderr = report(&result.get_output().stderr);
+        let pattern = format!(r"abc\r\t\\n{opener}");
+        assert!(
+            stderr.contains(&format!("  Pattern: \"{pattern}\"\n")),
+            "{stderr:?}"
+        );
+        assert!(
+            stderr.lines().any(|line| line.starts_with("  Suggestion: ")
+                && line.ends_with(&format!("Pattern: \"{pattern}{closer}\""))),
+            "{stderr:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn public_file_formatter_preserves_listing_wraps_and_escapes_user_line_breaks() {
+    use sedx::diff_formatter::DiffFormatter;
+    use sedx::{FileProcessor, Parser, RegexFlavor, StreamProcessor};
+
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("input\nname");
+    fs::write(&path, "abcd\\\nefgh$\n").unwrap();
+    // N joins the two records. The explicit print resembles a wrapped listing,
+    // but its LF came from the data. The l command escapes that LF and wraps.
+    let script = "N;p;l 5;F";
+    for streaming in [false, true] {
+        let commands = Parser::new(RegexFlavor::BRE).parse(script).unwrap();
+        let diff = if streaming {
+            StreamProcessor::with_regex_flavor(commands, RegexFlavor::BRE)
+                .with_dry_run(true)
+                .process_streaming_forced(&path)
+                .unwrap()
+        } else {
+            let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::BRE);
+            processor.set_dry_run(true);
+            processor.process_file_with_context(&path).unwrap()
+        };
+        let listed = "abcd\\\n\\\\\\n\\\nefgh\\\n$$";
+        assert_eq!(
+            diff.printed_lines,
+            ["abcd\\\nefgh$", listed, path.to_str().unwrap()]
+        );
+        let path = path.to_str().unwrap().replace('\n', r"\n");
+        let text = DiffFormatter::format_diff_with_context(&diff, 0, script);
+        assert_eq!(
+            text,
+            format!("{path}\n{}\n{listed}\n{path}\n", r"abcd\\nefgh$")
+        );
+    }
+}

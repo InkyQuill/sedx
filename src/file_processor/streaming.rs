@@ -768,6 +768,7 @@ impl StreamProcessor {
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines = Vec::new();
+        let mut listing_wraps = Vec::new();
         let commands = self.commands.clone(); // Clone once per stream
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
@@ -1059,6 +1060,9 @@ impl StreamProcessor {
                     Command::List { width, .. } => {
                         self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
+                        if listed.contains('\n') {
+                            listing_wraps.push(printed_lines.len());
+                        }
                         self.record_print(&mut printed_lines, &listed, true);
                     }
                     Command::PrintLineNumber { .. } => {
@@ -1289,6 +1293,7 @@ impl StreamProcessor {
             changes,
             all_lines: Vec::new(),
             printed_lines,
+            listing_wraps,
             is_streaming: true,
         })
     }

@@ -186,7 +186,7 @@ impl EnhancedRegexError {
                 Some(format!(
                     "Add a closing '{}' to match the opening '{}' at position {}. \
                     Pattern: \"{}{}\"",
-                    closer, delimiter, position, pattern, closer
+                    closer, delimiter, position, visible(pattern), closer
                 ))
             }
 
@@ -227,12 +227,14 @@ impl EnhancedRegexError {
                     ("|", RegexFlavor::BRE) => Some("In BRE mode (-B), '|' is a literal character. \
                             Use '\\|' for alternation, or use -E for ERE mode.".to_string()),
                     // Generic escape issues
-                    (seq, _) => Some(format!(
-                        "The escape sequence '{}' is not recognized. \
+                    (seq, _) => {
+                        let seq = visible(seq);
+                        Some(format!(
+                            "The escape sequence '{seq}' is not recognized. \
                             In PCRE mode, common escapes are: \\n, \\t, \\r, \\xHH, \\uHHHH, \\x{{HHHHHH}}. \
-                            For a literal '{}', use '\\{}'.",
-                        seq, seq, seq
-                    )),
+                            For a literal '{seq}', use '\\{seq}'."
+                        ))
+                    }
                 }
             }
 
@@ -285,7 +287,7 @@ impl EnhancedRegexError {
 
             RegexErrorType::Other { message } => Some(format!(
                 "Error: {}. For help, visit: https://docs.rs/regex/latest/regex/",
-                message
+                visible(message)
             )),
         }
     }

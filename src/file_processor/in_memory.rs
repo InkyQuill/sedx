@@ -362,6 +362,7 @@ fn diff_around_pattern_edits(
 pub struct FileProcessor {
     commands: Vec<Command>,
     printed_lines: Vec<String>,
+    listing_wraps: Vec<usize>,
     escape_preview_prints: bool,
     hold_space: String,
     hold_terminated: bool,
@@ -722,6 +723,7 @@ impl FileProcessor {
         Self {
             commands,
             printed_lines: Vec::new(),
+            listing_wraps: Vec::new(),
             escape_preview_prints: false,
             hold_space: String::new(),
             hold_terminated: true,
@@ -802,6 +804,7 @@ impl FileProcessor {
             changes: Vec::new(),
             all_lines: Vec::new(),
             printed_lines: self.printed_lines.clone(),
+            listing_wraps: self.listing_wraps.clone(),
             is_streaming: false,
         };
         let mut new_text = render_records(&output)?;
@@ -1388,7 +1391,11 @@ impl FileProcessor {
                     }
                     reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
                     let text = display_text(&text, self.sub_engine.byte_mode());
-                    let text = if self.escape_preview_prints && !matches!(kind, CycleOutput::List) {
+                    let is_listing = matches!(kind, CycleOutput::List);
+                    if is_listing && text.contains('\n') {
+                        self.listing_wraps.push(self.printed_lines.len());
+                    }
+                    let text = if self.escape_preview_prints && !is_listing {
                         visible(&text).into_owned()
                     } else {
                         text

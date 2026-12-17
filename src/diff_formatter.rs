@@ -1,6 +1,6 @@
 use crate::batch_resources::{ScratchBudget, ScratchFile};
 use crate::file_processor::{ChangeType, FileDiff, LineChange};
-use crate::terminal_text::visible;
+use crate::terminal_text::{visible, visible_lines};
 use colored::*;
 use serde::Serialize;
 use std::io::{self, BufWriter, IsTerminal, Seek, Write};
@@ -183,11 +183,13 @@ impl DiffFormatter {
                 output.push_str(&format!("{path}\n"));
             }
 
-            for line in &diff.printed_lines {
-                let line = if escape_prints {
-                    visible(line)
-                } else {
+            for (index, line) in diff.printed_lines.iter().enumerate() {
+                let line = if !escape_prints {
                     line.as_str().into()
+                } else if diff.listing_wraps.binary_search(&index).is_ok() {
+                    visible_lines(line)
+                } else {
+                    visible(line)
                 };
                 if use_color {
                     output.push_str(&format!("{}\n", line.white()));
@@ -519,6 +521,7 @@ mod tests {
             changes,
             all_lines,
             printed_lines: Vec::new(),
+            listing_wraps: Vec::new(),
             is_streaming: false,
         }
     }
@@ -666,6 +669,7 @@ mod tests {
             changes,
             all_lines: vec![], // Empty for streaming mode
             printed_lines: vec![],
+            listing_wraps: Vec::new(),
             is_streaming: true, // Streaming mode
         };
 
@@ -684,6 +688,7 @@ mod tests {
             changes: vec![],
             all_lines: vec![],
             printed_lines: vec!["printed line 1".to_string(), "printed line 2".to_string()],
+            listing_wraps: Vec::new(),
             is_streaming: false,
         };
 
