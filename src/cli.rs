@@ -301,11 +301,12 @@ EXAMPLES:
 
 Displays the full metadata for a backup including expression, timestamp,
 and all files that were backed up.
+Use a full ID or a unique prefix. Use sedx backup list to see full IDs.
 
 EXAMPLES:
   sedx backup show 20250110-120000-abc123    Show specific backup")]
     Show {
-        /// Backup ID
+        /// Full backup ID or unique prefix
         #[arg(value_name = "ID")]
         id: String,
     },
@@ -329,11 +330,12 @@ EXAMPLES:
 
 Permanently deletes a backup and frees disk space.
 Use with caution - this cannot be undone.
+Use a full ID or a unique prefix. Use sedx backup list to see full IDs.
 
 EXAMPLES:
   sedx backup remove 20250110-120000-abc123    Remove backup")]
     Remove {
-        /// Backup ID
+        /// Full backup ID or unique prefix
         #[arg(value_name = "ID")]
         id: String,
 

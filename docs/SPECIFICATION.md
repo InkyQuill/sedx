@@ -212,6 +212,8 @@ The store lock serializes snapshot publication and edits with restore, removal a
 | `backup status`, `status` | Displays the store path, volume, count, retention limits, and scheduling information. |
 | `backup schedule enable/disable/status` | Registers, removes, or inspects daily cleanup for the selected store. Repeating enable updates the executable and state directory for that store. |
 
+`backup show` and `backup remove` prefer an exact ID and also accept a nonempty prefix that matches one backup. An ambiguous prefix fails before displaying metadata or prompting for removal. `-f` and `--force` skip only the removal prompt. Use `sedx backup list` to find the full ID. When supplying an ID to `backup restore` or `rollback`, use the full ID.
+
 The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and backup management. `SEDX_HOME` selects the home containing `.sedx/` for configuration and the default store. A scheduled job records the absolute executable, store and configuration home. Changing the store path creates a separate registration. Disable the old registration with its original path before moving or uninstalling SedX.
 
 ## Configuration
