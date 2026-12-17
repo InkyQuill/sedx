@@ -170,6 +170,172 @@ fn new_backup_objects_are_private_and_restore_preserves_target_modes() {
     }
 }
 
+// The longer ID sorts first so a first-prefix match would select it over
+// the shorter exact ID. Fixed legacy IDs also avoid a calendar boundary.
+const LONG_BACKUP_ID: &str = "202612-abcd";
+const SHORT_BACKUP_ID: &str = "202612-a";
+
+fn backup_selection_fixture() -> TempDir {
+    let home = TempDir::new().unwrap();
+    let input = write_file(home.path(), "input.txt", "edited\n");
+    for (id, timestamp) in [
+        (LONG_BACKUP_ID, "2026-12-17T12:00:00Z"),
+        (SHORT_BACKUP_ID, "2026-12-17T13:00:00Z"),
+    ] {
+        let archive = backups_dir(home.path()).join(id);
+        std::fs::create_dir_all(&archive).unwrap();
+        let payload = write_file(&archive, "input.txt", id);
+        let metadata = serde_json::json!({
+            "id": id,
+            "timestamp": timestamp,
+            "expression": "",
+            "files": [{"original_path": input, "backup_path": payload}],
+        });
+        write_file(&archive, "operation.json", &metadata.to_string());
+    }
+    home
+}
+
+fn backup_selection_state(home: &std::path::Path) -> Vec<Vec<u8>> {
+    [LONG_BACKUP_ID, SHORT_BACKUP_ID]
+        .into_iter()
+        .flat_map(|id| {
+            let archive = backups_dir(home).join(id);
+            ["operation.json", "input.txt"].map(|name| std::fs::read(archive.join(name)).unwrap())
+        })
+        .chain([std::fs::read(home.join("input.txt")).unwrap()])
+        .collect()
+}
+
+#[test]
+fn backup_show_and_remove_reject_unresolved_ids() {
+    let home = backup_selection_fixture();
+    let before = backup_selection_state(home.path());
+    for (id, diagnostic) in [
+        ("202612", "Ambiguous backup ID prefix \"202612\""),
+        ("missing", "Backup not found: \"missing\""),
+        ("", "Backup ID cannot be empty"),
+    ] {
+        for action in [
+            &["show"][..],
+            &["remove"],
+            &["remove", "--force"],
+            &["remove", "-f"],
+        ] {
+            let result = sedx_isolated(home.path())
+                .arg("backup")
+                .args(action)
+                .arg(id)
+                .write_stdin("y\n")
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic));
+            if id == "202612" {
+                result.stderr(predicate::str::contains("sedx backup list"));
+            }
+            assert_eq!(backup_selection_state(home.path()), before);
+            sedx_isolated(home.path())
+                .args(["backup", "list"])
+                .assert()
+                .success()
+                .stdout(format!("{LONG_BACKUP_ID}\n{SHORT_BACKUP_ID}\n"));
+        }
+    }
+}
+
+#[test]
+fn backup_show_and_remove_select_unique_prefix_or_exact_id() {
+    for (id, selected, remaining) in [
+        ("202612-ab", LONG_BACKUP_ID, SHORT_BACKUP_ID),
+        (LONG_BACKUP_ID, LONG_BACKUP_ID, SHORT_BACKUP_ID),
+        (SHORT_BACKUP_ID, SHORT_BACKUP_ID, LONG_BACKUP_ID),
+    ] {
+        for force in [false, true] {
+            let home = backup_selection_fixture();
+            sedx_isolated(home.path())
+                .args(["backup", "show", id])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!("id: \"{selected}\"")));
+
+            let prompt = format!("Remove backup {selected}? [y/N] ");
+            let mut remove = sedx_isolated(home.path());
+            remove.args(["backup", "remove", id]);
+            if force {
+                remove
+                    .arg("--force")
+                    .assert()
+                    .success()
+                    .stdout("Backup removed.\n");
+            } else {
+                remove
+                    .write_stdin("y\n")
+                    .assert()
+                    .success()
+                    .stdout(format!("{prompt}Backup removed.\n"));
+            }
+            assert!(!backups_dir(home.path()).join(selected).exists());
+            sedx_isolated(home.path())
+                .args(["backup", "list"])
+                .assert()
+                .success()
+                .stdout(format!("{remaining}\n"));
+            assert_eq!(read_file(&home.path().join("input.txt")), "edited\n");
+        }
+    }
+}
+
+#[test]
+fn backup_remove_preserves_archives_when_confirmation_is_declined() {
+    let home = backup_selection_fixture();
+    let before = backup_selection_state(home.path());
+    for id in ["202612-ab", SHORT_BACKUP_ID] {
+        let selected = if id == SHORT_BACKUP_ID {
+            SHORT_BACKUP_ID
+        } else {
+            LONG_BACKUP_ID
+        };
+        for answer in ["n\n", "\n", ""] {
+            sedx_isolated(home.path())
+                .args(["backup", "remove", id])
+                .write_stdin(answer)
+                .assert()
+                .success()
+                .stdout(format!("Remove backup {selected}? [y/N] "));
+            assert_eq!(backup_selection_state(home.path()), before);
+        }
+    }
+}
+
+#[test]
+fn restore_and_rollback_require_exact_backup_ids() {
+    for action in [&["backup", "restore"][..], &["rollback"]] {
+        let home = TempDir::new().unwrap();
+        let input = write_file(home.path(), "input.txt", "before\n");
+        sedx_isolated(home.path())
+            .args(["-B", "s/before/after/"])
+            .arg(&input)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+        sedx_isolated(home.path())
+            .args(action)
+            .arg(&id[..6])
+            .assert()
+            .failure();
+        assert_eq!(read_file(&input), "after\n");
+        assert!(backups_dir(home.path()).join(&id).exists());
+        sedx_isolated(home.path())
+            .args(action)
+            .arg(&id)
+            .assert()
+            .success();
+        assert_eq!(read_file(&input), "before\n");
+        assert!(!backups_dir(home.path()).join(id).exists());
+    }
+}
+
 #[test]
 fn edit_creates_backup_with_metadata() {
     let home = TempDir::new().unwrap();

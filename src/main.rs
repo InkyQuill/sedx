@@ -16,8 +16,8 @@ mod path_policy;
 mod regex_error;
 mod transliteration;
 
-use anyhow::{Context, Result};
-use backup_manager::BackupManager;
+use anyhow::{Context, Result, ensure};
+use backup_manager::{BackupManager, BackupMetadata};
 use batch_resources::{ScratchBudget, ScratchFile};
 use cli::{Args, BackupAction, BatchScriptReadError, RegexFlavor, parse_args};
 use command::Command;
@@ -337,7 +337,10 @@ fn execute_command(
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }
     };
-    if jobs.is_some() && !dry_run && file_processor::common::contains_external_write(&commands) {
+    if (interactive || jobs.is_some())
+        && !dry_run
+        && file_processor::common::contains_external_write(&commands)
+    {
         write_outputs.defer(scratch.clone());
     }
     let preparation = Preparation {
@@ -980,13 +983,50 @@ fn backup_list(bm: &BackupManager, verbose: bool) -> Result<()> {
     Ok(())
 }
 
+fn resolve_backup<'a>(backups: &'a [BackupMetadata], id: &str) -> Result<&'a BackupMetadata> {
+    ensure!(!id.is_empty(), "Backup ID cannot be empty");
+    if let Some(exact) = backups.iter().find(|backup| backup.id == id) {
+        return Ok(exact);
+    }
+
+    let mut matches = backups.iter().filter(|backup| backup.id.starts_with(id));
+    let backup = matches
+        .next()
+        .with_context(|| format!("Backup not found: {id:?}"))?;
+    ensure!(
+        matches.next().is_none(),
+        "Ambiguous backup ID prefix {id:?}. Use a longer unique prefix or a full ID from `sedx backup list`."
+    );
+    Ok(backup)
+}
+
+#[cfg(test)]
+#[test]
+fn backup_resolution_is_independent_of_inventory_order() {
+    let metadata = |id: &str| BackupMetadata {
+        id: id.into(),
+        format_version: 0,
+        timestamp: jiff::Timestamp::UNIX_EPOCH,
+        expression: String::new(),
+        files: Vec::new(),
+    };
+    for backups in [
+        [metadata("202612-abc"), metadata("202612-a")],
+        [metadata("202612-a"), metadata("202612-abc")],
+    ] {
+        assert_eq!(resolve_backup(&backups, "202612-a").unwrap().id, "202612-a");
+        assert_eq!(
+            resolve_backup(&backups, "202612-ab").unwrap().id,
+            "202612-abc"
+        );
+        assert!(resolve_backup(&backups, "202612").is_err());
+    }
+}
+
 fn backup_show(bm: &BackupManager, id: &str) -> Result<()> {
     let backups = bm.list_backups()?;
-    let b = backups
-        .iter()
-        .find(|b| b.id.starts_with(id))
-        .context("Backup not found")?;
-    println!("{:?}", b);
+    let backup = resolve_backup(&backups, id)?;
+    println!("{backup:?}");
     Ok(())
 }
 
@@ -998,12 +1038,9 @@ fn backup_restore(bm: &BackupManager, id: &str) -> Result<()> {
 
 fn backup_remove(bm: &BackupManager, id: &str, force: bool) -> Result<()> {
     let backups = bm.list_backups()?;
-    let b = backups
-        .iter()
-        .find(|b| b.id.starts_with(id))
-        .context("Backup not found")?;
+    let backup = resolve_backup(&backups, id)?;
     if !force {
-        print!("Remove backup {}? [y/N] ", b.id);
+        print!("Remove backup {}? [y/N] ", backup.id);
         io::stdout().flush()?;
         let mut confirm = String::new();
         io::stdin().read_line(&mut confirm)?;
@@ -1011,7 +1048,7 @@ fn backup_remove(bm: &BackupManager, id: &str, force: bool) -> Result<()> {
             return Ok(());
         }
     }
-    bm.remove_backup_by_id(&b.id)?;
+    bm.remove_backup_by_id(&backup.id)?;
     println!("Backup removed.");
     Ok(())
 }

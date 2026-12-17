@@ -17,7 +17,7 @@ sedx config [--show|--log-path]
 | Option | Behavior |
 | --- | --- |
 | `-d`, `--dry-run` | Computes and displays a file diff without applying it to the input files. Suppresses `w` and `W` writes, including on stdin. |
-| `-i`, `--interactive` | Displays the diff and prompts before applying changes to inputs. |
+| `-i`, `--interactive` | Displays the diff and prompts once before editing inputs or writing script output files. |
 | `-n`, `--quiet` | Suppresses default pattern-space output. In file mode, pattern-space prints select text for the file. See [output and reports](#output-and-reports). |
 | `-l N`, `--line-length=N` | Sets the default display width for the `l` command. The default is 70. Zero disables wrapping. |
 | `--context NUM`, `--no-context` | Controls the displayed diff context independently of which files are rewritten. `--no-context` sets it to zero. |
@@ -69,12 +69,15 @@ mode asks for confirmation once. SedX verifies the prepared inputs before
 backup and again at each write. With `--jobs`, a missing operand or
 preparation failure stops the batch before applying input edits or publishing
 script output files, exits with status 1 and reports the error on stderr.
-For file operands, SedX stages `w` and `W` output under the shared scratch
-budget and publishes it after confirmation and successful input edits. SedX
-checks existing destinations and the parent directories of new destinations
-before backup and again when opening or creating each output. An
-interactive run also asks for confirmation when only script outputs will be
-written. A declined confirmation exits with status 0. If an apply fails
+For file operands, both `--interactive` and `--jobs` stage outputs from `w`,
+`W` and the substitution flag `w` under the shared scratch budget. SedX
+publishes them after successful preparation and input edits, and only after
+approval in interactive mode. SedX checks existing destinations and the
+parent directories of new destinations before backup and again when opening
+or creating each output. An interactive run also asks for confirmation when
+only script outputs will be written, including when a destination will be
+created or truncated to zero bytes. Declining or closing stdin discards the
+prepared changes and returns the input processing status. If an apply fails
 after writing begins, SedX reports the applied files, the failed file,
 untouched destinations and the rollback command if a backup exists. JSON
 output uses one document. An error after the interactive preview is reported
@@ -213,6 +216,8 @@ The store lock serializes snapshot publication and edits with restore, removal a
 | `backup prune --keep=N` or `backup prune --keep-days=N` | Applies the explicitly selected count or age filter. With both, the age filter takes precedence. |
 | `backup status`, `status` | Displays the store path, volume, count, retention limits, and scheduling information. |
 | `backup schedule enable/disable/status` | Registers, removes, or inspects daily cleanup for the selected store. Repeating enable updates the executable and state directory for that store. |
+
+`backup show` and `backup remove` prefer an exact ID and also accept a nonempty prefix that matches one backup. An ambiguous prefix fails before displaying metadata or prompting for removal. `-f` and `--force` skip only the removal prompt. Use `sedx backup list` to find the full ID. When supplying an ID to `backup restore` or `rollback`, use the full ID.
 
 The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and backup management. `SEDX_HOME` selects the home containing `.sedx/` for configuration and the default store. A scheduled job records the absolute executable, store and configuration home. Changing the store path creates a separate registration. Disable the old registration with its original path before moving or uninstalling SedX.
 
