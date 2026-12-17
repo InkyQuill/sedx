@@ -195,6 +195,9 @@ EXAMPLES:
         /// Backup ID to rollback (optional, defaults to last operation)
         #[arg(value_name = "ID")]
         id: Option<String>,
+        /// Allow restoring an older unbound archive by full ID after verifying its provenance
+        #[arg(long, requires = "id")]
+        allow_legacy: bool,
     },
 
     /// Show operation history
@@ -323,6 +326,9 @@ EXAMPLES:
         /// Backup ID
         #[arg(value_name = "ID")]
         id: String,
+        /// Allow restoring an older unbound archive by full ID after verifying its provenance
+        #[arg(long)]
+        allow_legacy: bool,
     },
 
     /// Remove a backup
@@ -425,8 +431,9 @@ pub fn parse_args() -> Result<Args> {
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
 
     match cli.command {
-        Some(Commands::Rollback { id }) => Ok(Args::Rollback {
+        Some(Commands::Rollback { id, allow_legacy }) => Ok(Args::Rollback {
             id,
+            allow_legacy,
             backup_dir: cli.backup_dir,
         }),
         Some(Commands::History) => Ok(Args::History {
@@ -605,6 +612,7 @@ pub enum Args {
     },
     Rollback {
         id: Option<String>,
+        allow_legacy: bool,
         backup_dir: Option<String>,
     },
     History {

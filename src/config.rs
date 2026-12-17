@@ -254,8 +254,8 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
-    use crate::path_policy::{open_regular_file, validate_file};
-    use std::io::{Read, Write};
+    use crate::path_policy::validate_file;
+    use std::io::Write;
 
     let directory = config_directory_at(state_dir)?;
     let path = directory.join("config.toml");
@@ -270,8 +270,44 @@ pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
         }
     }
 
+    read_config_file(&path)
+}
+
+pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
+    let directory = crate::path_policy::resolve_system_directory_alias(
+        &std::path::absolute(state_dir)?.join(".sedx"),
+    );
+    #[cfg(unix)]
+    if !crate::path_policy::trusted_store_path(&directory, false)? {
+        return Ok(Config::default());
+    }
+
+    let path = directory.join("config.toml");
+    match crate::path_policy::validate_file(&path) {
+        Ok(Some(metadata)) => {
+            #[cfg(unix)]
+            crate::path_policy::validate_config_access(&path, &metadata)?;
+            #[cfg(not(unix))]
+            let _ = metadata;
+            read_config_file(&path)
+        }
+        Ok(None) => Ok(Config::default()),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(Config::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_config_file(path: &std::path::Path) -> Result<Config> {
+    use std::io::Read;
+
     let mut content = String::new();
-    open_regular_file(&path)?.read_to_string(&mut content)?;
+    crate::path_policy::open_regular_file(path)?.read_to_string(&mut content)?;
     toml::from_str(&content)
         .with_context(|| format!("Cannot read configuration {}", path.display()))
 }

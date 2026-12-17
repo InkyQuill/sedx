@@ -112,6 +112,234 @@ fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn resolve_system_directory_alias(path: &Path) -> PathBuf {
+    // These macOS aliases live directly under the system root.
+    #[cfg(target_os = "macos")]
+    for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if let Ok(rest) = path.strip_prefix(alias)
+            && fs::read_link(alias).is_ok_and(|link| Path::new("/").join(link) == Path::new(target))
+        {
+            return Path::new(target).join(rest);
+        }
+    }
+    path.to_owned()
+}
+
+/// Check each parent before looking up its child. A sticky directory owned
+/// by root or the current user (such as /tmp) cannot replace a trusted child.
+#[cfg(unix)]
+pub(crate) fn trusted_store_path(path: &Path, create: bool) -> Result<bool> {
+    reject_parent_traversal(path)?;
+    let uid = effective_uid();
+    let mut current = PathBuf::new();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        let metadata = match fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
+                match create_private_directory(&current) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Cannot create directory: {}", current.display())
+                        });
+                    }
+                }
+                fs::symlink_metadata(&current)
+            }
+            result => result,
+        }
+        .with_context(|| format!("Cannot inspect directory: {}", current.display()))?;
+
+        ensure!(
+            metadata.is_dir() && !is_link(&metadata),
+            "Expected a directory without symlinks: {}",
+            current.display()
+        );
+        // The last component is the store. Its owner and write access must
+        // be exclusive even if the directory has the sticky bit.
+        check_store_access(&current, &metadata, uid, components.peek().is_some())?;
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // geteuid reads process credentials and has no pointer arguments.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn check_store_access(path: &Path, metadata: &Metadata, uid: u32, ancestor: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = metadata.uid();
+    let mode = metadata.mode() & 0o7777;
+    ensure!(
+        (owner == uid || (ancestor && owner == 0))
+            && (mode & 0o022 == 0 || (ancestor && mode & 0o1000 != 0)),
+        "Untrusted backup store path {} (owner UID {owner}, mode {mode:04o}, effective UID {uid}). Verify archive provenance, then move verified backups to a store you own with no group or other write access.",
+        path.display()
+    );
+    #[cfg(target_os = "macos")]
+    macos_store_acl::validate(path, metadata)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_store_acl {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::ptr;
+
+    // Darwin's extended ACL can grant rights outside the Unix mode bits.
+    const ACL_TYPE_EXTENDED: libc::c_uint = 0x100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+    const ACL_EXTENDED_DENY: libc::c_uint = 2;
+    // Read data, search/execute, read attributes, read extended attributes,
+    // read security, and synchronize. Treat other grants as unsafe.
+    const READ_ONLY: u64 = (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
+
+    type AclHandle = *mut libc::c_void;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_uint) -> AclHandle;
+        fn acl_free(acl: AclHandle) -> libc::c_int;
+        fn acl_get_entry(acl: AclHandle, index: libc::c_int, entry: *mut AclHandle) -> libc::c_int;
+        fn acl_get_tag_type(entry: AclHandle, tag: *mut libc::c_uint) -> libc::c_int;
+        fn acl_get_permset_mask_np(entry: AclHandle, mask: *mut u64) -> libc::c_int;
+    }
+
+    struct Acl(AclHandle);
+
+    impl Drop for Acl {
+        fn drop(&mut self) {
+            // SAFETY: this is the owned handle returned by acl_get_fd_np.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    pub(super) fn validate(path: &Path, expected: &Metadata) -> Result<()> {
+        verify(path, expected).with_context(|| format!(
+            "Cannot trust the backup store ACL at {}. Verify archive provenance and use a protected local store.",
+            path.display()
+        ))
+    }
+
+    fn verify(path: &Path, expected: &Metadata) -> Result<()> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        inspect(&file)?;
+        // An ACL can allow deletion even under a mode-protected parent.
+        // Confirm the directory entry still names the inspected inode.
+        let current = fs::symlink_metadata(path)?;
+        let opened = file.metadata()?;
+        ensure!(
+            (opened.dev(), opened.ino()) == (expected.dev(), expected.ino())
+                && (current.dev(), current.ino()) == (opened.dev(), opened.ino())
+                && (opened.uid(), opened.mode()) == (expected.uid(), expected.mode()),
+            "Backup store entry changed during ACL verification"
+        );
+        Ok(())
+    }
+
+    fn inspect(file: &File) -> Result<()> {
+        // SAFETY: the borrowed descriptor is live and we own the returned ACL.
+        let handle = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            // Darwin uses ENOENT when the object has no extended ACL.
+            return if error.raw_os_error() == Some(libc::ENOENT) {
+                Ok(())
+            } else {
+                Err(error.into())
+            };
+        }
+
+        let acl = Acl(handle);
+        let mut index = ACL_FIRST_ENTRY;
+        loop {
+            let mut entry = ptr::null_mut();
+            // SAFETY: acl remains live while its entries are borrowed.
+            if unsafe { acl_get_entry(acl.0, index, &mut entry) } != 0 {
+                let error = std::io::Error::last_os_error();
+                // Darwin returns EINVAL when the iterator reaches the end.
+                return if error.raw_os_error() == Some(libc::EINVAL) {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                };
+            }
+            index = ACL_NEXT_ENTRY;
+            let mut tag = 0;
+            let mut mask = 0;
+            // SAFETY: entry belongs to the live ACL and both out pointers are valid.
+            if unsafe {
+                acl_get_tag_type(entry, &mut tag) != 0
+                    || acl_get_permset_mask_np(entry, &mut mask) != 0
+            } {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            ensure!(
+                tag == ACL_EXTENDED_DENY || (tag == ACL_EXTENDED_ALLOW && mask & !READ_ONLY == 0),
+                "Extended ACL grants write access or has an unknown entry type"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_config_access(path: &Path, metadata: &Metadata) -> Result<()> {
+    check_store_access(path, metadata, effective_uid(), false)
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_store_contents(path: &Path) -> Result<()> {
+    let uid = effective_uid();
+    let mut directories = vec![path.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let listing = match fs::read_dir(directory) {
+            Ok(listing) => listing,
+            // A concurrent SedX process may retire a snapshot before we lock.
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        for entry in listing {
+            let path = entry?.path();
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if is_link(&metadata) {
+                anyhow::bail!(
+                    "Expected a file without symlinks or a directory without symlinks in backup store: {}",
+                    path.display()
+                );
+            }
+            ensure!(
+                metadata.is_dir() || metadata.is_file(),
+                "Expected a regular file or directory in backup store: {}",
+                path.display()
+            );
+            check_store_access(&path, &metadata, uid, false)?;
+            if metadata.is_dir() {
+                directories.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_file(path: &Path) -> Result<Option<Metadata>> {
     let parent = path.parent().context("File path must have a parent")?;
     validate_directory(parent)?;

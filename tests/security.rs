@@ -164,7 +164,10 @@ fn backup_restore_rejects_missing_payload_and_malformed_metadata() {
     let mut altered = backup.metadata.clone();
     altered.as_object_mut().unwrap().remove("format_version");
     backup.save_metadata(&altered);
-    backup.reject(&["rollback", &backup.id], "outside the operation directory");
+    backup.reject(
+        &["rollback", &backup.id, "--allow-legacy"],
+        "outside the operation directory",
+    );
     backup.save_metadata(&backup.metadata);
     backup.restore();
 }
@@ -216,7 +219,10 @@ fn backup_restore_rejects_ambiguous_legacy_same_basename_entries() {
     fs::rename(&payloads, &moved).unwrap();
     let surviving_copy = write_file(&backup.dir, "t", "two foo\n");
     backup.save_metadata(&legacy);
-    backup.reject(&["rollback", &backup.id], "referenced more than once");
+    backup.reject(
+        &["rollback", &backup.id, "--allow-legacy"],
+        "referenced more than once",
+    );
     assert_eq!(fs::read(&surviving_copy).unwrap(), b"two foo\n");
     fs::remove_file(surviving_copy).unwrap();
     fs::rename(moved, payloads).unwrap();
@@ -485,4 +491,286 @@ fn confirmation_rechecks_the_whole_selection_before_backup() {
         assert_eq!(fs::read(&target).unwrap(), b"secret\n");
         assert!(!root.join(".sedx/backups").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_store_modes_leave_inputs_archives_and_service_files_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (member, mode) in [
+        ("", 0o777),
+        ("", 0o770),
+        ("", 0o702),
+        ("archive", 0o770),
+        ("metadata", 0o662),
+        ("payload", 0o622),
+        (".restore", 0o662),
+        (".lock", 0o662),
+        (".last-maintenance", 0o662),
+    ] {
+        let backup = Backup::new();
+        let store = backup.dir.parent().unwrap();
+        let config_path = backup.root.join(".sedx/config.toml");
+        fs::remove_file(&config_path).unwrap();
+        fs::remove_file(store.join(".lock")).unwrap();
+        if member.starts_with('.') {
+            fs::write(store.join(member), b"keep service file").unwrap();
+        }
+        let unsafe_path = match member {
+            "" => store.to_path_buf(),
+            "archive" => backup.dir.clone(),
+            "metadata" => backup.dir.join("operation.json"),
+            "payload" => backup.payload(0),
+            name => store.join(name),
+        };
+        fs::set_permissions(&unsafe_path, fs::Permissions::from_mode(mode)).unwrap();
+        let before = backup_store_state(store);
+
+        let commands = [
+            vec!["status"],
+            vec!["backup", "status"],
+            vec!["history"],
+            vec!["backup", "list"],
+            vec!["backup", "show", &backup.id],
+            vec!["rollback"],
+            vec!["rollback", &backup.id, "--allow-legacy"],
+            vec!["backup", "restore", &backup.id, "--allow-legacy"],
+            vec!["backup", "remove", &backup.id, "--force"],
+            vec!["backup", "prune", "--force", "--keep=0"],
+            vec![
+                "backup",
+                "maintenance",
+                "--state-dir",
+                backup.root.to_str().unwrap(),
+            ],
+            vec!["-B", "s/bar/baz/", backup.first.to_str().unwrap()],
+        ];
+
+        for args in commands {
+            sedx_isolated(&backup.root)
+                .args(["--backup-dir", store.to_str().unwrap()])
+                .args(&args)
+                .assert()
+                .code(1)
+                .stderr(predicate::str::contains("Untrusted backup store path"))
+                .stderr(predicate::str::contains(unsafe_path.to_str().unwrap()));
+            assert_eq!(backup_store_state(store), before, "{member}, {args:?}");
+            assert!(!config_path.exists(), "{member}, {args:?}");
+            assert_eq!(fs::read(&backup.first).unwrap(), b"one bar\n");
+            assert_eq!(fs::read(&backup.second).unwrap(), b"two bar\n");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn backup_store_state(store: &std::path::Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut result = Vec::new();
+    let mut todo = vec![store.to_owned()];
+    while let Some(path) = todo.pop() {
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let bytes = if metadata.is_dir() {
+            todo.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            Vec::new()
+        } else {
+            fs::read(&path).unwrap()
+        };
+        result.push((path, metadata.permissions().mode(), bytes));
+    }
+    result.sort();
+    result
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_store_rejects_replaceable_parents_and_accepts_trusted_custom_modes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = TempDir::new().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let parent = home.join("parent");
+    let store = parent.join("store");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir(home.join(".sedx")).unwrap();
+    fs::write(
+        home.join(".sedx/config.toml"),
+        format!("[backup]\nbackup_dir = {:?}\n", store.to_str().unwrap()),
+    )
+    .unwrap();
+    let input = write_file(&home, "input", "before\n");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    sedx_isolated(&home)
+        .arg("rollback")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(parent.to_str().unwrap()));
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = home.join("alias");
+    symlink(&parent, &alias).unwrap();
+    sedx_isolated(&home)
+        .args([
+            "--backup-dir",
+            alias.join("store").to_str().unwrap(),
+            "status",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("directory without symlinks"));
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+
+    for mode in [0o700, 0o750, 0o755] {
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+        sedx_isolated(&home)
+            .args(["-B", "s/before/after/"])
+            .arg(&input)
+            .assert()
+            .success();
+        sedx_isolated(&home)
+            .args(["backup", "list"])
+            .assert()
+            .success();
+        sedx_isolated(&home).arg("rollback").assert().success();
+        assert_eq!(fs::read(&input).unwrap(), b"before\n");
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_rechecks_store_permissions_after_waiting_for_the_lock() {
+    use fs2::FileExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let backup = Backup::new();
+    let store = backup.dir.parent().unwrap();
+    let lock_path = store.join(".lock");
+    let lock = fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sedx"))
+        .env("SEDX_HOME", &backup.root)
+        .args(["rollback", &backup.id])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let fd_dir = format!("/proc/{}/fd", child.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fs::read_dir(&fd_dir).is_ok_and(|fds| {
+        fds.filter_map(Result::ok)
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == lock_path))
+    }) {
+        if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("restore did not wait for the store lock: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::set_permissions(store, fs::Permissions::from_mode(0o777)).unwrap();
+    let before = backup_store_state(store);
+    drop(lock);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Untrusted backup store path"));
+    assert_eq!(backup_store_state(store), before);
+    assert_eq!(fs::read(&backup.first).unwrap(), b"one bar\n");
+    assert_eq!(fs::read(&backup.second).unwrap(), b"two bar\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn backup_store_rejects_macos_acl_grants_outside_mode_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let home = TempDir::new().unwrap();
+    let store = home.path().canonicalize().unwrap().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new("/bin/chmod")
+        .args(["+a", "everyone allow add_file"])
+        .arg(&store)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    sedx_isolated(home.path())
+        .args(["--backup-dir", store.to_str().unwrap(), "status"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("Extended ACL grants write access"));
+    assert_eq!(fs::read_dir(store).unwrap().count(), 0);
+}
+
+#[cfg(not(unix))]
+#[test]
+fn backup_store_refuses_when_access_cannot_be_verified() {
+    let home = TempDir::new().unwrap();
+    let store = home.path().join("store");
+    fs::create_dir(&store).unwrap();
+    let input = write_file(home.path(), "input", "before\n");
+    for args in [
+        vec!["status"],
+        vec!["rollback"],
+        vec!["backup", "restore", "legacy", "--allow-legacy"],
+        vec!["backup", "prune", "--force"],
+        vec!["-B", "s/before/after/", input.to_str().unwrap()],
+    ] {
+        sedx_isolated(home.path())
+            .args(["--backup-dir", store.to_str().unwrap()])
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "Cannot verify ownership and write access",
+            ));
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+        assert_eq!(fs::read(&input).unwrap(), b"before\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn permissive_umask_does_not_make_new_backups_untrusted() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let home = TempDir::new().unwrap();
+    let input = write_file(home.path(), "input", "before\n");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+    command
+        .env("SEDX_HOME", home.path())
+        .args(["-B", "s/before/after/"])
+        .arg(&input);
+    // SAFETY: umask is async-signal-safe and is changed only in the child.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(&input).unwrap(), b"after\n");
+    sedx_isolated(home.path())
+        .arg("rollback")
+        .assert()
+        .success();
+    assert_eq!(fs::read(&input).unwrap(), b"before\n");
 }
