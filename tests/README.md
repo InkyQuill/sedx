@@ -133,6 +133,8 @@ Performance and profiling tools live in `tests/tools/`:
 
 ```bash
 bash tests/tools/benchmark.sh          # Benchmark against GNU sed
-bash tests/tools/memory_profile.sh     # Memory profiling for streaming
 bash tests/tools/generate_large_files.sh  # Generate large test files
 ```
+
+See the [streaming memory profile](../docs/STREAMING_MEMORY_PROFILE.md) for the
+manual Linux peak-RSS benchmark, commands, disk requirements and results.
