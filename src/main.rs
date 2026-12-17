@@ -337,7 +337,10 @@ fn execute_command(
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }
     };
-    if jobs.is_some() && !dry_run && file_processor::common::contains_external_write(&commands) {
+    if (interactive || jobs.is_some())
+        && !dry_run
+        && file_processor::common::contains_external_write(&commands)
+    {
         write_outputs.defer(scratch.clone());
     }
     let preparation = Preparation {

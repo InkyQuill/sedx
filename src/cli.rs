@@ -90,7 +90,7 @@ struct Cli {
 
     /// Interactive mode (ask before applying changes)
     #[arg(short = 'i', long)]
-    #[arg(help = "Ask for confirmation before applying each change.")]
+    #[arg(help = "Ask once before editing input files or writing script output files.")]
     interactive: bool,
 
     /// Number of context lines to show (default: 2)
