@@ -416,7 +416,7 @@ fn execute_command(
                 write!(
                     report,
                     "{}",
-                    DiffFormatter::format_diff(&diff, context, false)
+                    DiffFormatter::format_diff(&diff, context, None)
                 )?;
             }
         }
@@ -625,15 +625,10 @@ fn execute_command(
         }
         if let Some(id) = &backup_id {
             let directory_arg = backup_dir.as_deref().map_or_else(String::new, |path| {
-                #[cfg(unix)]
-                let path = path.replace('\'', "'\\''");
-                #[cfg(windows)]
-                let path = path.replace('\'', "''");
-                format!(" --backup-dir '{}'", visible(&path))
+                format!(" --backup-dir {}", terminal_text::shell_path_arg(path))
             });
-            error = error.context(format!(
-                "Backup ID: {id}. Rollback with: sedx rollback {id}{directory_arg}"
-            ));
+            eprintln!("Backup ID: {id}");
+            eprintln!("Rollback with: sedx rollback {id}{directory_arg}");
         }
         return report_apply_error(error, expression, json, jobs.is_some(), interactive);
     }

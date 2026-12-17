@@ -7,10 +7,10 @@ use crate::batch_resources::{
 use crate::cli::RegexFlavor;
 use crate::command::Command;
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
-    RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
-    deleted_line, flatten_commands, original_line_text, output_line_text, source_line_content,
-    write_record,
+    AddressContext, ChangeType, FileDiff, FileEffects, FileReport, LineChange, Origins,
+    PatternEdit, RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine,
+    contains_input_read, deleted_line, flatten_commands, original_line_text, output_line_text,
+    source_line_content, write_record,
 };
 use crate::file_processor::in_memory::WriteOutputs;
 use crate::path_policy;
@@ -327,6 +327,7 @@ pub struct StreamProcessor {
     no_default_output: bool,
     print_line_to_stdout: bool,
     escape_preview_prints: bool,
+    listing_wraps: Vec<usize>,
     collect_changes: bool,
     preserve_filename_only_input: bool,
     effects: FileEffects,
@@ -355,6 +356,7 @@ impl StreamProcessor {
             no_default_output: false,
             print_line_to_stdout: true,
             escape_preview_prints: false,
+            listing_wraps: Vec::new(),
             collect_changes: true,
             preserve_filename_only_input: false,
             effects: FileEffects::default(),
@@ -470,6 +472,16 @@ impl StreamProcessor {
     pub fn process_streaming_forced(&mut self, file_path: &Path) -> Result<FileDiff> {
         self.process_streaming_internal(file_path, None)
             .map(|(diff, _)| diff)
+    }
+
+    /// Process a file using the streaming engine and retain generated listing wraps.
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
+    pub fn process_streaming_report(&mut self, file_path: &Path) -> Result<FileReport> {
+        let diff = self.process_streaming_forced(file_path)?;
+        Ok(FileReport {
+            diff,
+            listing_wraps: std::mem::take(&mut self.listing_wraps),
+        })
     }
 
     /// Preview the script and report whether its output differs from the original file.
@@ -768,7 +780,7 @@ impl StreamProcessor {
         let mut line_num = 0;
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines = Vec::new();
-        let mut listing_wraps = Vec::new();
+        self.listing_wraps.clear();
         let commands = self.commands.clone(); // Clone once per stream
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
@@ -1061,7 +1073,7 @@ impl StreamProcessor {
                         self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
                         if listed.contains('\n') {
-                            listing_wraps.push(printed_lines.len());
+                            self.listing_wraps.push(printed_lines.len());
                         }
                         self.record_print(&mut printed_lines, &listed, true);
                     }
@@ -1293,7 +1305,6 @@ impl StreamProcessor {
             changes,
             all_lines: Vec::new(),
             printed_lines,
-            listing_wraps,
             is_streaming: true,
         })
     }

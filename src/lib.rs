@@ -24,5 +24,7 @@ mod transliteration;
 pub use backup_manager::{BackupManager, BackupMetadata, FileBackup};
 pub use cli::RegexFlavor;
 pub use command::{Address, Command, SubstitutionFlags};
-pub use file_processor::{ChangeType, FileDiff, FileProcessor, LineChange, StreamProcessor};
+pub use file_processor::{
+    ChangeType, FileDiff, FileProcessor, FileReport, LineChange, StreamProcessor,
+};
 pub use parser::Parser;

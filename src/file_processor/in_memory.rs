@@ -4,10 +4,10 @@ use super::common::{
 use crate::batch_resources::ScratchBudget;
 use crate::command::{Address, Command, SubstitutionFlags};
 use crate::file_processor::common::{
-    AddressContext, ChangeType, FileDiff, FileEffects, LineChange, Origins, PatternEdit,
-    RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine, contains_input_read,
-    diff_line_changes, flatten_commands, original_line_text, output_line_text, source_line_content,
-    write_record,
+    AddressContext, ChangeType, FileDiff, FileEffects, FileReport, LineChange, Origins,
+    PatternEdit, RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine,
+    contains_input_read, diff_line_changes, flatten_commands, original_line_text, output_line_text,
+    source_line_content, write_record,
 };
 use crate::path_policy::{self, ScriptOutputContext};
 use crate::terminal_text::{visible, visible_path};
@@ -781,6 +781,16 @@ impl FileProcessor {
         Ok(diff)
     }
 
+    /// Process a file and retain generated listing wraps for human-readable formatting.
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
+    pub fn process_file_report(&mut self, file_path: &Path) -> Result<FileReport> {
+        let diff = self.process_file_with_context(file_path)?;
+        Ok(FileReport {
+            diff,
+            listing_wraps: self.listing_wraps.clone(),
+        })
+    }
+
     pub(crate) fn preview_file_rewrite(
         &mut self,
         file_path: &Path,
@@ -804,7 +814,6 @@ impl FileProcessor {
             changes: Vec::new(),
             all_lines: Vec::new(),
             printed_lines: self.printed_lines.clone(),
-            listing_wraps: self.listing_wraps.clone(),
             is_streaming: false,
         };
         let mut new_text = render_records(&output)?;

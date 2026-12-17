@@ -328,26 +328,99 @@ fn public_file_formatter_preserves_listing_wraps_and_escapes_user_line_breaks() 
     let script = "N;p;l 5;F";
     for streaming in [false, true] {
         let commands = Parser::new(RegexFlavor::BRE).parse(script).unwrap();
-        let diff = if streaming {
+        let file_report = if streaming {
             StreamProcessor::with_regex_flavor(commands, RegexFlavor::BRE)
                 .with_dry_run(true)
-                .process_streaming_forced(&path)
+                .process_streaming_report(&path)
                 .unwrap()
         } else {
             let mut processor = FileProcessor::with_regex_flavor(commands, RegexFlavor::BRE);
             processor.set_dry_run(true);
-            processor.process_file_with_context(&path).unwrap()
+            processor.process_file_report(&path).unwrap()
         };
         let listed = "abcd\\\n\\\\\\n\\\nefgh\\\n$$";
         assert_eq!(
-            diff.printed_lines,
+            file_report.diff().printed_lines,
             ["abcd\\\nefgh$", listed, path.to_str().unwrap()]
         );
         let path = path.to_str().unwrap().replace('\n', r"\n");
-        let text = DiffFormatter::format_diff_with_context(&diff, 0, script);
+        let text = DiffFormatter::format_file_report(&file_report, 0);
         assert_eq!(
             text,
             format!("{path}\n{}\n{listed}\n{path}\n", r"abcd\\nefgh$")
         );
+    }
+}
+
+#[test]
+fn existing_file_diff_literal_still_formats() {
+    use sedx::{FileDiff, diff_formatter::DiffFormatter};
+
+    let diff = FileDiff {
+        file_path: "input".into(),
+        changes: vec![],
+        all_lines: vec![],
+        printed_lines: vec!["example\nnext".into()],
+        is_streaming: false,
+    };
+    assert_eq!(
+        DiffFormatter::format_diff_with_context(&diff, 0, ""),
+        "input\nexample\\nnext\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_hint_restores_the_original_bytes_with_control_characters_in_backup_path() {
+    use std::process::Command;
+
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    for dialect in ["-B", "-E"] {
+        let input = dir.join("f");
+        for name in [
+            "store with ' and \\",
+            "store\x1b[2Jend",
+            "store\rend",
+            "store\t'\\$é\u{9b}7",
+            "store\n",
+        ] {
+            let store = dir.join(name);
+            fs::create_dir(&store).unwrap();
+            fs::write(&input, b"a\n").unwrap();
+            // The staged write targets the lock created while backing up the input.
+            let result = sedx_isolated(dir)
+                .current_dir(&store)
+                .args([dialect, "--jobs", "1", "--backup-dir"])
+                .arg(&store)
+                .arg("s/a/b/w .lock")
+                .arg(&input)
+                .assert()
+                .failure()
+                .code(1);
+            let stderr = report(&result.get_output().stderr);
+            let hint = stderr.split_once("Rollback with: ").unwrap().1;
+            let command = hint.lines().next().unwrap();
+            let args = command.strip_prefix("sedx ").unwrap();
+            assert_eq!(fs::read(&input).unwrap(), b"b\n");
+
+            // Execute the printed arguments with the real test binary and isolated store.
+            let restored = Command::new("bash")
+                .current_dir(dir)
+                .env("SEDX_HOME", dir)
+                .arg("-c")
+                .arg(format!("exec \"$1\" {args}"))
+                .arg("bash")
+                .arg(env!("CARGO_BIN_EXE_sedx"))
+                .output()
+                .unwrap();
+            assert!(
+                restored.status.success(),
+                "{command}\n{:?}",
+                String::from_utf8_lossy(&restored.stderr)
+            );
+            assert_eq!(fs::read(&input).unwrap(), b"a\n");
+            fs::remove_dir_all(&store).unwrap();
+        }
     }
 }
