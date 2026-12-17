@@ -3,6 +3,7 @@
 //! When debug mode is enabled via config, operations are logged to a file.
 //! Logs are written to /var/log/sedx.log if writable, otherwise ~/.sedx/sedx.log
 
+use crate::terminal_text::visible_path;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
@@ -23,7 +24,7 @@ pub fn init_debug_logging(debug_enabled: bool) -> Result<Option<PathBuf>> {
     // Ensure parent directory exists
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create log directory: {}", parent.display()))?;
+            .with_context(|| format!("Failed to create log directory: {}", visible_path(parent)))?;
     }
 
     // Create the log file or append to existing
@@ -31,7 +32,7 @@ pub fn init_debug_logging(debug_enabled: bool) -> Result<Option<PathBuf>> {
         .create(true)
         .append(true)
         .open(&log_path)
-        .with_context(|| format!("Failed to open log file: {}", log_path.display()));
+        .with_context(|| format!("Failed to open log file: {}", visible_path(&log_path)));
 
     // If we can't open the log file, gracefully fall back to no logging
     match file {

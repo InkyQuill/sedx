@@ -1,3 +1,4 @@
+use crate::terminal_text::visible;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ops::Range;
@@ -408,8 +409,35 @@ impl std::fmt::Display for BatchScriptReadError {
     }
 }
 
+fn exit_cli_error(mut error: clap::Error) -> ! {
+    use clap::error::ContextValue;
+
+    let fields: Vec<_> = error
+        .context()
+        .filter_map(|(kind, value)| {
+            let rendered = match value {
+                ContextValue::String(value) => ContextValue::String(visible(value).into_owned()),
+                ContextValue::Strings(values) => ContextValue::Strings(
+                    values
+                        .iter()
+                        .map(|value| visible(value).into_owned())
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            Some((kind, rendered))
+        })
+        .collect();
+    for (kind, rendered) in fields {
+        error.insert(kind, rendered);
+    }
+    error.exit()
+}
+
 pub fn parse_args() -> Result<Args> {
-    let mut matches = Cli::command().get_matches();
+    let mut matches = Cli::command()
+        .try_get_matches()
+        .unwrap_or_else(|error| exit_cli_error(error));
     let expression_indices: Vec<_> = matches
         .indices_of("expressions")
         .into_iter()
@@ -420,7 +448,7 @@ pub fn parse_args() -> Result<Args> {
         .into_iter()
         .flatten()
         .collect();
-    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| exit_cli_error(error));
 
     match cli.command {
         Some(Commands::Rollback { id }) => Ok(Args::Rollback {
@@ -466,8 +494,9 @@ pub fn parse_args() -> Result<Args> {
                     match source {
                         ScriptSource::Expression(fragment) => expression.push_str(&fragment),
                         ScriptSource::File(path) => {
-                            let fragment = std::fs::read_to_string(&path)
-                                .with_context(|| format!("Failed to read script file: {path}"));
+                            let fragment = std::fs::read_to_string(&path).with_context(|| {
+                                format!("Failed to read script file: {}", visible(&path))
+                            });
                             let fragment = match fragment {
                                 Ok(fragment) => fragment,
                                 Err(error)

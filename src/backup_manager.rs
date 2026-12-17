@@ -1,6 +1,7 @@
 use crate::path_policy::{
     create_directory, open_regular_file, reject_parent_traversal, validate_directory, validate_file,
 };
+use crate::terminal_text::{visible, visible_lines, visible_path};
 use anyhow::{Context, Result, ensure};
 use flate2::bufread::GzDecoder;
 use fs2::FileExt;
@@ -238,7 +239,7 @@ pub(crate) fn apply_prepared(
             let list = |paths: &[PathBuf]| {
                 paths
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| visible_path(path))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -247,7 +248,7 @@ pub(crate) fn apply_prepared(
             });
             return Err(error.context(format!(
                 "Apply stopped at {}. Applied: [{}]. Remaining operands: [{}].{recovery}",
-                path.display(),
+                visible_path(path),
                 list(&paths[..index]),
                 list(&paths[index + 1..])
             )));
@@ -274,7 +275,7 @@ fn archive_members(dir: &Path) -> Result<HashSet<OsString>> {
     fs::read_dir(dir)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<_>>()
-        .with_context(|| format!("Cannot list backup directory: {}", dir.display()))
+        .with_context(|| format!("Cannot list backup directory: {}", visible_path(dir)))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -358,7 +359,7 @@ fn validate_destination(path: &Path, store: &Path) -> Result<Option<fs::Metadata
     ensure!(
         path.is_absolute() && matches!(path.components().next_back(), Some(Component::Normal(_))),
         "Expected an absolute restore destination: {}",
-        path.display()
+        visible_path(path)
     );
     let parent = path
         .parent()
@@ -370,7 +371,7 @@ fn validate_destination(path: &Path, store: &Path) -> Result<Option<fs::Metadata
     ensure!(
         !resolved.starts_with(store),
         "Restore destination is inside the backup store: {}",
-        path.display()
+        visible_path(path)
     );
     Ok(metadata)
 }
@@ -759,7 +760,7 @@ impl BackupManager {
                         size == integrity.original_size
                             && hash.finalize().to_hex().as_str() == integrity.original_blake3,
                         "{} changed during backup. Run sedx again.",
-                        file.original_path.display()
+                        visible_path(&file.original_path)
                     );
                 }
                 Ok(())
@@ -799,7 +800,10 @@ impl BackupManager {
         )?;
         apply_prepared(paths, rewrites, Some(&id))?;
         if let Err(error) = self.cleanup_old_backups() {
-            eprintln!("Backup cleanup failed after editing: {error:#}");
+            eprintln!(
+                "Backup cleanup failed after editing: {}",
+                visible_lines(&format!("{error:#}"))
+            );
         }
         Ok(id)
     }
@@ -817,8 +821,9 @@ impl BackupManager {
         for path in sources {
             let original = path.canonicalize()?;
             if seen.insert(original.clone()) {
-                validate_destination(&original, store)?
-                    .with_context(|| format!("Source file disappeared: {}", original.display()))?;
+                validate_destination(&original, store)?.with_context(|| {
+                    format!("Source file disappeared: {}", visible_path(&original))
+                })?;
                 originals.push((original, path));
             }
         }
@@ -858,7 +863,7 @@ impl BackupManager {
         verify_sources(staging.path(), &id)?;
         sync_directory(staging.path())?;
         publish_archive(staging.path(), &backup_dir)
-            .with_context(|| format!("Failed to publish backup: {}", backup_dir.display()))?;
+            .with_context(|| format!("Failed to publish backup: {}", visible_path(&backup_dir)))?;
         let _ = staging.keep();
         sync_directory(store)?;
 
@@ -877,7 +882,10 @@ impl BackupManager {
         let mut files = Vec::with_capacity(original_paths.len());
         for (index, (original_path, source_path)) in original_paths.into_iter().enumerate() {
             let source = open_source(source_path).with_context(|| {
-                format!("Cannot open backup source: {}", original_path.display())
+                format!(
+                    "Cannot open backup source: {}",
+                    visible_path(&original_path)
+                )
             })?;
             let backup_path = entry_name(index, ZSTD_FORMAT);
             let disk_limit = fs2::available_space(backup_dir)?;
@@ -887,7 +895,7 @@ impl BackupManager {
                 &binding(id, &backup_path, &original_path)?,
                 remaining.min(disk_limit),
             )
-            .with_context(|| format!("Failed to backup file: {}", original_path.display()))?;
+            .with_context(|| format!("Failed to backup file: {}", visible_path(&original_path)))?;
 
             remaining = remaining
                 .checked_sub(integrity.compressed_size)
@@ -937,7 +945,7 @@ impl BackupManager {
         ensure!(
             validate_file(&self.backups_dir.join(RESTORE_READ_RECORD))?.is_none(),
             "Backup store contains an interrupted permission change from an older SedX build. Manual recovery required: {}",
-            self.backups_dir.join(RESTORE_READ_RECORD).display()
+            visible_path(&self.backups_dir.join(RESTORE_READ_RECORD))
         );
         for entry in fs::read_dir(&self.backups_dir)? {
             let entry = entry?;
@@ -1047,7 +1055,7 @@ impl BackupManager {
         let store = &self.backups_dir;
         let backup_dir = store.join(id);
         validate_directory(&backup_dir)
-            .with_context(|| format!("Backup not found or unsafe: {id}"))?;
+            .with_context(|| format!("Backup not found or unsafe: {}", visible(id)))?;
         let metadata = Self::read_archive_metadata(&backup_dir, id)?;
         ensure!(
             metadata.format_version <= ZSTD_FORMAT,
@@ -1083,7 +1091,7 @@ impl BackupManager {
                     .with_context(|| {
                         format!(
                             "Failed to prepare restore of {}",
-                            entry.destination.display()
+                            visible_path(&entry.destination)
                         )
                     })
             })
@@ -1132,7 +1140,7 @@ impl BackupManager {
                 ensure!(
                     RestoreFileState::read(&stage)?.matches(&target.after, false, 0),
                     "Prepared restore file changed: {}",
-                    stage.display()
+                    visible_path(&stage)
                 );
                 Some(stage)
             } else {
@@ -1144,7 +1152,7 @@ impl BackupManager {
                         0,
                     ),
                     "Rollback conflict: destination changed: {}. Backup {} retained.",
-                    destination.display(),
+                    visible_path(destination),
                     journal.id
                 );
                 if let Some(key) = target.before.as_ref().and_then(RestoreFileState::inode_key) {
@@ -1167,7 +1175,7 @@ impl BackupManager {
                         key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
                     ),
                     "Rollback conflict: destination changed: {}. Backup {} retained.",
-                    destination.display(),
+                    visible_path(destination),
                     journal.id
                 );
             }
@@ -1181,12 +1189,12 @@ impl BackupManager {
                 )?;
                 let mut digest = blake3::Hasher::new();
                 entry.decode(&mut digest).with_context(|| {
-                    format!("Cannot resume restore of {}", destination.display())
+                    format!("Cannot resume restore of {}", visible_path(destination))
                 })?;
                 ensure!(
                     Some(digest.finalize().to_hex().as_str()) == target.after.blake3.as_deref(),
                     "Backup payload changed during rollback: {}",
-                    destination.display()
+                    visible_path(destination)
                 );
             }
         }
@@ -1203,7 +1211,7 @@ impl BackupManager {
                     key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
                 ),
                 "Rollback conflict: destination changed: {}. Backup {} retained.",
-                destination.display(),
+                visible_path(destination),
                 journal.id
             );
             if target.before.is_some() {
@@ -1211,7 +1219,7 @@ impl BackupManager {
             } else {
                 publish_archive(&stage, destination)
             }
-            .with_context(|| format!("Failed to restore file: {}", destination.display()))?;
+            .with_context(|| format!("Failed to restore file: {}", visible_path(destination)))?;
             if let Some(key) = key {
                 *unlinks.entry(key).or_insert(0) += 1;
             }
@@ -1220,7 +1228,7 @@ impl BackupManager {
                     .parent()
                     .context("Restore destination has no parent")?,
             )?;
-            println!("Restored: {}", destination.display());
+            println!("Restored: {}", visible_path(destination));
         }
 
         let id = &journal.id;
@@ -1230,7 +1238,7 @@ impl BackupManager {
             .context("Failed to retire restored backup")?;
         sync_directory(store)?;
         self.finish_restore()?;
-        println!("Backup {id} removed after restore");
+        println!("Backup {} removed after restore", visible(id));
         Ok(())
     }
 
@@ -1270,7 +1278,7 @@ impl BackupManager {
                         && destination.as_os_str() == (*previous_destination).as_os_str()
                         && source.as_os_str() == (*previous_source).as_os_str(),
                     "Duplicate restore destination: {}",
-                    destination.display()
+                    visible_path(destination)
                 );
                 continue;
             }
@@ -1279,12 +1287,12 @@ impl BackupManager {
             reject_parent_traversal(source)?;
             let name = source
                 .file_name()
-                .with_context(|| format!("Invalid backup source: {}", source.display()))?;
+                .with_context(|| format!("Invalid backup source: {}", visible_path(source)))?;
             let (compressed, expected_binding) = if bound {
                 ensure!(
                     *source == entry_name(index, metadata.format_version),
                     "Unexpected backup source: {}",
-                    source.display()
+                    visible_path(source)
                 );
                 (true, Some(binding(&metadata.id, source, destination)?))
             } else {
@@ -1294,7 +1302,7 @@ impl BackupManager {
                         || absolute(source)?
                             == self.legacy_backups_dir.join(&metadata.id).join(name),
                     "Backup source is outside the operation directory: {}",
-                    source.display()
+                    visible_path(source)
                 );
                 let basename = Path::new(
                     destination
@@ -1305,7 +1313,7 @@ impl BackupManager {
                 ensure!(
                     compressed || Path::new(name) == basename,
                     "Legacy backup source does not match the recorded destination: {}",
-                    destination.display()
+                    visible_path(destination)
                 );
                 (compressed, None)
             };
@@ -1313,13 +1321,13 @@ impl BackupManager {
             ensure!(
                 inventory.remove(name),
                 "Backup file missing or referenced more than once: {}",
-                source.display()
+                visible_path(source)
             );
             let source = payload_dir.join(name);
             ensure!(
                 validate_file(&source)?.is_some(),
                 "Backup file missing: {}",
-                source.display()
+                visible_path(&source)
             );
             ensure!(
                 entry.integrity.is_some() == (metadata.format_version == ZSTD_FORMAT),
@@ -1344,7 +1352,11 @@ impl BackupManager {
         let mut json = String::new();
         open_regular_file(&dir.join("operation.json"))?.read_to_string(&mut json)?;
         let metadata = Self::parse_backup_metadata(&json)?;
-        ensure!(metadata.id == id, "Backup metadata ID does not match {id}");
+        ensure!(
+            metadata.id == id,
+            "Backup metadata ID does not match {}",
+            visible(id)
+        );
         Ok(metadata)
     }
 
@@ -1364,7 +1376,7 @@ impl BackupManager {
         for entry in fs::read_dir(&self.backups_dir).with_context(|| {
             format!(
                 "Failed to read backups directory: {}",
-                self.backups_dir.display()
+                visible_path(&self.backups_dir)
             )
         })? {
             let entry = entry?;
@@ -1529,7 +1541,7 @@ impl BackupManager {
         validate_directory(&backup_dir)?;
         let retired = self.backups_dir.join(".pruned");
         publish_archive(&backup_dir, &retired)
-            .with_context(|| format!("Failed to remove backup: {}", backup_dir.display()))?;
+            .with_context(|| format!("Failed to remove backup: {}", visible_path(&backup_dir)))?;
         fs::remove_dir_all(retired)?;
         Ok(())
     }

@@ -2,6 +2,7 @@
 //!
 //! Provides functionality to check available disk space before creating backups
 
+use crate::terminal_text::visible_path;
 use anyhow::{Context, Result};
 use std::path::Path;
 
@@ -88,7 +89,7 @@ pub fn get_disk_space(path: &Path) -> Result<DiskSpaceInfo> {
         if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
             return Err(anyhow::anyhow!(
                 "Failed to get disk space for '{}': {}",
-                path.display(),
+                visible_path(path),
                 std::io::Error::last_os_error()
             ));
         }
@@ -155,7 +156,7 @@ pub fn get_disk_space(path: &Path) -> Result<DiskSpaceInfo> {
     if ok == 0 {
         return Err(anyhow::anyhow!(
             "Failed to get disk space for '{}': {}",
-            path.display(),
+            visible_path(&path),
             std::io::Error::last_os_error()
         ));
     }
@@ -212,7 +213,7 @@ pub fn check_disk_space_for_backup(
              1. Remove old backups: sedx backup prune --keep=5\n\
              2. Use different location: --backup-dir /mnt/backups\n\
              3. Skip backup: --no-backup --force (not recommended)",
-            backup_dir.display(),
+            visible_path(backup_dir),
             space.available_human(),
             space.total_human(),
             DiskSpaceInfo::bytes_to_human(file_size),

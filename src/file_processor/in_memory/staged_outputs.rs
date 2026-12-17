@@ -1,5 +1,6 @@
 use crate::batch_resources::{ScratchBudget, ScratchFile};
 use crate::path_policy::{self, FileIdentity};
+use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::fs::File;
@@ -141,7 +142,7 @@ impl StagedOutputs {
                 ensure!(
                     path_policy::validate_operand(path)?.is_none(),
                     "Script output appeared after preparation: {}",
-                    path.display()
+                    visible_path(path)
                 );
                 path_policy::probe_output_parent(path)?;
             }
@@ -153,13 +154,13 @@ impl StagedOutputs {
         let directory = path_policy::open_output_parent(path).with_context(|| {
             format!(
                 "Cannot verify script output directory for {}",
-                path.display()
+                visible_path(path)
             )
         })?;
         ensure!(
             FileIdentity::of(&directory)? == parent,
             "Script output directory changed after preparation: {}",
-            path.display()
+            visible_path(path)
         );
         Ok(directory)
     }
@@ -170,7 +171,7 @@ impl StagedOutputs {
         ensure!(
             OutputSnapshot::capture(&destination, identity)? == *snapshot,
             "Script output changed after preparation: {}",
-            path.display()
+            visible_path(path)
         );
         Ok(destination)
     }
@@ -209,7 +210,7 @@ impl StagedOutputs {
             })();
             result.with_context(|| self.publish_failure(path, *index, &published, &applied))?;
             published[*index] = true;
-            applied.push(path.display().to_string());
+            applied.push(visible_path(path));
         }
         Ok(())
     }
@@ -227,12 +228,12 @@ impl StagedOutputs {
             .destinations
             .iter()
             .filter(|(_, _, index)| !std::mem::replace(&mut listed[*index], true))
-            .map(|(path, _, _)| path.display().to_string())
+            .map(|(path, _, _)| visible_path(path))
             .collect::<Vec<_>>()
             .join(", ");
         format!(
             "Cannot publish script output {}. Published: [{}]. Untouched: [{}].",
-            path.display(),
+            visible_path(path),
             applied.join(", "),
             untouched
         )

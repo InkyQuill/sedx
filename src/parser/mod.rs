@@ -8,6 +8,7 @@ pub mod substitution;
 
 use crate::cli::RegexFlavor;
 use crate::command::{Address, Command, CommandText};
+use crate::terminal_text::visible;
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
 use std::ops::Range;
@@ -351,7 +352,10 @@ fn parse_commands<'a>(
                 group::parse_group_at(input, pos, depth, check_brace_ambiguity, parser)?;
             input = rest.trim_start_matches([' ', '\t']);
             if !is_group_boundary(input) {
-                bail!("unexpected trailing content after group command: {input} (expected ';')");
+                bail!(
+                    "unexpected trailing content after group command: {} (expected ';')",
+                    visible(input)
+                );
             }
             commands.push(command);
         } else {

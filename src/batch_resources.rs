@@ -1,4 +1,5 @@
 use crate::path_policy::{self, FileIdentity};
+use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::fs::File;
@@ -36,7 +37,10 @@ impl ScratchBudget {
             Err(error) => {
                 volume.used -= block;
                 return Err(error).with_context(|| {
-                    format!("Cannot create temporary directory in {}", parent.display())
+                    format!(
+                        "Cannot create temporary directory in {}",
+                        visible_path(&parent)
+                    )
                 });
             }
         };
@@ -78,7 +82,7 @@ impl Volume {
         if amount > available {
             return Err(io::Error::other(format!(
                 "Insufficient temporary space at {}: need {amount} bytes, {available} bytes available in the scratch budget. Free space and retry.",
-                path.display()
+                visible_path(path)
             )));
         }
         self.used += amount;
@@ -183,7 +187,7 @@ impl ApplySpace {
         ensure!(
             needed <= available,
             "Not enough temporary space to safely rewrite {}: need {needed} bytes, {available} bytes available. Free space and retry.",
-            path.display()
+            visible_path(path)
         );
         *reserved += needed;
         Ok(())
@@ -272,8 +276,9 @@ impl ScratchFile {
         };
         reservation.grow(block)?;
         Ok(Self {
-            file: NamedTempFile::new_in(parent)
-                .with_context(|| format!("Cannot create temporary file in {}", parent.display()))?,
+            file: NamedTempFile::new_in(parent).with_context(|| {
+                format!("Cannot create temporary file in {}", visible_path(parent))
+            })?,
             reservation,
             block,
             length: 0,
@@ -355,7 +360,7 @@ impl Write for ScratchFile {
                 let available = fs2::available_space(&self.reservation.path).unwrap_or_default();
                 io::Error::new(error.kind(), format!(
                     "Cannot write temporary file in {}: need {} bytes, {available} bytes available: {error}",
-                    self.reservation.path.display(), bytes.len()
+                    visible_path(&self.reservation.path), bytes.len()
                 ))
             } else {
                 error
@@ -395,7 +400,12 @@ impl ClosedScratch {
             file.rewind()?;
             Ok(file)
         };
-        verify().with_context(|| format!("Cannot reopen prepared data at {}", self.path.display()))
+        verify().with_context(|| {
+            format!(
+                "Cannot reopen prepared data at {}",
+                visible_path(&self.path)
+            )
+        })
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -405,10 +415,10 @@ impl ClosedScratch {
     pub(crate) fn persist(self, permissions: std::fs::Permissions, path: &Path) -> Result<()> {
         self.open_verified(path_policy::open_for_setting_permissions)?
             .set_permissions(permissions)
-            .with_context(|| format!("Cannot set permissions on {}", self.path.display()))?;
+            .with_context(|| format!("Cannot set permissions on {}", visible_path(&self.path)))?;
         self.path
             .persist(path)
-            .with_context(|| format!("Failed to persist temp file to {}", path.display()))
+            .with_context(|| format!("Failed to persist temp file to {}", visible_path(path)))
     }
 }
 

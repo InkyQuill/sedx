@@ -1386,12 +1386,15 @@ fn read_only_quit_preserves_the_file_and_reports_prints_separately() {
                     if printed.is_empty() {
                         assert!(text.contains("Total: 0 changes"), "{text:?}");
                         if read_only && script != "Q" {
-                            let first = input.split('\n').next().unwrap();
+                            let first = input.split('\n').next().unwrap().replace('\r', r"\r");
                             assert!(text.contains(&format!("\n{first}\n")), "{text:?}");
                         }
                     } else {
                         assert!(
-                            text.ends_with(&format!("{}\n", printed.join("\n"))),
+                            text.ends_with(&format!(
+                                "{}\n",
+                                printed.join("\n").replace('\r', r"\r")
+                            )),
                             "{text:?}"
                         );
                     }
@@ -1595,6 +1598,7 @@ fn deferred_append_reports_physical_output_in_emission_order() {
                         .iter()
                         .copied()
                         .filter(|line| show_context || !line.contains(": = "))
+                        .map(|line| line.replace('\r', r"\r"))
                         .collect();
                     assert_eq!(actual, expected, "{mode} {dialect} {script}");
                 }
@@ -1707,10 +1711,13 @@ fn quiet_metadata_is_separate_from_file_selection() {
                     .split('\n')
                     .take(suppressed)
                     .enumerate()
-                    .map(|(index, content)| format!("L{}: - {content}", index + 1))
+                    .map(|(index, content)| {
+                        format!("L{}: - {}", index + 1, content.replace('\r', r"\r"))
+                    })
                     .collect();
                 assert_eq!(deletions, expected, "{mode} {script}: {text:?}");
                 for line in printed {
+                    let line = line.replace('\r', r"\r");
                     assert!(text.split('\n').any(|entry| entry == line), "{text:?}");
                 }
                 assert_eq!(
@@ -1756,7 +1763,6 @@ fn read_only_quit_output_stays_ordered_with_a_low_descriptor_limit() {
             (path.canonicalize().unwrap(), line, bytes, before)
         })
         .collect();
-    let expected: Vec<_> = inputs.iter().map(|(_, line, _, _)| line.as_str()).collect();
 
     for mode in ["--streaming", "--no-streaming"] {
         for dry_run in [false, true] {
@@ -1806,12 +1812,19 @@ fn read_only_quit_output_stays_ordered_with_a_low_descriptor_limit() {
                     } else {
                         let text = String::from_utf8(output.stdout).unwrap();
                         let lines: Vec<_> = text
-                            .lines()
+                            .split('\n')
                             .filter(|line| {
                                 line.starts_with("record-") || line.starts_with("print-")
                             })
                             .collect();
-                        let expected = if script == "Q" { &[][..] } else { &expected };
+                        let expected: Vec<_> = inputs
+                            .iter()
+                            .filter(|_| script != "Q")
+                            .map(|(_, line, _, _)| {
+                                let cr = if dry_run { r"\r" } else { "\r" };
+                                format!("{line}{cr}")
+                            })
+                            .collect();
                         assert_eq!(lines, expected, "{command:?}");
                         assert!(!text.contains("never read"), "{command:?}");
                     }
@@ -1914,7 +1927,7 @@ fn check_record_reports(
             );
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(
-                text.contains(expected_text),
+                text.contains(&expected_text.replace('\r', r"\r")),
                 "{mode} {script} {input:?}: {text:?}"
             );
             let summary = if total == 0 {

@@ -14,6 +14,7 @@ mod parallel_prepare;
 mod parser;
 mod path_policy;
 mod regex_error;
+mod terminal_text;
 mod transliteration;
 
 use anyhow::{Context, Result};
@@ -31,13 +32,24 @@ use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::thread;
+use terminal_text::{visible, visible_lines, visible_path, write_visible_records};
 
-fn main() -> Result<ExitCode> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("Error: {}", visible_lines(&format!("{error:?}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode> {
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) if error.is::<BatchScriptReadError>() => {
@@ -68,7 +80,7 @@ fn main() -> Result<ExitCode> {
             if let Ok(config) = &config {
                 match init_debug_logging(config.processing.debug.unwrap_or(false)) {
                     Ok(Some(path)) => {
-                        tracing::info!("Debug logging enabled. Log file: {}", path.display());
+                        tracing::info!("Debug logging enabled. Log file: {}", visible_path(&path));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -216,7 +228,7 @@ fn execute_command(
 
     if let Err(error) = path_policy::validate_script(&commands) {
         if !dry_run && jobs.is_none() && error.is::<path_policy::ScriptOutputContext>() {
-            eprintln!("{error:#}");
+            eprintln!("{}", visible_lines(&format!("{error:#}")));
             return report_empty_failure(expression, json);
         }
         return report_startup_error(error, expression, json, jobs.is_some());
@@ -348,6 +360,7 @@ fn execute_command(
         context,
         json,
         report_changes,
+        preview_header,
         can_rewrite,
         has_quit,
         preview_selection,
@@ -375,7 +388,16 @@ fn execute_command(
             if let Some(output) = output_spool {
                 if diff.printed_lines.is_empty() && output.stream_position()? > 0 {
                     output.rewind()?;
-                    io::copy(output, &mut report)?;
+                    if preview_header {
+                        let mut reader = BufReader::new(&mut *output);
+                        let mut record = Vec::new();
+                        while reader.read_until(b'\n', &mut record)? != 0 {
+                            write_visible_records(&mut report, &record)?;
+                            record.clear();
+                        }
+                    } else {
+                        io::copy(output, &mut report)?;
+                    }
                     writeln!(report)?;
                 }
                 output.set_len(0)?;
@@ -394,7 +416,7 @@ fn execute_command(
                 write!(
                     report,
                     "{}",
-                    DiffFormatter::format_diff_with_context(&diff, context, expression)
+                    DiffFormatter::format_diff(&diff, context, false)
                 )?;
             }
         }
@@ -479,7 +501,7 @@ fn execute_command(
         if !json && jobs.is_none() {
             return Err(error);
         }
-        eprintln!("{error:#}");
+        eprintln!("{}", visible_lines(&format!("{error:#}")));
         return report_empty_failure(expression, json);
     }
     if let Some((path, error)) = input_error {
@@ -550,7 +572,7 @@ fn execute_command(
     for path in &files_to_apply {
         let mut verify = || -> Result<()> {
             path_policy::validate_operand(path)?
-                .with_context(|| format!("Input file disappeared: {}", path.display()))?;
+                .with_context(|| format!("Input file disappeared: {}", visible_path(path)))?;
             prepared_rewrites
                 .get(path)
                 .context("Missing prepared file rewrite")?
@@ -559,12 +581,12 @@ fn execute_command(
         if let Err(error) = verify() {
             let error = error.context(format!(
                 "Cannot verify prepared rewrite for {}",
-                path.display()
+                visible_path(path)
             ));
             if interactive {
                 return Err(error);
             }
-            eprintln!("{error:#}");
+            eprintln!("{}", visible_lines(&format!("{error:#}")));
             return report_empty_failure(expression, json);
         }
     }
@@ -596,7 +618,7 @@ fn execute_command(
         if has_changes {
             let paths = files_to_apply
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|path| visible_path(path))
                 .collect::<Vec<_>>()
                 .join(", ");
             error = error.context(format!("Already applied input edits to: {paths}"));
@@ -607,7 +629,7 @@ fn execute_command(
                 let path = path.replace('\'', "'\\''");
                 #[cfg(windows)]
                 let path = path.replace('\'', "''");
-                format!(" --backup-dir '{path}'")
+                format!(" --backup-dir '{}'", visible(&path))
             });
             error = error.context(format!(
                 "Backup ID: {id}. Rollback with: sedx rollback {id}{directory_arg}"
@@ -640,6 +662,7 @@ struct Preparation<'a> {
     context: usize,
     json: bool,
     report_changes: bool,
+    preview_header: bool,
     can_rewrite: bool,
     has_quit: bool,
     preview_selection: bool,
@@ -664,6 +687,7 @@ impl Preparation<'_> {
             context,
             json,
             report_changes,
+            preview_header,
             can_rewrite,
             has_quit,
             preview_selection,
@@ -690,6 +714,7 @@ impl Preparation<'_> {
                     .with_previous_regex(previous_regex.clone())
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(false)
+                    .with_escape_preview_prints(preview_header)
                     .without_changes()
                     .process_reader_to_writer(
                         BufReader::new(path_policy::open_input(file_path)?),
@@ -705,6 +730,7 @@ impl Preparation<'_> {
                     fp.set_write_outputs(write_outputs.clone());
                     fp.set_no_default_output(quiet);
                     fp.set_dry_run(dry_run);
+                    fp.set_escape_preview_prints(preview_header);
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
                 };
@@ -719,6 +745,7 @@ impl Preparation<'_> {
                     .with_previous_regex(previous_regex.clone())
                     .with_context_size(context)
                     .with_print_line_to_stdout(false)
+                    .with_escape_preview_prints(preview_header)
                     .with_no_default_output(quiet)
                     .with_write_outputs(write_outputs.clone())
                     .with_dry_run(dry_run);
@@ -776,6 +803,7 @@ impl Preparation<'_> {
             fp.set_write_outputs(write_outputs.clone());
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
+            fp.set_escape_preview_prints(preview_header);
             fp.preview_file_rewrite(file_path, None, preview_selection)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);
@@ -811,7 +839,7 @@ fn report_startup_error(
     batch: bool,
 ) -> Result<ExitCode> {
     if batch {
-        eprintln!("{error:#}");
+        eprintln!("{}", visible_lines(&format!("{error:#}")));
         report_empty_failure(expression, json)
     } else {
         Err(error)
@@ -824,7 +852,10 @@ fn report_processing_error(
     expression: &str,
     json: bool,
 ) -> Result<ExitCode> {
-    eprintln!("{}", format_processing_error(file_path, error));
+    eprintln!(
+        "{}",
+        visible_lines(&format_processing_error(file_path, error))
+    );
     report_empty_failure(expression, json)
 }
 
@@ -845,7 +876,7 @@ fn format_processing_error(file_path: &std::path::Path, error: &anyhow::Error) -
         }
     }
 
-    format!("Error processing {}: {}", file_path.display(), error)
+    format!("Error processing {}: {}", visible_path(file_path), error)
 }
 
 fn emit_compatibility_warnings(
@@ -948,7 +979,7 @@ fn show_history(bm: &BackupManager) -> Result<()> {
 
 fn show_status(bm: &BackupManager) -> Result<()> {
     let (backups, count, bytes, policy) = bm.store_status()?;
-    println!("Backup directory: {}", bm.backups_dir().display());
+    println!("Backup directory: {}", visible_path(bm.backups_dir()));
     println!("Total backups: {count}");
     println!("Snapshot size: {bytes} bytes");
     println!(
@@ -960,7 +991,7 @@ fn show_status(bm: &BackupManager) -> Result<()> {
     if let Some(last) = backups.last() {
         println!(
             "Last backup: {} ({})",
-            last.id,
+            visible(&last.id),
             last.timestamp.strftime("%Y-%m-%d %H:%M:%S%.f UTC")
         );
     }
@@ -972,7 +1003,7 @@ fn backup_list(bm: &BackupManager, verbose: bool) -> Result<()> {
     let backups = bm.list_backups()?;
     for b in backups {
         if verbose {
-            println!("{:?}", b);
+            println!("{}", visible(&format!("{b:?}")));
         } else {
             println!("{}", b.id);
         }
@@ -986,7 +1017,7 @@ fn backup_show(bm: &BackupManager, id: &str) -> Result<()> {
         .iter()
         .find(|b| b.id.starts_with(id))
         .context("Backup not found")?;
-    println!("{:?}", b);
+    println!("{}", visible(&format!("{b:?}")));
     Ok(())
 }
 
@@ -1003,7 +1034,7 @@ fn backup_remove(bm: &BackupManager, id: &str, force: bool) -> Result<()> {
         .find(|b| b.id.starts_with(id))
         .context("Backup not found")?;
     if !force {
-        print!("Remove backup {}? [y/N] ", b.id);
+        print!("Remove backup {}? [y/N] ", visible(&b.id));
         io::stdout().flush()?;
         let mut confirm = String::new();
         io::stdin().read_line(&mut confirm)?;
@@ -1052,12 +1083,12 @@ fn config_edit() -> Result<()> {
 
     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
 
-    println!("Opening config file with {}...", editor);
+    println!("Opening config file with {}...", visible(&editor));
 
     let status = ProcessCommand::new(&editor)
         .arg(&path)
         .status()
-        .context(format!("Failed to open editor: {}", editor))?;
+        .context(format!("Failed to open editor: {}", visible(&editor)))?;
 
     if status.success() {
         // Validate after editing

@@ -4,6 +4,7 @@
 //! helping users understand and fix their regex patterns.
 
 use crate::cli::RegexFlavor;
+use crate::terminal_text::{visible, visible_lines};
 use regex::Error as RegexError;
 
 /// Enhanced regex error with helpful context
@@ -298,7 +299,7 @@ impl EnhancedRegexError {
         };
 
         let mut output = format!("Regex Error in {} mode\n", flavor_name);
-        output.push_str(&format!("  Pattern: \"{}\"\n", self.pattern));
+        output.push_str(&format!("  Pattern: \"{}\"\n", visible(&self.pattern)));
 
         match &self.error_type {
             RegexErrorType::Syntax {
@@ -306,13 +307,14 @@ impl EnhancedRegexError {
                 position: _,
             } => {
                 output.push_str("  Type: Syntax error\n");
-                output.push_str(&format!("  Details: {}\n", message));
+                output.push_str(&format!("  Details: {}\n", visible_lines(message)));
             }
             RegexErrorType::InvalidEscape { sequence, position } => {
                 output.push_str("  Type: Invalid escape sequence\n");
                 output.push_str(&format!(
                     "  Sequence: '{}' at position {}\n",
-                    sequence, position
+                    visible(sequence),
+                    position
                 ));
             }
             RegexErrorType::UnclosedDelimiter {
@@ -337,24 +339,24 @@ impl EnhancedRegexError {
                 position: _,
             } => {
                 output.push_str("  Type: Invalid quantifier\n");
-                output.push_str(&format!("  Details: {}\n", message));
+                output.push_str(&format!("  Details: {}\n", visible_lines(message)));
             }
             RegexErrorType::LookaroundError { message, .. } => {
                 output.push_str("  Type: Lookaround error\n");
-                output.push_str(&format!("  Details: {}\n", message));
+                output.push_str(&format!("  Details: {}\n", visible_lines(message)));
             }
             RegexErrorType::InvalidBackreference { message, .. } => {
                 output.push_str("  Type: Backreference error\n");
-                output.push_str(&format!("  Details: {}\n", message));
+                output.push_str(&format!("  Details: {}\n", visible_lines(message)));
             }
             RegexErrorType::Other { message } => {
                 output.push_str("  Type: Other error\n");
-                output.push_str(&format!("  Details: {}\n", message));
+                output.push_str(&format!("  Details: {}\n", visible_lines(message)));
             }
         }
 
         if let Some(ref suggestion) = self.suggestion {
-            output.push_str(&format!("  Suggestion: {}\n", suggestion));
+            output.push_str(&format!("  Suggestion: {}\n", visible_lines(suggestion)));
         }
 
         output

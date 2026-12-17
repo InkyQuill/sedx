@@ -31,6 +31,12 @@ sedx config [--show|--log-path]
 
 The default invocation with positional input files is apply. It computes a diff, creates a backup for a changing edit unless backups are disabled, and applies the changes. `--dry-run` exits before input-file apply and backup creation. Commands without a positional file read stdin and emit transformed text to stdout. File diff, confirmation, and backup flags apply to file mode. See the [working example](../README.md#quick-start).
 
+Human-readable reports display control characters in file content, names and
+scripts as visible escapes such as `\x1b`, `\r`, `\n` and `\t`. This also
+applies to redirected reports and to command output shown inside a preview.
+Stdin filter output, standalone command data, file contents and decoded JSON
+values retain their original data.
+
 ## Processing modes
 
 Stdin uses the in-memory processor. File scripts that require branching, auxiliary file I/O or another operation unsupported by streaming also use the in-memory processor, including with `--streaming`. For compatible file scripts the choice is:

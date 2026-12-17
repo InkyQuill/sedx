@@ -1,0 +1,285 @@
+mod common;
+
+use common::sedx_isolated;
+use serde_json::Value;
+use std::fs;
+use tempfile::TempDir;
+
+const TEXT: &str = "я 日 🙂 e\u{301} \\x1b \x1b[2J\x1b[2K\x1b[31m\x1b]0;title\x07\r\t\0\x7f\u{9b}";
+const VISIBLE: &str = r"я 日 🙂 é \x1b \x1b[2J\x1b[2K\x1b[31m\x1b]0;title\x07\r\t\x00\x7f\x9b";
+
+fn report(bytes: &[u8]) -> &str {
+    let text = std::str::from_utf8(bytes).unwrap();
+    assert!(
+        text.chars().all(|ch| ch == '\n' || !ch.is_control()),
+        "{text:?}"
+    );
+    text
+}
+
+#[test]
+fn preview_and_confirmation_escape_reports_and_keep_file_bytes() {
+    for mode in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        let dir = home.path();
+        let path = dir.join("input");
+        let second = dir.join("second");
+        let input = format!("{TEXT} old\n");
+        let edited = format!("{TEXT} new\n");
+        let script = "s/old/new/";
+        fs::write(&path, &input).unwrap();
+        fs::write(&second, &input).unwrap();
+        for answer in ["n\n", "", "y\n"] {
+            let result = sedx_isolated(dir)
+                .args([
+                    "-E",
+                    mode,
+                    "--force",
+                    "--no-backup",
+                    "--interactive",
+                    script,
+                ])
+                .args([&path, &second])
+                .write_stdin(answer)
+                .assert()
+                .success();
+            let stdout = report(&result.get_output().stdout);
+            let line = format!("L1: ~ {VISIBLE} new\n");
+            let (before, after) = stdout
+                .split_once("Apply changes to 2 file(s)? [y/N] ")
+                .unwrap();
+            assert_eq!(before.matches(&line).count(), 2);
+            let expected = if answer == "y\n" {
+                assert!(after.is_empty());
+                &edited
+            } else {
+                assert_eq!(after, "Operation cancelled.\n");
+                &input
+            };
+            for file in [&path, &second] {
+                assert_eq!(fs::read(file).unwrap(), expected.as_bytes());
+            }
+        }
+
+        fs::write(&path, &input).unwrap();
+        let result = sedx_isolated(dir)
+            .args(["-E", mode, "--json", "--dry-run", "s/old/new/p"])
+            .arg(&path)
+            .assert()
+            .success();
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        let file = &json["files"][0];
+        assert_eq!(file["is_streaming"], mode == "--streaming");
+        assert_eq!(file["changes"][0]["content"], edited.trim_end());
+        assert_eq!(file["printed_lines"][0], edited.trim_end());
+        assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
+
+        let result = sedx_isolated(dir)
+            .args(["-E", mode, "--interactive", "--json", script])
+            .arg(&path)
+            .write_stdin("n\n")
+            .assert()
+            .success();
+        let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(json["expression"], script);
+        assert_eq!(
+            json["files"][0]["changes"][0]["old_content"],
+            input.trim_end()
+        );
+        assert_eq!(
+            report(&result.get_output().stderr),
+            "\nApply changes to 1 file(s)? [y/N] Operation cancelled.\n"
+        );
+
+        let result = sedx_isolated(dir)
+            .args(["-E", mode, "--dry-run", "s/old/new/p"])
+            .arg(&path)
+            .assert()
+            .success();
+        assert!(report(&result.get_output().stdout).contains(&format!("{VISIBLE} new\n")));
+
+        let result = sedx_isolated(dir)
+            .args(["-E", mode, "p"])
+            .arg(&path)
+            .assert()
+            .success();
+        assert!(
+            result
+                .get_output()
+                .stdout
+                .windows(input.len())
+                .any(|bytes| bytes == input.as_bytes())
+        );
+
+        let result = sedx_isolated(dir)
+            .args(["-E", mode, "--dry-run", "q"])
+            .arg(&path)
+            .assert()
+            .success();
+        assert!(report(&result.get_output().stdout).contains(&format!("{VISIBLE} old\n")));
+    }
+}
+
+#[test]
+fn filter_history_and_restore_preserve_data() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = format!("{TEXT} old\n");
+    let edited = format!("{TEXT} new\n");
+    sedx_isolated(dir)
+        .args(["-B", "s/old/new/"])
+        .write_stdin(input.as_bytes())
+        .assert()
+        .success()
+        .stdout(edited.as_bytes().to_vec());
+
+    let path = dir.join("input");
+    fs::write(&path, &input).unwrap();
+    let script = "s/old/new/; # history\x1b[2J\r\n";
+    sedx_isolated(dir)
+        .args(["-B", script])
+        .arg(&path)
+        .assert()
+        .success();
+    assert_eq!(fs::read(&path).unwrap(), edited.as_bytes());
+
+    let result = sedx_isolated(dir).arg("history").assert().success();
+    let history = report(&result.get_output().stdout);
+    assert!(history.contains(r"  Command: s/old/new/; # history\x1b[2J\r\n"));
+    sedx_isolated(dir).arg("rollback").assert().success();
+    assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
+}
+
+#[test]
+fn parser_regex_and_argument_errors_keep_readable_context() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    for (script, message) in [
+        ("\x1b[2J", "Near:"),
+        ("s/(\x1b[2J/x/", "Pattern:"),
+        ("s/a/b/\x1b", "unknown substitution flag"),
+    ] {
+        let result = sedx_isolated(dir).arg(script).assert().failure().code(1);
+        let stderr = report(&result.get_output().stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(stderr.contains(r"\x1b"), "{stderr}");
+    }
+    let result = sedx_isolated(dir)
+        .arg("--invalid\x1b[2J")
+        .assert()
+        .failure()
+        .code(2);
+    assert!(report(&result.get_output().stderr).contains(r"\x1b"));
+}
+
+#[cfg(unix)]
+#[test]
+fn filenames_are_escaped_in_reports_but_preserved_in_json() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let path = dir.join("日\n\x1b[2J\r");
+    fs::write(&path, b"old\n").unwrap();
+    let preview = || {
+        let mut command = sedx_isolated(dir);
+        command.args(["-B", "--dry-run", "s/old/new/"]).arg(&path);
+        command
+    };
+    let result = preview().assert().success();
+    assert!(report(&result.get_output().stdout).contains(r"日\n\x1b[2J\r"));
+    let result = preview().arg("--json").assert().success();
+    let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        json["files"][0]["path"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+
+    for mode in ["--streaming", "--no-streaming"] {
+        let print_filename = || {
+            let mut command = sedx_isolated(dir);
+            command.args(["-B", mode, "F"]).arg(&path);
+            command
+        };
+        let result = print_filename().arg("--dry-run").assert().success();
+        let stdout = report(&result.get_output().stdout);
+        assert_eq!(stdout.matches(r"日\n\x1b[2J\r").count(), 2);
+
+        let result = print_filename().assert().success();
+        let canonical = path.canonicalize().unwrap();
+        let raw = canonical.as_os_str().as_encoded_bytes();
+        assert!(
+            result
+                .get_output()
+                .stdout
+                .windows(raw.len())
+                .any(|bytes| bytes == raw)
+        );
+    }
+
+    fs::remove_file(&path).unwrap();
+    let result = preview().assert().failure().code(2);
+    assert!(report(&result.get_output().stderr).contains(r"日\n\x1b[2J\r"));
+
+    let result = sedx_isolated(dir)
+        .arg("-f")
+        .arg(&path)
+        .assert()
+        .failure()
+        .code(1);
+    assert!(report(&result.get_output().stderr).contains(r"日\n\x1b[2J\r"));
+}
+
+#[test]
+fn declined_batch_keeps_prepared_side_output_and_input_intact() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = dir.join("input");
+    let side = dir.join("side");
+    let original = format!("{TEXT} old\n");
+    fs::write(&side, b"sentinel\n").unwrap();
+    fs::write(&input, &original).unwrap();
+    let result = sedx_isolated(dir)
+        .current_dir(dir)
+        .args(["-E", "--jobs", "1", "--interactive", "s/old/new/w side"])
+        .arg(&input)
+        .write_stdin("n\n")
+        .assert()
+        .success();
+    assert!(report(&result.get_output().stdout).contains("Operation cancelled."));
+    assert_eq!(fs::read(&side).unwrap(), b"sentinel\n");
+    assert_eq!(fs::read(&input).unwrap(), original.as_bytes());
+}
+
+#[test]
+fn diff_escapes_context_added_and_deleted_rows() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let path = dir.join("input");
+    let input = "context\x1b[2J\nremove\x1b[2K\nlast\n";
+    fs::write(&path, input).unwrap();
+    let result = sedx_isolated(dir)
+        .args(["--no-streaming", "--dry-run", "2d\n3a\\\nadded\x1b[31m"])
+        .arg(&path)
+        .assert()
+        .success();
+    let stdout = report(&result.get_output().stdout);
+    for row in [r"= context\x1b[2J", r"- remove\x1b[2K", r"+ added\x1b[31m"] {
+        assert!(stdout.contains(row), "{stdout}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
+}
+
+#[test]
+fn preview_keeps_generated_listing_line_breaks() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let path = dir.join("input");
+    fs::write(&path, b"abcdefgh\n").unwrap();
+    for mode in ["--streaming", "--no-streaming"] {
+        let result = sedx_isolated(dir)
+            .args(["-B", mode, "--dry-run", "--line-length", "5", "l"])
+            .arg(&path)
+            .assert()
+            .success();
+        assert!(report(&result.get_output().stdout).ends_with("abcd\\\nefgh$\n"));
+    }
+}

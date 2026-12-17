@@ -1,5 +1,6 @@
 use crate::backup_manager::{BackupManager, sedx_home};
 use crate::cli::ScheduleAction;
+use crate::terminal_text::{visible, visible_lines, visible_path};
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use std::fs;
@@ -43,14 +44,15 @@ pub fn run(store: &Path, action: ScheduleAction) -> Result<()> {
             .to_str()
             .context("State directory must be UTF-8 for scheduling")?,
     ];
-    println!("Scheduled backup directory: {}", store.display());
+    println!("Scheduled backup directory: {}", visible_path(store));
     if matches!(action, ScheduleAction::Status) {
         if let Some(last) = crate::path_policy::validate_file(&store.join(LAST_RUN))? {
             if last.len() < 65_536 {
-                print!(
-                    "Last cleanup: {}",
-                    fs::read_to_string(store.join(LAST_RUN))?
-                );
+                let record = fs::read_to_string(store.join(LAST_RUN))?;
+                let (message, ending) = record
+                    .strip_suffix('\n')
+                    .map_or((record.as_str(), ""), |message| (message, "\n"));
+                print!("Last cleanup: {}{ending}", visible(message));
             }
         } else {
             println!("Last cleanup: no recorded run");
@@ -104,7 +106,10 @@ fn platform(label: &str, executable: &Path, args: &[&str], action: ScheduleActio
                     "--property=UnitFileState,ActiveState,NextElapseUSecRealtime",
                 ]) {
                     Ok(output) if output.status.success() => {
-                        print!("{}", String::from_utf8_lossy(&output.stdout))
+                        print!(
+                            "{}",
+                            visible_lines(&String::from_utf8_lossy(&output.stdout))
+                        )
                     }
                     _ => println!("Schedule: systemd files installed, user manager unavailable"),
                 }
@@ -270,7 +275,10 @@ fn platform(label: &str, executable: &Path, args: &[&str], action: ScheduleActio
         ScheduleAction::Status => {
             let output = status()?;
             if output.status.success() {
-                print!("{}", String::from_utf8_lossy(&output.stdout));
+                print!(
+                    "{}",
+                    visible_lines(&String::from_utf8_lossy(&output.stdout))
+                );
             } else if plist.exists() {
                 println!("Schedule: LaunchAgent installed, job unavailable in current session");
             } else {
@@ -391,7 +399,10 @@ fn platform(label: &str, executable: &Path, args: &[&str], action: ScheduleActio
             .env("SEDX_SCHEDULE_NAME", label)
             .output()?,
     )?;
-    print!("{}", String::from_utf8_lossy(&output.stdout));
+    print!(
+        "{}",
+        visible_lines(&String::from_utf8_lossy(&output.stdout))
+    );
     Ok(())
 }
 

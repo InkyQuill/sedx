@@ -10,6 +10,7 @@ use crate::file_processor::common::{
     write_record,
 };
 use crate::path_policy::{self, ScriptOutputContext};
+use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs::File;
@@ -361,6 +362,7 @@ fn diff_around_pattern_edits(
 pub struct FileProcessor {
     commands: Vec<Command>,
     printed_lines: Vec<String>,
+    escape_preview_prints: bool,
     hold_space: String,
     hold_terminated: bool,
     // Cycle-based architecture
@@ -486,7 +488,7 @@ impl WriteOutputs {
         (!staged.is_empty()).then(|| {
             staged
                 .names()
-                .map(|path| path.display().to_string())
+                .map(visible_path)
                 .collect::<Vec<_>>()
                 .join(", ")
         })
@@ -720,6 +722,7 @@ impl FileProcessor {
         Self {
             commands,
             printed_lines: Vec::new(),
+            escape_preview_prints: false,
             hold_space: String::new(),
             hold_terminated: true,
             no_default_output: false,
@@ -756,6 +759,11 @@ impl FileProcessor {
         }
     }
 
+    #[allow(dead_code, reason = "used by CLI file previews")]
+    pub(crate) fn set_escape_preview_prints(&mut self, enabled: bool) {
+        self.escape_preview_prints = enabled;
+    }
+
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run;
     }
@@ -780,7 +788,7 @@ impl FileProcessor {
         let input = path_policy::open_input(file_path)?;
         let content = self
             .read_input(&input)
-            .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
+            .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
@@ -845,7 +853,7 @@ impl FileProcessor {
         let input = path_policy::open_input(file_path)?;
         let content = self
             .read_input(&input)
-            .with_context(|| format!("Failed to read file: {}", file_path.display()))?;
+            .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
 
         let (result, effects) = self.apply_source(&content, Some((file_path, &input)), None)?;
         self.write_outputs.flush()?;
@@ -861,7 +869,7 @@ impl FileProcessor {
         {
             path_policy::open_output(file_path, false)?
                 .write_all(&self.output_bytes(new_content))
-                .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
+                .with_context(|| format!("Failed to write file: {}", visible_path(file_path)))?;
         }
         Ok(result.len())
     }
@@ -1379,8 +1387,13 @@ impl FileProcessor {
                         }));
                     }
                     reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
-                    self.printed_lines
-                        .push(display_text(&text, self.sub_engine.byte_mode()));
+                    let text = display_text(&text, self.sub_engine.byte_mode());
+                    let text = if self.escape_preview_prints && !matches!(kind, CycleOutput::List) {
+                        visible(&text).into_owned()
+                    } else {
+                        text
+                    };
+                    self.printed_lines.push(text);
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! Error helper functions for creating actionable error messages
 
+use crate::terminal_text::visible_path;
 use std::io;
 use std::path::Path;
 
@@ -17,7 +18,7 @@ pub fn is_not_found(err: &io::Error) -> bool {
 pub fn permission_error(path: &Path, operation: &str) -> String {
     let parent_dir = path
         .parent()
-        .map(|p| p.display().to_string())
+        .map(visible_path)
         .unwrap_or_else(|| ".".to_string());
 
     format!(
@@ -28,8 +29,8 @@ pub fn permission_error(path: &Path, operation: &str) -> String {
          3. If owned by another user: Try with sudo (not recommended)\n\
          4. For backup operations: Use --no-backup to skip backup creation",
         operation,
-        path.display(),
-        path.display(),
+        visible_path(path),
+        visible_path(path),
         parent_dir
     )
 }
@@ -44,9 +45,9 @@ pub fn not_found_error(path: &Path, context: &str) -> String {
          2. Use an absolute path if the relative path is ambiguous\n\
          3. Create the file first if it doesn't exist: touch '{}'\n\
          4. Check if the file exists in a different directory",
-        path.display(),
+        visible_path(path),
         context,
-        path.display()
+        visible_path(path)
     )
 }
 
@@ -56,7 +57,7 @@ pub fn file_error(path: &Path, operation: &str, err: &io::Error) -> String {
     } else if is_not_found(err) {
         not_found_error(path, operation)
     } else {
-        format!("Error when {} '{}': {}", operation, path.display(), err)
+        format!("Error when {} '{}': {}", operation, visible_path(path), err)
     }
 }
 

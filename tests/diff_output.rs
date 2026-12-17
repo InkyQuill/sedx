@@ -1154,7 +1154,7 @@ fn file_rewrite_matrix_is_independent_of_context_and_operand_aliases() {
                             if let Some(change) = case.text_change
                                 && (operation != "--force" || case.prints.is_empty())
                             {
-                                assert!(stdout.contains(change), "{stdout}");
+                                assert!(stdout.contains(&change.replace('\r', r"\r")), "{stdout}");
                             }
                             if case.original.contains("\r\nb\n") {
                                 assert!(!stdout.contains("L1: ~"), "{stdout}");

@@ -1,5 +1,6 @@
 use crate::batch_resources::{ScratchBudget, ScratchFile};
 use crate::file_processor::{ChangeType, FileDiff, LineChange};
+use crate::terminal_text::visible;
 use colored::*;
 use serde::Serialize;
 use std::io::{self, BufWriter, IsTerminal, Seek, Write};
@@ -160,23 +161,34 @@ impl DiffFormatter {
     }
 
     /// Format file diff with context and new indicators
+    #[allow(dead_code, reason = "library entry point")]
     pub fn format_diff_with_context(
         diff: &FileDiff,
         context_size: usize,
         _expression: &str,
     ) -> String {
+        Self::format_diff(diff, context_size, true)
+    }
+
+    pub(crate) fn format_diff(diff: &FileDiff, context_size: usize, escape_prints: bool) -> String {
         let use_color = Self::should_use_color();
         let mut output = String::new();
+        let path = visible(&diff.file_path);
 
         // If there are printed lines, show only those (print command mode)
         if !diff.printed_lines.is_empty() {
             if use_color {
-                output.push_str(&format!("{}\n", diff.file_path.bold().cyan()));
+                output.push_str(&format!("{}\n", path.bold().cyan()));
             } else {
-                output.push_str(&format!("{}\n", diff.file_path));
+                output.push_str(&format!("{path}\n"));
             }
 
             for line in &diff.printed_lines {
+                let line = if escape_prints {
+                    visible(line)
+                } else {
+                    line.as_str().into()
+                };
                 if use_color {
                     output.push_str(&format!("{}\n", line.white()));
                 } else {
@@ -193,10 +205,11 @@ impl DiffFormatter {
     pub fn format_file_changes(diff: &FileDiff, context_size: usize) -> String {
         let use_color = Self::should_use_color();
         let mut output = String::new();
+        let path = visible(&diff.file_path);
         if use_color {
-            output.push_str(&format!("{}\n", diff.file_path.bold().cyan()));
+            output.push_str(&format!("{}\n", path.bold().cyan()));
         } else {
-            output.push_str(&format!("{}\n", diff.file_path));
+            output.push_str(&format!("{path}\n"));
         }
 
         // Check if this is streaming mode (all_lines is empty)
@@ -219,6 +232,7 @@ impl DiffFormatter {
                 continue;
             }
 
+            let content = visible(&content);
             let indicator = match change_type {
                 ChangeType::Unchanged => "=",
                 ChangeType::Modified => "~",
@@ -426,21 +440,23 @@ impl DiffFormatter {
         }
 
         for backup in backups {
+            let id = visible(&backup.id);
+            let expression = visible(&backup.expression);
             if use_color {
-                output.push_str(&format!("ID: {}\n", backup.id.yellow()));
+                output.push_str(&format!("ID: {}\n", id.yellow()));
                 output.push_str(&format!(
                     "  Time: {}\n",
                     backup.timestamp.strftime("%Y-%m-%d %H:%M:%S")
                 ));
-                output.push_str(&format!("  Command: {}\n", backup.expression.cyan()));
+                output.push_str(&format!("  Command: {}\n", expression.cyan()));
                 output.push_str(&format!("  Files: {}\n", backup.files.len()));
             } else {
-                output.push_str(&format!("ID: {}\n", backup.id));
+                output.push_str(&format!("ID: {}\n", id));
                 output.push_str(&format!(
                     "  Time: {}\n",
                     backup.timestamp.strftime("%Y-%m-%d %H:%M:%S")
                 ));
-                output.push_str(&format!("  Command: {}\n", backup.expression));
+                output.push_str(&format!("  Command: {}\n", expression));
                 output.push_str(&format!("  Files: {}\n", backup.files.len()));
             }
             output.push('\n');
@@ -451,6 +467,7 @@ impl DiffFormatter {
 
     /// Format dry run header
     pub fn format_dry_run_header(expression: &str) -> String {
+        let expression = visible(expression);
         let use_color = Self::should_use_color();
 
         if use_color {
@@ -701,7 +718,7 @@ mod tests {
         let result = DiffFormatter::format_dry_run_header("s/.*\n\t//g");
 
         assert!(result.contains("Dry run"));
-        assert!(result.contains("s/.*\n\t//g"));
+        assert!(result.contains(r"s/.*\n\t//g"));
     }
 
     #[test]

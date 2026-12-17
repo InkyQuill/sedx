@@ -1,3 +1,4 @@
+use crate::terminal_text::visible;
 /// Maximum context characters to show around error position
 const ERROR_CONTEXT_SIZE: usize = 30;
 
@@ -37,11 +38,11 @@ pub fn format_parse_error(
     description: &str,
     suggestion: Option<&str>,
 ) -> String {
-    let mut msg = format!("Parse error: {}", description);
+    let mut msg = format!("Parse error: {}", visible(description));
 
     if let Some(pos) = error_pos {
         let context = extract_context(expression, pos);
-        msg.push_str(&format!("\n  Near: \"{}\"", context));
+        msg.push_str(&format!("\n  Near: \"{}\"", visible(&context)));
     }
 
     if let Some(hint) = suggestion {

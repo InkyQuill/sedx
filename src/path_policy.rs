@@ -1,3 +1,4 @@
+use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
 use std::fmt;
@@ -26,7 +27,7 @@ impl fmt::Display for ScriptOutputContext {
             formatter,
             "Cannot {} script output {}",
             self.operation,
-            self.path.display()
+            visible_path(&self.path)
         )
     }
 }
@@ -37,7 +38,7 @@ pub(crate) fn reject_parent_traversal(path: &Path) -> Result<()> {
             .components()
             .any(|part| matches!(part, Component::ParentDir)),
         "Parent traversal is not allowed: {}",
-        path.display()
+        visible_path(path)
     );
     Ok(())
 }
@@ -67,7 +68,7 @@ fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                     Err(error) => {
                         return Err(error).with_context(|| {
-                            format!("Cannot create directory: {}", current.display())
+                            format!("Cannot create directory: {}", visible_path(&current))
                         });
                     }
                 }
@@ -75,11 +76,11 @@ fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
             }
             result => result,
         }
-        .with_context(|| format!("Cannot inspect directory: {}", current.display()))?;
+        .with_context(|| format!("Cannot inspect directory: {}", visible_path(&current)))?;
         ensure!(
             metadata.is_dir() && !is_link(&metadata),
             "Expected a directory without symlinks: {}",
-            current.display()
+            visible_path(&current)
         );
     }
     Ok(())
@@ -135,13 +136,13 @@ fn inspect_file(path: &Path) -> Result<Option<Metadata>> {
             ensure!(
                 metadata.is_file() && !is_link(&metadata),
                 "Expected a regular file without symlinks: {}",
-                path.display()
+                visible_path(path)
             );
             Ok(Some(metadata))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => {
-            Err(error).with_context(|| format!("Cannot inspect file: {}", path.display()))
+            Err(error).with_context(|| format!("Cannot inspect file: {}", visible_path(path)))
         }
     }
 }
@@ -150,7 +151,7 @@ pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
     ensure!(
         validate_file(path)?.is_some(),
         "Backup file missing: {}",
-        path.display()
+        visible_path(path)
     );
     open_checked(path, OpenOptions::new().read(true))
 }
@@ -185,7 +186,7 @@ fn open_input_with(path: &Path, options: &mut OpenOptions) -> Result<File> {
     ensure!(
         validate_operand(path)?.is_some(),
         "File not found: {}",
-        path.display()
+        visible_path(path)
     );
     open_checked(path, options)
 }
@@ -194,7 +195,7 @@ pub(crate) fn open_edit_target(path: &Path) -> Result<File> {
     ensure!(
         validate_operand(path)?.is_some(),
         "File not found: {}",
-        path.display()
+        visible_path(path)
     );
     open_checked(path, OpenOptions::new().read(true).write(true))
 }
@@ -239,9 +240,8 @@ pub(crate) fn file_location(path: &Path) -> Result<Option<PathBuf>> {
         Ok(parent) => Ok(Some(parent.join(name))),
         // A write cannot create the file while its parent is missing.
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("Cannot resolve directory: {}", parent.display()))
-        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Cannot resolve directory: {}", visible_path(parent))),
     }
 }
 
@@ -260,13 +260,14 @@ pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
     let parent = output_parent(path);
     walk_directory(parent, false)?;
     tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("Cannot create script output: {}", path.display()))?
+        .with_context(|| format!("Cannot create script output: {}", visible_path(path)))?
         .close()
-        .with_context(|| format!("Cannot remove output probe for {}", path.display()))
+        .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))
 }
 
 pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
-    literal_file_name(path).with_context(|| format!("Expected a file name: {}", path.display()))?;
+    literal_file_name(path)
+        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
     let parent = output_parent(path);
     // Script paths can traverse an existing directory with "..". Check each
     // component in order, as for other operands, before opening the directory.
@@ -296,23 +297,26 @@ pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
             .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let directory = options
-        .open(parent)
-        .with_context(|| format!("Cannot open script output directory: {}", parent.display()))?;
+    let directory = options.open(parent).with_context(|| {
+        format!(
+            "Cannot open script output directory: {}",
+            visible_path(parent)
+        )
+    })?;
     let metadata = directory.metadata()?;
     ensure!(
         metadata.is_dir() && !is_link(&metadata),
         "Expected a directory without symlinks: {}",
-        parent.display()
+        visible_path(parent)
     );
     Ok(directory)
 }
 
 pub(crate) fn create_output_in(directory: &File, path: &Path) -> Result<File> {
     let name = literal_file_name(path)
-        .with_context(|| format!("Expected a file name: {}", path.display()))?;
+        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
     create_output_relative(directory, name)
-        .with_context(|| format!("Cannot create script output: {}", path.display()))
+        .with_context(|| format!("Cannot create script output: {}", visible_path(path)))
 }
 
 fn literal_file_name(path: &Path) -> Option<&OsStr> {
@@ -431,7 +435,7 @@ fn output_parent(path: &Path) -> &Path {
 pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
     // Verify the opened object before truncating, including on Windows.
     file.set_len(0)
-        .with_context(|| format!("Cannot truncate {}", path.display()))
+        .with_context(|| format!("Cannot truncate {}", visible_path(path)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -493,12 +497,12 @@ fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File> {
     }
     let file = options
         .open(path)
-        .with_context(|| format!("Cannot open regular file: {}", path.display()))?;
+        .with_context(|| format!("Cannot open regular file: {}", visible_path(path)))?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && !is_link(&metadata),
         "Expected a regular file without symlinks: {}",
-        path.display()
+        visible_path(path)
     );
     Ok(file)
 }

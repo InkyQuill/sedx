@@ -17,6 +17,7 @@ pub mod logger;
 pub mod parser;
 mod path_policy;
 pub mod regex_error;
+mod terminal_text;
 mod transliteration;
 
 // Re-export commonly used types for convenience

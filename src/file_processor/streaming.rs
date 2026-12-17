@@ -14,6 +14,7 @@ use crate::file_processor::common::{
 };
 use crate::file_processor::in_memory::WriteOutputs;
 use crate::path_policy;
+use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -77,13 +78,13 @@ impl PreparedRewrite {
     fn verified_target(&self, path: &Path) -> Result<File> {
         let mut original = BufReader::new(self.original.open()?);
         let target = path_policy::open_edit_target(path)
-            .with_context(|| format!("Cannot recheck {} after preview", path.display()))?;
+            .with_context(|| format!("Cannot recheck {} after preview", visible_path(path)))?;
         let mut current = BufReader::new(target);
         anyhow::ensure!(
             path_policy::FileIdentity::of(current.get_ref())? == self.input_identity
                 && same_bytes(&mut original, &mut current)?,
             "{} changed after preview. Run sedx again.",
-            path.display()
+            visible_path(path)
         );
         let mut target = current.into_inner();
         target.rewind()?;
@@ -123,7 +124,7 @@ impl PreparedRewrite {
                 let mut rewritten = self.rewritten.open()?;
                 path_policy::truncate_output(&target, path)?;
                 io::copy(&mut rewritten, &mut target)
-                    .with_context(|| format!("Failed to write file: {}", path.display()))?;
+                    .with_context(|| format!("Failed to write file: {}", visible_path(path)))?;
                 Ok(())
             }
         }
@@ -156,7 +157,7 @@ fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
     let metadata = path_policy::open_edit_target(path)?.metadata()?;
     file.as_file().set_permissions(metadata.permissions())?;
     file.persist(path)
-        .with_context(|| format!("Failed to persist temp file to {}", path.display()))?;
+        .with_context(|| format!("Failed to persist temp file to {}", visible_path(path)))?;
     Ok(())
 }
 
@@ -325,6 +326,7 @@ pub struct StreamProcessor {
     // Suppress automatic output (-n flag)
     no_default_output: bool,
     print_line_to_stdout: bool,
+    escape_preview_prints: bool,
     collect_changes: bool,
     preserve_filename_only_input: bool,
     effects: FileEffects,
@@ -352,6 +354,7 @@ impl StreamProcessor {
             sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
             no_default_output: false,
             print_line_to_stdout: true,
+            escape_preview_prints: false,
             collect_changes: true,
             preserve_filename_only_input: false,
             effects: FileEffects::default(),
@@ -394,6 +397,12 @@ impl StreamProcessor {
     #[allow(dead_code, reason = "used by the CLI build of this module")]
     pub(crate) fn with_write_outputs(mut self, outputs: WriteOutputs) -> Self {
         self.write_outputs = Some(outputs);
+        self
+    }
+
+    #[allow(dead_code, reason = "used by CLI file previews")]
+    pub(crate) fn with_escape_preview_prints(mut self, enabled: bool) -> Self {
+        self.escape_preview_prints = enabled;
         self
     }
 
@@ -633,8 +642,9 @@ impl StreamProcessor {
                 on_change,
             );
         }
-        let temp_file = NamedTempFile::new_in(parent_dir)
-            .with_context(|| format!("Failed to create temp file in {}", parent_dir.display()))?;
+        let temp_file = NamedTempFile::new_in(parent_dir).with_context(|| {
+            format!("Failed to create temp file in {}", visible_path(parent_dir))
+        })?;
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(temp_file.as_file());
         let source_name = file_path.to_string_lossy();
@@ -1049,12 +1059,12 @@ impl StreamProcessor {
                     Command::List { width, .. } => {
                         self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
-                        self.record_print(&mut printed_lines, &listed);
+                        self.record_print(&mut printed_lines, &listed, true);
                     }
                     Command::PrintLineNumber { .. } => {
                         self.effects.metadata = true;
                         let line_number = self.current_line.to_string();
-                        self.record_print(&mut printed_lines, &line_number);
+                        self.record_print(&mut printed_lines, &line_number, false);
                     }
                     Command::PrintFilename { .. } => {
                         self.effects.metadata = true;
@@ -1064,7 +1074,7 @@ impl StreamProcessor {
                         } else {
                             source_name.to_owned()
                         };
-                        self.record_print(&mut printed_lines, &name);
+                        self.record_print(&mut printed_lines, &name, false);
                     }
                     Command::Hold { .. } => {
                         self.hold_space.clone_from(&processed_line);
@@ -1404,15 +1414,20 @@ impl StreamProcessor {
                 .emit(record.text, record.terminated)
                 .context("Failed to write explicitly selected line")?;
         }
-        self.record_print(printed_lines, record.text);
+        self.record_print(printed_lines, record.text, false);
         Ok(())
     }
 
-    fn record_print(&self, printed_lines: &mut Vec<String>, line: &str) {
+    fn record_print(&self, printed_lines: &mut Vec<String>, line: &str, is_listing: bool) {
         let display = display_text(line, self.sub_engine.byte_mode());
         if self.print_line_to_stdout {
             println!("{}", display);
         }
+        let display = if self.escape_preview_prints && !is_listing {
+            visible(&display).into_owned()
+        } else {
+            display
+        };
         printed_lines.push(display);
     }
 }

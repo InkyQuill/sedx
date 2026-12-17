@@ -2,6 +2,7 @@
 //!
 //! SedX stores configuration in ~/.sedx/config.toml
 
+use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -163,7 +164,7 @@ pub fn config_file_path() -> Result<PathBuf> {
     fs::create_dir_all(&config_dir).with_context(|| {
         format!(
             "Failed to create config directory: {}",
-            config_dir.display()
+            visible_path(&config_dir)
         )
     })?;
 
@@ -227,7 +228,7 @@ pub fn save_default_config() -> Result<()> {
     fs::write(&config_path, get_default_config_content()).with_context(|| {
         format!(
             "Failed to write default config file: {}",
-            config_path.display()
+            visible_path(&config_path)
         )
     })?;
 
@@ -266,7 +267,7 @@ pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
     let mut content = String::new();
     open_regular_file(&path)?.read_to_string(&mut content)?;
     toml::from_str(&content)
-        .with_context(|| format!("Cannot read configuration {}", path.display()))
+        .with_context(|| format!("Cannot read configuration {}", visible_path(&path)))
 }
 
 /// Ensure all config fields exist in the file
@@ -301,8 +302,12 @@ pub fn save_config(config: &Config) -> Result<()> {
 
     let config_str = toml::to_string_pretty(config).context("Failed to serialize config")?;
 
-    fs::write(&config_path, config_str)
-        .with_context(|| format!("Failed to write config file: {}", config_path.display()))?;
+    fs::write(&config_path, config_str).with_context(|| {
+        format!(
+            "Failed to write config file: {}",
+            visible_path(&config_path)
+        )
+    })?;
 
     Ok(())
 }
@@ -332,7 +337,10 @@ pub fn validate_config(config: &Config) -> Result<()> {
     if let Some(mode) = &config.compatibility.mode
         && !["pcre", "ere", "bre"].contains(&mode.as_str())
     {
-        anyhow::bail!("Invalid mode: {} (must be 'pcre', 'ere', or 'bre')", mode);
+        anyhow::bail!(
+            "Invalid mode: {} (must be 'pcre', 'ere', or 'bre')",
+            visible(mode)
+        );
     }
 
     // Validate processing settings
