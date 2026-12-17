@@ -625,7 +625,10 @@ fn execute_command(
         }
         if let Some(id) = &backup_id {
             let directory_arg = backup_dir.as_deref().map_or_else(String::new, |path| {
-                format!(" --backup-dir {}", terminal_text::shell_path_arg(path))
+                format!(
+                    " --backup-dir {}",
+                    terminal_text::shell_path_arg(Path::new(path))
+                )
             });
             eprintln!("Backup ID: {id}");
             eprintln!("Rollback with: sedx rollback {id}{directory_arg}");

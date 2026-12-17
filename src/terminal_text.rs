@@ -52,26 +52,36 @@ fn escape(text: &str, keep_newlines: bool) -> Cow<'_, str> {
     Cow::Owned(rendered)
 }
 
-/// Quote a path for a copyable recovery command while keeping controls visible.
-#[allow(dead_code, reason = "used by CLI recovery diagnostics")]
-pub(crate) fn shell_path_arg(path: &str) -> String {
+/// Quote a path for a copyable shell command while keeping controls visible.
+#[allow(dead_code, reason = "used by CLI diagnostics")]
+pub(crate) fn shell_path_arg(path: &Path) -> String {
     #[cfg(unix)]
     {
-        if !path.chars().any(char::is_control) {
+        use std::os::unix::ffi::OsStrExt;
+
+        if let Some(path) = path
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+        {
             return format!("'{}'", path.replace('\'', "'\\''"));
         }
-        // ANSI-C quoting decodes the original UTF-8 bytes in Bash and Zsh.
+        // ANSI-C quoting reconstructs the original path bytes in Bash and Zsh.
         let mut quoted = String::from("$'");
-        for ch in path.chars() {
-            match ch {
-                '\'' => quoted.push_str("\\'"),
-                '\\' => quoted.push_str("\\\\"),
-                ch if ch.is_control() => {
-                    for byte in ch.encode_utf8(&mut [0; 4]).as_bytes() {
-                        let _ = write!(quoted, "\\{byte:03o}");
+        for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                match ch {
+                    '\'' => quoted.push_str("\\'"),
+                    '\\' => quoted.push_str("\\\\"),
+                    ch if ch.is_control() => {
+                        for byte in ch.encode_utf8(&mut [0; 4]).as_bytes() {
+                            let _ = write!(quoted, "\\{byte:03o}");
+                        }
                     }
+                    ch => quoted.push(ch),
                 }
-                ch => quoted.push(ch),
+            }
+            for byte in chunk.invalid() {
+                let _ = write!(quoted, "\\{byte:03o}");
             }
         }
         quoted.push('\'');
@@ -79,12 +89,18 @@ pub(crate) fn shell_path_arg(path: &str) -> String {
     }
     #[cfg(windows)]
     {
-        if !path.chars().any(char::is_control) {
+        use std::os::windows::ffi::OsStrExt;
+
+        if let Some(path) = path
+            .to_str()
+            .filter(|path| !path.chars().any(char::is_control))
+        {
             return format!("'{}'", path.replace('\'', "''"));
         }
         // PowerShell reconstructs the original UTF-16 argument.
         let units = path
-            .encode_utf16()
+            .as_os_str()
+            .encode_wide()
             .map(|unit| unit.to_string())
             .collect::<Vec<_>>();
         format!("(-join [char[]]@({}))", units.join(","))
