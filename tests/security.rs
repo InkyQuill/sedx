@@ -1038,9 +1038,111 @@ fn trailing_separator_on_script_read_source_preserves_directory_and_link_rejecti
 }
 
 #[cfg(target_os = "linux")]
+fn run_with_open_file_limit(
+    program: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: The child hook only calls setrlimit and retrieves errno on failure.
+    unsafe {
+        program.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    program.output()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deep_paths_with_parent_steps_stay_within_the_open_file_limit() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let deep = "d/".repeat(80);
+    fs::create_dir_all(root.join(&deep))?;
+    let parent = root.join("d/".repeat(79));
+    let path = format!("{deep}../file");
+    let file = parent.join("file");
+    let input = root.join("input");
+    let command = |mode: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        command
+            .current_dir(root)
+            .env("LC_ALL", "C")
+            .env("SEDX_HOME", root.join("state"))
+            .env("TMPDIR", root)
+            .args(["-B", "--json", mode]);
+        command
+    };
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for options in [&[][..], &["--jobs", "2"], &["--dry-run"]] {
+            fs::write(&file, b"x\n")?;
+            let result =
+                run_with_open_file_limit(command(mode).args(options).args(["s/x/y/", &path]))?;
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            let report: Value = serde_json::from_slice(&result.stdout)?;
+            assert_eq!(report["files"].as_array().unwrap().len(), 1);
+            let expected = if options == ["--dry-run"] {
+                b"x\n"
+            } else {
+                b"y\n"
+            };
+            assert_eq!(fs::read(&file)?, expected);
+            assert_eq!(fs::read_dir(&parent)?.count(), 2);
+        }
+
+        // Return all the way to the start, then descend again.
+        let round_trip = format!("{deep}{}{path}", "../".repeat(80));
+        for operation in ["r", "R", "w"] {
+            if operation == "w" {
+                fs::remove_file(&file)?;
+            } else {
+                fs::write(&file, b"aux\n")?;
+            }
+            fs::write(&input, b"x\n")?;
+            let script = format!("{operation} {round_trip}");
+            let result = run_with_open_file_limit(command(mode).args([&script, "input"]))?;
+            assert!(
+                result.status.success() && result.stderr.is_empty(),
+                "{result:?}"
+            );
+            let (expected_input, expected_file): (&[u8], &[u8]) = if operation == "w" {
+                (b"x\n", b"x\n")
+            } else {
+                (b"x\naux\n", b"aux\n")
+            };
+            assert_eq!(fs::read(&input)?, expected_input);
+            assert_eq!(fs::read(&file)?, expected_file);
+        }
+
+        let link = parent.join("link");
+        symlink("d", &link)?;
+        let link_path = format!("{}link/../file", "d/".repeat(79));
+        let result = run_with_open_file_limit(command(mode).args(["s/x/y/", &link_path]))?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert_eq!(fs::read(&file)?, b"x\n");
+        fs::remove_file(link)?;
+        assert_eq!(fs::read_dir(&parent)?.count(), 2);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn batches_across_many_parents_stay_within_the_open_file_limit() -> anyhow::Result<()> {
-    use std::os::unix::process::CommandExt;
     use std::process::Command;
 
     let temp = TempDir::new()?;
@@ -1052,23 +1154,6 @@ fn batches_across_many_parents_stay_within_the_open_file_limit() -> anyhow::Resu
             Ok(parent.join("input"))
         })
         .collect::<std::io::Result<Vec<_>>>()?;
-    let run = |program: &mut Command| -> std::io::Result<_> {
-        // SAFETY: The child hook only calls setrlimit and retrieves errno on failure.
-        unsafe {
-            program.pre_exec(|| {
-                let limit = libc::rlimit {
-                    rlim_cur: 64,
-                    rlim_max: 64,
-                };
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-        program.output()
-    };
 
     for mode in ["--streaming", "--no-streaming"] {
         for parallel in [false, true] {
@@ -1089,7 +1174,7 @@ fn batches_across_many_parents_stay_within_the_open_file_limit() -> anyhow::Resu
                     command.args(["--no-backup", "--force"]);
                 }
                 command.arg("s/x/y/").args(&inputs);
-                let result = run(&mut command)?;
+                let result = run_with_open_file_limit(&mut command)?;
                 assert!(
                     result.status.success() && result.stderr.is_empty(),
                     "{command:?}: {result:?}"
@@ -1108,14 +1193,16 @@ fn batches_across_many_parents_stay_within_the_open_file_limit() -> anyhow::Resu
     let bad_store = root.join("bad-store");
     fs::write(&bad_store, b"regular file")?;
     for mode in ["--streaming", "--no-streaming"] {
-        let result = run(Command::new(env!("CARGO_BIN_EXE_sedx"))
-            .env("LC_ALL", "C")
-            .env("SEDX_HOME", root.join("state"))
-            .env("TMPDIR", root)
-            .args(["-B", "--json", mode, "--jobs", "2", "--backup-dir"])
-            .arg(&bad_store)
-            .arg("s/y/z/")
-            .args(&inputs))?;
+        let result = run_with_open_file_limit(
+            Command::new(env!("CARGO_BIN_EXE_sedx"))
+                .env("LC_ALL", "C")
+                .env("SEDX_HOME", root.join("state"))
+                .env("TMPDIR", root)
+                .args(["-B", "--json", mode, "--jobs", "2", "--backup-dir"])
+                .arg(&bad_store)
+                .arg("s/y/z/")
+                .args(&inputs),
+        )?;
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.contains("bad-store"), "{stderr}");

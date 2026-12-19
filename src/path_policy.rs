@@ -97,46 +97,51 @@ fn open_directory_with(
     } else {
         &current
     };
+    let mut directory = open_directory_anchor(anchor_path)?;
+    check(anchor_path, &directory, components.peek().is_some())?;
     let keep_ancestors = components
         .clone()
         .any(|component| component == Component::ParentDir);
-    let anchor = open_directory_anchor(anchor_path)?;
-    check(anchor_path, &anchor, components.peek().is_some())?;
-    let mut directories = vec![anchor];
+    let mut ancestors = Vec::new();
     while let Some(component) = components.next() {
         current.push(component);
         match component {
             Component::CurDir => continue,
-            Component::ParentDir if directories.len() > 1 => {
-                // Check traversal permission before returning to the held ancestor.
-                #[cfg(unix)]
-                open_child_directory(
-                    &directories[directories.len() - 1],
-                    OsStr::new("."),
-                    &current,
-                    false,
-                )?;
-                directories.pop();
-            }
             Component::ParentDir => {
-                directories[0] =
-                    open_child_directory(&directories[0], OsStr::new(".."), &current, false)?;
+                directory = match ancestors.pop() {
+                    #[cfg(unix)]
+                    Some(identity) => {
+                        // A moved child may now have a different parent.
+                        let parent =
+                            open_child_directory(&directory, OsStr::new(".."), &current, false)?;
+                        ensure!(
+                            FileIdentity::of(&parent)? == identity,
+                            "Directory changed while resolving: {}",
+                            visible_path(&current)
+                        );
+                        parent
+                    }
+                    // Windows handle-relative NT opens do not resolve ".." like openat.
+                    #[cfg(windows)]
+                    Some(parent) => parent,
+                    None => open_child_directory(&directory, OsStr::new(".."), &current, false)?,
+                };
             }
             Component::Normal(name) => {
-                let parent = &directories[directories.len() - 1];
-                let child = open_child_directory(parent, name, &current, create_missing)?;
+                let child = open_child_directory(&directory, name, &current, create_missing)?;
                 check(&current, &child, components.peek().is_some())?;
-                if !keep_ancestors {
-                    directories.clear();
+                if keep_ancestors {
+                    #[cfg(unix)]
+                    ancestors.push(FileIdentity::of(&directory)?);
+                    #[cfg(windows)]
+                    ancestors.push(directory);
                 }
-                directories.push(child);
+                directory = child;
             }
             _ => unreachable!("root components were consumed before walking"),
         }
     }
-    Ok(directories
-        .pop()
-        .expect("each walk holds at least its anchor"))
+    Ok(directory)
 }
 
 fn open_child_directory(parent: &File, name: &OsStr, path: &Path, create: bool) -> Result<File> {
@@ -1736,6 +1741,30 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn parent_step_rejects_reparented_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let child = root.join("original/child");
+        let replacement = root.join("replacement");
+        fs::create_dir_all(&child)?;
+        fs::create_dir(&replacement)?;
+        let result = open_directory_with(&child.join(".."), false, |path, _, _| {
+            if path == child {
+                fs::rename(&child, replacement.join("child"))?;
+            }
+            Ok(())
+        });
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Directory changed while resolving"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn bound_temporary_file_is_cleaned_up_after_its_parent_moves() -> Result<()> {

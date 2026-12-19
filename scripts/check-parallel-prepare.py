@@ -296,7 +296,7 @@ def check(target, jobs):
             put()
             code, err = interactive(
                 common, inputs, b"y\n",
-                before_reply=lambda: next(root.glob(".sedx-rewrite-*/*")).unlink(),
+                before_reply=lambda: next(root.rglob(".sedx-rewrite-*/*")).unlink(),
             )
             assert code == 1 and b"Cannot reopen prepared data" in err
             expect(BEFORE)
