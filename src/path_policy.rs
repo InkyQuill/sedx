@@ -538,7 +538,9 @@ pub(crate) fn resolve_operand(
     require_readable: bool,
 ) -> Result<Option<(PathBuf, OperandBinding, Metadata)>> {
     let open = || -> Result<_> {
-        let directory = open_output_parent(path)?;
+        // Check a directory-shaped input before classifying it as invalid:
+        // a missing component must follow the missing-input path below.
+        let directory = open_file_parent(path, true)?;
         let access = if require_readable {
             Access::Read
         } else {

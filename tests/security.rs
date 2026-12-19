@@ -924,6 +924,93 @@ fn missing_script_read_sources_are_empty_with_or_without_a_trailing_separator() 
     }
 }
 
+#[test]
+fn missing_input_operands_preserve_batch_behavior_with_trailing_separators() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    let input = root.join("input");
+    let other = root.join("other");
+    for mode in ["--streaming", "--no-streaming"] {
+        for missing in [
+            "missing",
+            "missing/",
+            "dir/missing",
+            "dir/missing/",
+            "absent/missing",
+            "absent/missing/",
+        ] {
+            for operands in [
+                [missing, "input", "other"],
+                ["input", missing, "other"],
+                ["input", "other", missing],
+            ] {
+                for flags in [&[][..], &["--dry-run"][..], &["--jobs", "2"][..]] {
+                    fs::write(&input, b"x\n").unwrap();
+                    fs::write(&other, b"x\n").unwrap();
+                    let parallel = flags.contains(&"--jobs");
+                    let output = sedx_isolated(&root)
+                        .current_dir(&root)
+                        .env("LC_ALL", "C")
+                        .args(["-B", "--json", mode])
+                        .args(flags)
+                        // GNU sed -i returns 2 and edits the remaining files.
+                        .arg("s/x/y/")
+                        .args(operands)
+                        .assert()
+                        .code(if parallel { 1 } else { 2 })
+                        .stderr(predicate::str::contains(format!(
+                            "File not found: '{missing}'"
+                        )));
+                    let json: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+                    let paths: Vec<_> = json["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|report| report["path"].as_str().unwrap())
+                        .collect();
+                    if parallel {
+                        assert!(paths.is_empty());
+                    } else {
+                        assert_eq!(paths, [input.to_str().unwrap(), other.to_str().unwrap()]);
+                    }
+                    let expected = if flags.is_empty() { b"y\n" } else { b"x\n" };
+                    assert_eq!(fs::read(&input).unwrap(), expected);
+                    assert_eq!(fs::read(&other).unwrap(), expected);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_separator_on_input_operand_rejects_directories_and_links() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("absent", root.join("dangling")).unwrap();
+    let input = write_file(&root, "input", "x\n");
+    for mode in ["--streaming", "--no-streaming"] {
+        for (operand, diagnostic) in [
+            ("dir/", "Is a directory"),
+            ("link/", "Expected a directory without symlinks"),
+            ("dangling/", "Expected a directory without symlinks"),
+        ] {
+            sedx_isolated(&root)
+                .current_dir(&root)
+                .env("LC_ALL", "C")
+                .args(["-B", "--json", mode, "s/x/y/", operand, "input"])
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic));
+            assert_eq!(fs::read(&input).unwrap(), b"x\n");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn trailing_separator_on_script_read_source_preserves_directory_and_link_rejection() {
