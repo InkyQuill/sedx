@@ -231,7 +231,7 @@ The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and b
 
 ## Configuration
 
-`sedx config` opens `~/.sedx/config.toml` in an editor. `sedx config --show` displays the effective configuration and `sedx config --log-path` prints the log path.
+`sedx config` opens a temporary copy of `~/.sedx/config.toml` in an editor, using a commented template if the file is absent. It saves the text atomically after the editor exits successfully and the TOML and settings pass validation. If the editor or validation fails, SedX discards the temporary copy and preserves the original file. `sedx config --show` displays the effective configuration and `sedx config --log-path` prints the log path.
 
 | TOML field | Default | Purpose |
 | --- | --- | --- |

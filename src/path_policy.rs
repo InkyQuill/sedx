@@ -48,6 +48,7 @@ pub(crate) fn validate_directory(path: &Path) -> Result<()> {
     walk_directory(path, false)
 }
 
+#[cfg(not(unix))]
 pub(crate) fn create_directory(path: &Path) -> Result<()> {
     reject_parent_traversal(path)?;
     walk_directory(path, true)
