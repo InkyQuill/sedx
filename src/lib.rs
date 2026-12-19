@@ -14,6 +14,7 @@ pub mod disk_space;
 pub mod ere_converter;
 pub mod file_processor;
 pub mod logger;
+mod metadata_limits;
 pub mod parser;
 mod path_policy;
 pub mod regex_error;

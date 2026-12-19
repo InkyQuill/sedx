@@ -10,6 +10,7 @@ mod ere_converter;
 mod error_helpers;
 mod file_processor;
 mod logger;
+mod metadata_limits;
 mod parallel_prepare;
 mod parser;
 mod path_policy;
@@ -990,13 +991,21 @@ fn rollback(bm: &BackupManager, id: Option<String>, allow_legacy: bool) -> Resul
 }
 
 fn show_history(bm: &BackupManager) -> Result<()> {
-    let backups = bm.list_backups()?;
+    let (backups, limit_error) = bm.backup_listing()?;
     println!("{}", diff_formatter::DiffFormatter::format_history(backups));
-    Ok(())
+    report_incomplete_backups(limit_error)
+}
+
+fn report_incomplete_backups(limit_error: Option<anyhow::Error>) -> Result<()> {
+    match limit_error {
+        Some(error) => Err(error).context("Backup output is incomplete"),
+        None => Ok(()),
+    }
 }
 
 fn show_status(bm: &BackupManager) -> Result<()> {
-    let (backups, count, bytes, policy) = bm.store_status()?;
+    let (inventory, policy) = bm.status_inventory()?;
+    let (backups, count, bytes, limit_error) = inventory.summarize();
     println!("Backup directory: {}", visible_path(bm.backups_dir()));
     println!("Total backups: {count}");
     println!("Snapshot size: {bytes} bytes");
@@ -1007,18 +1016,24 @@ fn show_status(bm: &BackupManager) -> Result<()> {
         policy.keep_operations
     );
     if let Some(last) = backups.last() {
+        let label = if limit_error.is_some() {
+            "Last readable backup"
+        } else {
+            "Last backup"
+        };
         println!(
-            "Last backup: {} ({})",
+            "{label}: {} ({})",
             visible(&last.id),
             last.timestamp.strftime("%Y-%m-%d %H:%M:%S%.f UTC")
         );
     }
-    backup_schedule::run(bm.backups_dir(), cli::ScheduleAction::Status)?;
-    Ok(())
+    let schedule_status = backup_schedule::run(bm.backups_dir(), cli::ScheduleAction::Status);
+    report_incomplete_backups(limit_error)?;
+    schedule_status
 }
 
 fn backup_list(bm: &BackupManager, verbose: bool) -> Result<()> {
-    let backups = bm.list_backups()?;
+    let (backups, limit_error) = bm.backup_listing()?;
     for b in backups {
         if verbose {
             println!("{}", visible(&format!("{b:?}")));
@@ -1026,7 +1041,7 @@ fn backup_list(bm: &BackupManager, verbose: bool) -> Result<()> {
             println!("{}", b.id);
         }
     }
-    Ok(())
+    report_incomplete_backups(limit_error)
 }
 
 fn resolve_backup<'a>(backups: &'a [BackupMetadata], id: &str) -> Result<&'a BackupMetadata> {
@@ -1070,6 +1085,10 @@ fn backup_resolution_is_independent_of_inventory_order() {
 }
 
 fn backup_show(bm: &BackupManager, id: &str) -> Result<()> {
+    if let Some(backup) = bm.metadata_by_id(id)? {
+        println!("{}", visible(&format!("{backup:?}")));
+        return Ok(());
+    }
     let backups = bm.list_backups()?;
     let backup = resolve_backup(&backups, id)?;
     println!("{}", visible(&format!("{backup:?}")));
@@ -1124,7 +1143,7 @@ fn config_log_path() -> Result<()> {
 
 fn config_show() -> Result<()> {
     let path = config_file_path()?;
-    let content = fs::read_to_string(path)?;
+    let content = config::read_config_text(&path)?;
     println!("{}", content);
     Ok(())
 }
