@@ -132,3 +132,18 @@ preview, application, duplicate paths, unchanged inputs and byte-for-byte
 rollback under that limit on 40 and 1,000 inputs across 40 parent directories.
 It also compares group inheritance with GNU sed using two setgid directories
 with distinct groups, in both operand orders, with and without a backup.
+
+## Configuration and recovery records
+
+The configuration limit is 1 MiB. A snapshot manifest and a ready-to-apply
+restore journal each allow 64 MiB and 32,768 entries. The initial restore
+journal allows 64 KiB. These limits are inclusive and apply to encoded bytes,
+including whitespace and escaping. Configuration values use the TOML schema
+within the byte limit. The limits apply to each record independently of
+payload sizes, store retention, and the total size of the history.
+
+SedX validates new snapshot metadata and bounds the future restore journal
+before publishing the snapshot or applying the edit. Before replacing any
+file on restore, it writes a journal within the same limits used for recovery.
+A batch with unusually large metadata may need to be split even when its
+payloads fit the backup policy.
