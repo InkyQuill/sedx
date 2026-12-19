@@ -80,6 +80,27 @@ pub(crate) fn open_private_output(path: &Path) -> Result<File> {
     open_checked(path, private_file_options().create(true))
 }
 
+pub(crate) fn open_private_append(path: &Path) -> Result<File> {
+    validate_file(path)?;
+    let file = open_checked(path, private_file_options().append(true).create(true))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            file.metadata()?.nlink() == 1,
+            "Expected a log without hard links: {}",
+            visible_path(path)
+        );
+    }
+    #[cfg(windows)]
+    ensure!(
+        file_handle_info(&file)?.nNumberOfLinks == 1,
+        "Expected a log without hard links: {}",
+        visible_path(path)
+    );
+    Ok(file)
+}
+
 fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -724,18 +745,26 @@ impl FileIdentity {
 
     #[cfg(windows)]
     pub(crate) fn of(file: &File) -> Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The borrowed handle and the writable information buffer are valid for the call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error()).context("Cannot identify file");
-        }
+        let info = file_handle_info(file)?;
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         Ok(Self(u64::from(info.dwVolumeSerialNumber), index))
     }
+}
+
+#[cfg(windows)]
+fn file_handle_info(
+    file: &File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The borrowed handle and the writable information buffer are valid for the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("Cannot identify file");
+    }
+    Ok(info)
 }
 
 fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File> {

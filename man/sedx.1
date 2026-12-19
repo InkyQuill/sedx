@@ -189,6 +189,12 @@ Open configuration file in text editor (\fI~/.sedx/config.toml\fP).
 .TP
 \fBsedx config --show\fR
 Show current configuration without editing.
+.TP
+\fBsedx config --log-path\fR
+Show the selected debug log path without creating or changing any files.
+On Unix, SedX prefers a writable, safe \fI/var/log/sedx.log\fR.
+The fallback is \fI$SEDX_HOME/.sedx/sedx.log\fR, or \fI~/.sedx/sedx.log\fR
+when \fBSEDX_HOME\fR is unset or empty.
 .SH EXPRESSIONS
 SedX supports most GNU sed expressions. All commands must use sed syntax (e.g., \fBs/old/new/\fP, not \fBold new\fR).
 .SS Substitution

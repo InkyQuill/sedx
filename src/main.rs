@@ -1118,7 +1118,7 @@ fn backup_prune(
 }
 
 fn config_log_path() -> Result<()> {
-    println!("{}", logger::get_current_log_path().display());
+    println!("{}", logger::get_current_log_path()?.display());
     Ok(())
 }
 

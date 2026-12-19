@@ -268,13 +268,13 @@ CONFIGURATION OPTIONS:
 EXAMPLES:
   sedx config                     Edit configuration
   sedx config --show              Show current configuration
-  sedx config --log-path          Show log file location")]
+  sedx config --log-path          Show log file location without creating it")]
     Config {
         /// Show current configuration without editing
         #[arg(long = "show")]
         show: bool,
 
-        /// Show log file path
+        /// Show log file path without creating it
         #[arg(long = "log-path")]
         log_path: bool,
     },

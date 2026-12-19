@@ -1,146 +1,299 @@
-//! Debug logging support for SedX
-//!
-//! When debug mode is enabled via config, operations are logged to a file.
-//! Logs are written to /var/log/sedx.log if writable, otherwise ~/.sedx/sedx.log
+//! Debug logging support for SedX.
 
+use crate::backup_manager::sedx_home;
+use crate::path_policy;
 use crate::terminal_text::visible_path;
 use anyhow::{Context, Result};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*, registry};
 
-/// Initialize the debug logging system
-///
-/// If debug_enabled is true, sets up file logging.
-/// Returns the path to the log file, or None if logging is not enabled.
+const LOG_NAME: &str = "sedx.log";
+
+/// Set up file logging when enabled, returning the path of the opened log.
 pub fn init_debug_logging(debug_enabled: bool) -> Result<Option<PathBuf>> {
-    if !debug_enabled {
+    let Some((log_path, log_file)) = open_debug_log(debug_enabled, get_current_log_path) else {
         return Ok(None);
+    };
+    tracing::subscriber::set_global_default(log_subscriber(log_file))
+        .context("Failed to set tracing subscriber")?;
+    Ok(Some(log_path))
+}
+
+fn log_subscriber(log_file: File) -> impl tracing::Subscriber {
+    registry()
+        .with(
+            fmt::layer()
+                .with_writer(log_file)
+                .with_ansi(false)
+                .with_target(false)
+                .with_thread_ids(false)
+                .with_file(false)
+                .with_line_number(false),
+        )
+        .with(EnvFilter::new("sedx=info"))
+}
+
+fn open_debug_log(
+    enabled: bool,
+    select_path: impl FnOnce() -> Result<PathBuf>,
+) -> Option<(PathBuf, File)> {
+    if !enabled {
+        return None;
     }
-
-    // Try /var/log/sedx.log first, fall back to ~/.sedx/sedx.log
-    let log_path = get_log_path()?;
-
-    // Ensure parent directory exists
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)
+    let result = select_path().and_then(|path| {
+        let disk_path = path_policy::resolve_system_directory_alias(&path);
+        let parent = disk_path.parent().context("Log file must have a parent")?;
+        path_policy::create_directory(parent)
             .with_context(|| format!("Failed to create log directory: {}", visible_path(parent)))?;
-    }
-
-    // Create the log file or append to existing
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("Failed to open log file: {}", visible_path(&log_path)));
-
-    // If we can't open the log file, gracefully fall back to no logging
-    match file {
-        Ok(log_file) => {
-            // Set up tracing subscriber with file output
-            let subscriber = registry()
-                .with(
-                    fmt::layer()
-                        .with_writer(log_file)
-                        .with_ansi(false)
-                        .with_target(false)
-                        .with_thread_ids(false)
-                        .with_file(false)
-                        .with_line_number(false),
-                )
-                .with(EnvFilter::new("sedx=info"));
-
-            tracing::subscriber::set_global_default(subscriber)
-                .map_err(|e| anyhow::anyhow!("Failed to set tracing subscriber: {}", e))?;
-
-            Ok(Some(log_path))
-        }
-        Err(e) => {
-            // Silently fall back to no logging if we can't create the log file
-            // This prevents breaking normal operation if logging fails
-            eprintln!("Warning: Could not create log file: {}", e);
-            Ok(None)
+        let file = path_policy::open_private_append(&disk_path)
+            .with_context(|| format!("Failed to open log file: {}", visible_path(&path)))?;
+        Ok((path, file))
+    });
+    match result {
+        Ok(log) => Some(log),
+        Err(error) => {
+            eprintln!("Warning: Could not create log file: {error:#}");
+            None
         }
     }
 }
 
-/// Get the log file path
-///
-/// Tries /var/log/sedx.log first, falls back to ~/.sedx/sedx.log
-fn get_log_path() -> Result<PathBuf> {
-    let var_log_path = PathBuf::from("/var/log/sedx.log");
-
-    // Try to check if /var/log is writable
-    if can_write_to_var_log() {
-        return Ok(var_log_path);
-    }
-
-    // Fall back to home directory
-    let home_dir =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
-    let sedx_dir = home_dir.join(".sedx");
-    Ok(sedx_dir.join("sedx.log"))
+/// Select the log path without creating directories or opening a log for write.
+pub fn get_current_log_path() -> Result<PathBuf> {
+    select_log_path(
+        #[cfg(unix)]
+        Path::new("/var/log"),
+        sedx_home,
+    )
 }
 
-/// Check if /var/log is writable
-fn can_write_to_var_log() -> bool {
-    // Try to create a test file in /var/log
-    let test_file = "/var/log/.sedx_test_write";
-    match fs::write(test_file, b"") {
-        Ok(_) => {
-            // Clean up test file
-            let _ = fs::remove_file(test_file);
-            true
-        }
-        Err(_) => false,
+fn select_log_path(
+    #[cfg(unix)] system_dir: &Path,
+    home: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(path) = system_log_path(system_dir) {
+        return Ok(path);
     }
+    Ok(home()?.join(".sedx").join(LOG_NAME))
 }
 
-/// Get the current log file path without initializing logging
-///
-/// This is used for the `sedx config --log-path` command
-pub fn get_current_log_path() -> PathBuf {
-    if can_write_to_var_log() {
-        PathBuf::from("/var/log/sedx.log")
-    } else {
-        dirs::home_dir()
-            .map(|h| h.join(".sedx/sedx.log"))
-            .unwrap_or_else(|| PathBuf::from("~/.sedx/sedx.log"))
+#[cfg(unix)]
+fn system_log_path(directory: &Path) -> Option<PathBuf> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let disk_dir = path_policy::resolve_system_directory_alias(directory);
+    let disk_log = disk_dir.join(LOG_NAME);
+    let existing_log = path_policy::validate_file(&disk_log).ok()?;
+    // Respect an explicitly non-writable directory even in a privileged process.
+    if fs::metadata(&disk_dir).ok()?.mode() & 0o222 == 0
+        || !has_access(&disk_dir, libc::W_OK | libc::X_OK)
+    {
+        return None;
     }
+    if let Some(metadata) = existing_log
+        && (metadata.nlink() != 1
+            || metadata.mode() & 0o222 == 0
+            || !has_access(&disk_log, libc::W_OK))
+    {
+        return None;
+    }
+    Some(directory.join(LOG_NAME))
+}
+
+#[cfg(unix)]
+fn has_access(path: &Path, mode: libc::c_int) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // The path is NUL-terminated and lives through the call. Use the same
+    // credentials as open(), including when effective and real IDs differ.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
 
-    #[test]
-    fn test_get_current_log_path() {
-        let path = get_current_log_path();
-        // Should return either /var/log/sedx.log or ~/.sedx/sedx.log
-        #[allow(clippy::cmp_owned)]
-        let is_var_log = path == PathBuf::from("/var/log/sedx.log");
-        assert!(
-            is_var_log || path.ends_with(".sedx/sedx.log"),
-            "Log path should be either /var/log/sedx.log or in .sedx directory, got: {}",
-            path.display()
-        );
+    struct LogDirs {
+        _root: TempDir,
+        #[cfg(unix)]
+        system: PathBuf,
+        home: PathBuf,
     }
 
+    impl LogDirs {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            let system = {
+                let directory = root.path().join("system");
+                fs::create_dir(&directory).unwrap();
+                directory
+            };
+            let home = root.path().join("isolated-home");
+            Self {
+                _root: root,
+                #[cfg(unix)]
+                system,
+                home,
+            }
+        }
+
+        fn query(&self) -> Result<PathBuf> {
+            select_log_path(
+                #[cfg(unix)]
+                &self.system,
+                || Ok(self.home.clone()),
+            )
+        }
+    }
+
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn test_init_debug_logging_disabled() {
-        let result = init_debug_logging(false);
-        assert!(result.is_ok());
+    fn query_preserves_probe_name_and_bytes_with_system_priority() {
+        let dirs = LogDirs::new();
+        let sentinel = dirs.system.join(".sedx_test_write");
+        fs::write(&sentinel, b"sentinel\0\xff").unwrap();
+        for _ in 0..2 {
+            assert_eq!(dirs.query().unwrap(), dirs.system.join(LOG_NAME));
+        }
+        assert_eq!(names(&dirs.system), [".sedx_test_write"]);
+        assert_eq!(fs::read(sentinel).unwrap(), b"sentinel\0\xff");
+        assert!(!dirs.home.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_preserves_probe_symlink_and_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dirs = LogDirs::new();
+        let victim = dirs._root.path().join("victim");
+        let probe = dirs.system.join(".sedx_test_write");
+        fs::write(&victim, b"preserve me").unwrap();
+        symlink(&victim, &probe).unwrap();
+        assert_eq!(dirs.query().unwrap(), dirs.system.join(LOG_NAME));
+        assert_eq!(names(&dirs.system), [".sedx_test_write"]);
+        assert_eq!(fs::read_link(probe).unwrap(), victim);
+        assert_eq!(fs::read(victim).unwrap(), b"preserve me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_writable_system_directory_selects_and_opens_isolated_home_log() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dirs = LogDirs::new();
+        fs::set_permissions(&dirs.system, fs::Permissions::from_mode(0o555)).unwrap();
+        let expected = dirs.home.join(".sedx").join(LOG_NAME);
+        assert_eq!(dirs.query().unwrap(), expected);
+        assert!(!dirs.home.exists());
+        let (opened_path, _) = open_debug_log(true, || dirs.query()).unwrap();
+        assert_eq!(opened_path, expected);
+        assert!(expected.is_file());
         assert_eq!(
-            result.unwrap(),
-            None,
-            "Should return None when debug is disabled"
+            expected.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
         );
+        assert!(names(&dirs.system).is_empty());
     }
 
     #[test]
-    fn test_can_write_to_var_log() {
-        // This test just verifies the function runs without panic
-        // The actual result depends on the system running the tests
-        let _can_write = can_write_to_var_log();
+    fn disabled_logging_does_not_resolve_or_create_a_log() {
+        assert!(open_debug_log(false, || panic!("resolved log with debug disabled")).is_none());
+    }
+
+    #[test]
+    fn enabled_logging_creates_then_appends_to_the_reported_log() {
+        let dirs = LogDirs::new();
+        let reported = dirs.query().unwrap();
+        assert!(!reported.exists());
+        for message in ["first log message", "second log message"] {
+            let (opened_path, file) = open_debug_log(true, || dirs.query()).unwrap();
+            assert_eq!(opened_path, reported);
+            let before = fs::read(&reported).unwrap();
+            tracing::subscriber::with_default(log_subscriber(file), || {
+                tracing::info!(target: "sedx", "{message}");
+            });
+            let after = fs::read(&reported).unwrap();
+            assert!(after.starts_with(&before));
+            assert!(String::from_utf8_lossy(&after[before.len()..]).contains(message));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_log_names_are_skipped_or_refused_without_touching_targets() {
+        use std::ffi::CString;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let dirs = LogDirs::new();
+        let existing = dirs._root.path().join("victim");
+        let missing = dirs._root.path().join("absent");
+        fs::write(&existing, b"keep original bytes").unwrap();
+        let system_log = dirs.system.join(LOG_NAME);
+        let home_log = dirs.home.join(".sedx").join(LOG_NAME);
+        fs::create_dir_all(home_log.parent().unwrap()).unwrap();
+
+        for target in [&existing, &missing] {
+            symlink(target, &system_log).unwrap();
+            symlink(target, &home_log).unwrap();
+            assert_eq!(dirs.query().unwrap(), home_log);
+            assert!(open_debug_log(true, || dirs.query()).is_none());
+            assert_eq!(fs::read_link(&system_log).unwrap(), *target);
+            assert_eq!(fs::read_link(&home_log).unwrap(), *target);
+            assert_eq!(fs::read(&existing).unwrap(), b"keep original bytes");
+            assert!(!missing.exists());
+            fs::remove_file(&system_log).unwrap();
+            fs::remove_file(&home_log).unwrap();
+        }
+
+        fs::hard_link(&existing, &system_log).unwrap();
+        fs::hard_link(&existing, &home_log).unwrap();
+        assert_eq!(dirs.query().unwrap(), home_log);
+        assert!(open_debug_log(true, || dirs.query()).is_none());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep original bytes");
+        assert_eq!(names(&dirs.system), [LOG_NAME]);
+        assert_eq!(names(home_log.parent().unwrap()), [LOG_NAME]);
+        fs::remove_file(&system_log).unwrap();
+        fs::remove_file(&home_log).unwrap();
+
+        for path in [&system_log, &home_log] {
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // The test owns the directory and passes a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        assert_eq!(dirs.query().unwrap(), home_log);
+        assert!(open_debug_log(true, || dirs.query()).is_none());
+        assert_eq!(names(&dirs.system), [LOG_NAME]);
+        assert_eq!(names(home_log.parent().unwrap()), [LOG_NAME]);
+    }
+
+    #[test]
+    fn a_path_that_becomes_unusable_is_refused_without_creating_another_log() {
+        let dirs = LogDirs::new();
+        let selected = dirs.query().unwrap();
+        let parent = selected.parent().unwrap();
+        fs::create_dir_all(&selected).unwrap();
+        assert!(open_debug_log(true, || Ok(selected.clone())).is_none());
+        assert!(selected.is_dir());
+        assert_eq!(names(parent), [LOG_NAME]);
     }
 }

@@ -231,7 +231,7 @@ max_memory_mb = 100
 streaming = true
 
 # Enable debug logging (default: false)
-# When true, operations are logged to /var/log/sedx.log (or ~/.sedx/sedx.log)
+# When true, operations are logged to the path shown by sedx config --log-path
 # Logs include: expression, status, files processed, errors, and execution time
 debug = false
 "#
