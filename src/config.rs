@@ -278,7 +278,14 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
         &std::path::absolute(state_dir)?.join(".sedx"),
     );
     #[cfg(unix)]
-    if !crate::path_policy::trusted_store_path(&directory, false)? {
+    let recovery_hint = || {
+        format!(
+            "Cannot use SedX configuration at {}. To recover verified backups, set SEDX_HOME to a new directory you own with no group or other write access and pass --backup-dir with the protected recovery store.",
+            directory.display()
+        )
+    };
+    #[cfg(unix)]
+    if !crate::path_policy::trusted_store_path(&directory, false).with_context(recovery_hint)? {
         return Ok(Config::default());
     }
 
@@ -286,7 +293,8 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
     match crate::path_policy::validate_file(&path) {
         Ok(Some(metadata)) => {
             #[cfg(unix)]
-            crate::path_policy::validate_config_access(&path, &metadata)?;
+            crate::path_policy::validate_config_access(&path, &metadata)
+                .with_context(recovery_hint)?;
             #[cfg(not(unix))]
             let _ = metadata;
             read_config_file(&path)
@@ -299,6 +307,9 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
         {
             Ok(Config::default())
         }
+        #[cfg(unix)]
+        Err(error) => Err(error).with_context(recovery_hint),
+        #[cfg(not(unix))]
         Err(error) => Err(error),
     }
 }

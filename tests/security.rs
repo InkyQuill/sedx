@@ -564,6 +564,107 @@ fn unsafe_store_modes_leave_inputs_archives_and_service_files_untouched() {
 }
 
 #[cfg(unix)]
+#[test]
+fn recovers_verified_copies_with_a_fresh_home_after_config_trust_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (unsafe_member, mode) in [(".sedx", 0o777), (".sedx/config.toml", 0o666)] {
+        for legacy in [false, true] {
+            let backup = Backup::new();
+            let recovery_home = TempDir::new_in(&backup.root).unwrap();
+            let recovery_store = TempDir::new_in(&backup.root).unwrap();
+            let copy = recovery_store.path().join(&backup.id);
+            fs::create_dir(&copy).unwrap();
+            let inputs = if legacy {
+                [
+                    write_file(&backup.root, "alpha.txt", "one bar\n"),
+                    write_file(&backup.root, "beta.txt", "two bar\n"),
+                ]
+            } else {
+                [backup.first.clone(), backup.second.clone()]
+            };
+            let expected: [&[u8]; 2] = if legacy {
+                let mut metadata: Value =
+                    serde_json::from_str(include_str!("fixtures/backup-pre-port/operation.json"))
+                        .unwrap();
+                metadata["id"] = Value::from(backup.id.as_str());
+                for (i, (name, gzip)) in [
+                    (
+                        "alpha.txt.gz",
+                        include_bytes!("fixtures/backup-pre-port/alpha.txt.gz").as_slice(),
+                    ),
+                    (
+                        "beta.txt.gz",
+                        include_bytes!("fixtures/backup-pre-port/beta.txt.gz").as_slice(),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    fs::write(copy.join(name), gzip).unwrap();
+                    metadata["files"][i]["original_path"] =
+                        serde_json::to_value(&inputs[i]).unwrap();
+                    metadata["files"][i]["backup_path"] = Value::from(name);
+                }
+                fs::write(
+                    copy.join("operation.json"),
+                    serde_json::to_vec(&metadata).unwrap(),
+                )
+                .unwrap();
+                [b"one foo\r\n", b"two foo"]
+            } else {
+                for source in [
+                    backup.dir.join("operation.json"),
+                    backup.payload(0),
+                    backup.payload(1),
+                ] {
+                    let destination = copy.join(source.strip_prefix(&backup.dir).unwrap());
+                    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+                    fs::copy(source, destination).unwrap();
+                }
+                [b"one foo\n", b"two foo\n"]
+            };
+
+            let unsafe_path = backup.root.join(unsafe_member);
+            fs::set_permissions(&unsafe_path, fs::Permissions::from_mode(mode)).unwrap();
+            let old_state = backup_store_state(&backup.root.join(".sedx"));
+            let recovery_state = backup_store_state(recovery_store.path());
+            let show = ["backup", "show", &backup.id];
+            let mut restore = vec!["backup", "restore", &backup.id];
+            if legacy {
+                restore.push("--allow-legacy");
+            }
+            let store = ["--backup-dir", recovery_store.path().to_str().unwrap()];
+            for args in [&["status"][..], &show, &restore] {
+                sedx_isolated(&backup.root)
+                    .args(store)
+                    .args(args)
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains("Cannot use SedX configuration at"))
+                    .stderr(predicate::str::contains(unsafe_path.to_str().unwrap()))
+                    .stderr(predicate::str::contains("set SEDX_HOME"));
+                assert_eq!(backup_store_state(&backup.root.join(".sedx")), old_state);
+                assert_eq!(backup_store_state(recovery_store.path()), recovery_state);
+                assert_eq!(fs::read(&inputs[0]).unwrap(), b"one bar\n");
+                assert_eq!(fs::read(&inputs[1]).unwrap(), b"two bar\n");
+            }
+            for args in [&["status"][..], &show, &restore] {
+                sedx_isolated(recovery_home.path())
+                    .args(store)
+                    .args(args)
+                    .assert()
+                    .success();
+            }
+            assert_eq!(fs::read(&inputs[0]).unwrap(), expected[0]);
+            assert_eq!(fs::read(&inputs[1]).unwrap(), expected[1]);
+            assert_eq!(backup_store_state(&backup.root.join(".sedx")), old_state);
+            assert!(!copy.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
 fn backup_store_state(store: &std::path::Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
     use std::os::unix::fs::PermissionsExt;
 

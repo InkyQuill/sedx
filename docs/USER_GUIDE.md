@@ -46,7 +46,28 @@ Use the full ID with `sedx backup restore ID` or `sedx rollback ID`. Use `sedx r
 
 An older gzip or raw backup without a destination binding requires `sedx backup restore ID --allow-legacy` or `sedx rollback ID --allow-legacy`. Inspect the destinations with `sedx backup show ID` and verify the archive's provenance before using the flag. Use the same full ID and flag to finish an interrupted legacy restore.
 
-On Unix, keep the store and its contents owned by your account and prevent group or other write access. Keep the parent path protected from replacement. A private directory created with `mkdir -m 700 RECOVERY_DIR` under your home is a suitable recovery store. If SedX reports an untrusted store, verify your copies against a known source and move only the verified complete operation directories to the new store. Changing permissions on the old directory cannot establish the provenance of its existing archives. If legacy metadata records an absolute payload path under the original store, inspect and adjust that payload reference to the filename inside the copied operation directory before using the legacy flag. Then use `--backup-dir RECOVERY_DIR` with `backup show ID` and the explicit restore command. Retain the original copies until you have verified the restored files.
+On Unix, keep the store and its contents owned by your account and prevent group or other write access. Keep the parent path protected from replacement. If SedX reports an untrusted store, verify your copies against a known source and copy only verified complete operation directories into a new private store. Changing permissions on the old directory cannot establish the provenance of its existing archives. Retain the original copies until you have verified the restored files.
+
+SedX also checks its configuration when you pass `--backup-dir`. If the configuration directory or its `config.toml` is untrusted, use a fresh private state directory as well. Choose two unused paths under a protected parent you own, for example:
+
+```bash
+RECOVERY_HOME="$HOME/sedx-recovery-state"
+RECOVERY_DIR="$HOME/sedx-recovery-backups"
+mkdir -m 700 "$RECOVERY_HOME" "$RECOVERY_DIR"
+```
+
+After copying the verified operation directories into `RECOVERY_DIR`, set `ID` to the full operation ID. Inspect the destinations and then restore:
+
+```bash
+SEDX_HOME="$RECOVERY_HOME" sedx --backup-dir "$RECOVERY_DIR" backup show "$ID"
+SEDX_HOME="$RECOVERY_HOME" sedx --backup-dir "$RECOVERY_DIR" backup restore "$ID"
+```
+
+For an older archive without a destination binding, inspect any absolute payload reference to the original store and adjust it in the copied metadata to the filename inside the copied operation directory. After checking the destinations with the same `backup show` command, run:
+
+```bash
+SEDX_HOME="$RECOVERY_HOME" sedx --backup-dir "$RECOVERY_DIR" backup restore "$ID" --allow-legacy
+```
 
 Backed-up edits and destructive backup commands require a platform with store trust checks. The current checks cover Unix. Platforms without implemented ownership and effective write-access checks report an error.
 
