@@ -99,6 +99,25 @@ fn valid_configs_keep_exact_bytes_permissions_and_inode_on_noop() {
 }
 
 #[test]
+fn edited_draft_enforces_inclusive_config_size_limit() {
+    let fixture = Fixture::new(Some(VALID));
+    let replacement = fixture.home.path().join("replacement.toml");
+    let editor = r#"cp "${SEDX_HOME}/replacement.toml" "$1""#;
+    let limit = 1024 * 1024;
+    let mut contents = b"[backup]\nkeep_days = 7\n".to_vec();
+    contents.resize(limit + 1, b' ');
+    fs::write(&replacement, &contents).unwrap();
+    fixture.assert_failed(fixture.edit(editor), "1048576 bytes");
+    assert_eq!(fs::read(&fixture.config).unwrap(), VALID);
+
+    contents.truncate(limit);
+    fs::write(&replacement, &contents).unwrap();
+    assert_success(fixture.edit(editor));
+    assert_eq!(fs::read(&fixture.config).unwrap(), contents);
+    fixture.assert_clean();
+}
+
+#[test]
 fn malformed_config_survives_noop_and_can_be_repaired() {
     let fixture = Fixture::new(Some(b"broken = ["));
     fixture.assert_failed(fixture.run("true"), "TOML parse error");

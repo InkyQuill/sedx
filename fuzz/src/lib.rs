@@ -93,7 +93,7 @@ fn execution_allowed(commands: &[Command]) -> bool {
             }
             match command {
                 Command::Group { commands, .. } => visit(commands, count, substitutions, hold),
-                Command::Substitution { .. } => {
+                Command::Substitution { flags, .. } if flags.write_filename.is_none() => {
                     *substitutions += 1;
                     true
                 }
@@ -252,15 +252,46 @@ mod tests {
 
     #[test]
     fn execution_rejects_nested_side_effects_and_unbounded_cycles() {
+        const CHILD_DIR: &str = "SEDX_FUZZ_WRITE_TEST_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            assert_eq!(
+                std::env::current_dir().unwrap().canonicalize().unwrap(),
+                PathBuf::from(dir)
+            );
+            check_rejected_execution_cases();
+            return;
+        }
+
+        // Relative destinations fit the script limit even under a long TMPDIR.
+        // Set the directory on the child so parallel tests keep their own cwd.
         let dir = tempfile::tempdir().unwrap();
-        let existing = dir.path().join("existing");
-        fs::write(&existing, b"sentinel").unwrap();
-        let missing = dir.path().join("missing");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::execution_rejects_nested_side_effects_and_unbounded_cycles",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD_DIR, dir.path().canonicalize().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated test failed ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn check_rejected_execution_cases() {
+        let existing = std::path::Path::new("existing");
+        let missing = std::path::Path::new("missing");
+        fs::write(existing, b"sentinel").unwrap();
         for (command, path) in [
-            ("r", &existing),
-            ("R", &existing),
-            ("w", &existing),
-            ("W", &missing),
+            ("r", existing),
+            ("R", existing),
+            ("w", existing),
+            ("W", missing),
         ] {
             let script = format!("1{{{{{command} {}\n}}}}", path.display());
             let commands = Parser::new(RegexFlavor::BRE).parse(&script).unwrap();
@@ -271,10 +302,23 @@ mod tests {
             let commands = Parser::new(RegexFlavor::BRE).parse(script).unwrap();
             assert!(!execution_allowed(&commands));
         }
-        for script in ["e true", "s/a/b/e", "s/a/b/w missing"] {
+        for script in ["e true", "s/a/b/e"] {
             assert!(check_execution(format!("B{script}\0a\n").as_bytes()).is_none());
         }
-        assert_eq!(fs::read(existing).unwrap(), b"sentinel");
-        assert!(!missing.exists());
+        for path in [existing, missing] {
+            let substitution = format!("s/a/b/w {}", path.display());
+            for script in [format!("1{{{{{substitution}\n}}}}"), substitution] {
+                assert!(
+                    script.len() <= 128,
+                    "script exceeds harness limit: {script:?}"
+                );
+                let commands = Parser::new(RegexFlavor::BRE).parse(&script).unwrap();
+                assert!(!execution_allowed(&commands), "allowed {script:?}");
+                assert!(check_execution(format!("B{script}\0a\n").as_bytes()).is_none());
+                assert_eq!(fs::read(existing).unwrap(), b"sentinel");
+                assert!(!missing.try_exists().unwrap());
+                assert_eq!(fs::read_dir(".").unwrap().count(), 1);
+            }
+        }
     }
 }

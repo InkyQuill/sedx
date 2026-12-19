@@ -1971,3 +1971,259 @@ fn interrupted_journal_writes_are_cleaned_without_losing_the_snapshot() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn oversized_archive_reports_partial_history_and_stops_pruning() {
+    use std::fs;
+
+    let home = TempDir::new().unwrap();
+    let input = write_file(home.path(), "input", "before\n");
+    sedx_isolated(home.path())
+        .args(["-B", "s/before/after/"])
+        .arg(&input)
+        .assert()
+        .success();
+
+    let id = newest_backup_id(home.path());
+    let store = backups_dir(home.path());
+    let good = store.join(&id);
+    let bad_id = "20991231-235959999-abcdef12";
+    let bad = store.join(bad_id);
+    fs::create_dir(&bad).unwrap();
+    let record = bad.join("operation.json");
+    let limit = 64 * 1024 * 1024;
+    fs::File::create(&record)
+        .unwrap()
+        .set_len(16 * limit)
+        .unwrap();
+
+    for args in [
+        vec!["backup", "list"],
+        vec!["history"],
+        vec!["backup", "status"],
+    ] {
+        sedx_isolated(home.path())
+            .args(args)
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(&id))
+            .stderr(predicate::str::contains("Backup output is incomplete"))
+            .stderr(predicate::str::contains(bad_id))
+            .stderr(predicate::str::contains("67108864 bytes"));
+    }
+    for args in [
+        vec!["rollback"],
+        vec!["backup", "show", bad_id],
+        vec!["backup", "restore", bad_id],
+        vec!["backup", "prune", "--force"],
+        vec!["backup", "prune", "--keep", "0", "--force"],
+        vec!["backup", "prune", "--keep-days", "0", "--force"],
+    ] {
+        sedx_isolated(home.path())
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(bad_id));
+        assert_eq!(fs::read(&input).unwrap(), b"after\n");
+        assert!(good.is_dir());
+        assert_eq!(fs::metadata(&record).unwrap().len(), 16 * limit);
+    }
+    sedx_isolated(home.path())
+        .args(["backup", "show", &id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&id));
+
+    sedx_isolated(home.path())
+        .args(["backup", "maintenance", "--state-dir"])
+        .arg(home.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cannot prune backups"));
+    assert!(good.is_dir());
+    assert_eq!(fs::metadata(&record).unwrap().len(), 16 * limit);
+
+    // Make the readable snapshot old enough to be pruned on the next edit.
+    let metadata_path = good.join("operation.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["timestamp"] = Value::from("2000-01-01T00:00:00Z");
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let next = write_file(home.path(), "next", "before\n");
+    sedx_isolated(home.path())
+        .args(["-B", "s/before/after/"])
+        .arg(&next)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Cannot prune backups"));
+    assert!(good.is_dir());
+    assert_eq!(fs::metadata(&record).unwrap().len(), 16 * limit);
+
+    sedx_isolated(home.path())
+        .args(["backup", "restore", &id])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&input).unwrap(), b"before\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_config_stops_show_edit_and_backup_commands_without_replacing_it() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let config_dir = home.path().join(".sedx");
+    fs::create_dir(&config_dir).unwrap();
+    let path = config_dir.join("config.toml");
+    let limit = 1024 * 1024;
+    let mut contents = b"[backup]\nkeep_days = 7\n".to_vec();
+
+    for size in [limit - 1, limit, limit + 1] {
+        contents.resize(size, b' ');
+        fs::write(&path, &contents).unwrap();
+        for args in [
+            vec!["config", "--show"],
+            vec!["config"],
+            vec!["backup", "list"],
+        ] {
+            let result = sedx_isolated(home.path())
+                .env("EDITOR", "true")
+                .args(args)
+                .assert();
+            if size > limit {
+                result
+                    .failure()
+                    .stdout("")
+                    .stderr(predicate::str::contains("1048576 bytes"));
+            } else {
+                result.success();
+            }
+            assert_eq!(fs::read(&path).unwrap(), contents);
+        }
+    }
+
+    let input = write_file(home.path(), "input", "before\n");
+    let edit = sedx_isolated(home.path())
+        .args(["-B", "--jobs", "2", "--json", "s/before/after/"])
+        .arg(&input)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("1048576 bytes"));
+    let report: Value = serde_json::from_slice(&edit.get_output().stdout).unwrap();
+    assert_eq!(report["files"], serde_json::json!([]));
+    assert_eq!(fs::read(&input).unwrap(), b"before\n");
+    assert_eq!(fs::read(&path).unwrap(), contents);
+    assert!(!backups_dir(home.path()).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_restore_records_are_preserved_and_recovery_can_resume_after_repair() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let input = write_file(home.path(), "input", "before\n");
+    sedx_isolated(home.path())
+        .args(["-B", "s/before/after/"])
+        .arg(&input)
+        .assert()
+        .success();
+
+    let id = newest_backup_id(home.path());
+    let store = backups_dir(home.path());
+    let journal = store.join(".restore");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "id": id, "token": "00000000-0000-0000-0000-000000000000"
+    }))
+    .unwrap();
+
+    for (name, limit) in [
+        (".restore", 64 * 1024),
+        (".restore-ready", 64 * 1024 * 1024),
+    ] {
+        fs::write(&journal, &bytes).unwrap();
+        let oversized = store.join(name);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&oversized)
+            .unwrap();
+        file.set_len(limit + 1).unwrap();
+        sedx_isolated(home.path())
+            .args(["backup", "restore", &id])
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicate::str::contains(name))
+            .stderr(predicate::str::contains(format!("{limit} bytes")));
+        assert_eq!(fs::metadata(&oversized).unwrap().len(), limit + 1);
+        assert!(journal.exists());
+        assert!(store.join(&id).exists());
+        assert_eq!(fs::read(&input).unwrap(), b"after\n");
+        if oversized != journal {
+            fs::remove_file(oversized).unwrap();
+        }
+    }
+    sedx_isolated(home.path())
+        .args(["backup", "restore", &id])
+        .assert()
+        .success();
+    assert_eq!(fs::read(&input).unwrap(), b"before\n");
+    assert!(!journal.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn thousand_file_batches_remain_recoverable_in_both_processors() {
+    use std::fs;
+
+    const COUNT: usize = 1_000;
+    for processor in ["--streaming", "--no-streaming"] {
+        for jobs in [None, Some("2")] {
+            let home = TempDir::new().unwrap();
+            let paths: Vec<_> = (0..COUNT)
+                .map(|index| write_file(home.path(), &format!("input-{index}"), "before\n"))
+                .collect();
+            let mut edit = sedx_isolated(home.path());
+            edit.env("LC_ALL", "C").args(["-B", processor]);
+            if let Some(jobs) = jobs {
+                edit.args(["--jobs", jobs, "--json"]);
+            }
+            let edit = edit.arg("s/before/after/").args(&paths).assert().success();
+            if jobs.is_some() {
+                let _: Value = serde_json::from_slice(&edit.get_output().stdout).unwrap();
+            }
+            for path in &paths {
+                assert_eq!(fs::read(path).unwrap(), b"after\n");
+            }
+            let id = newest_backup_id(home.path());
+            let store = backups_dir(home.path());
+            sedx_isolated(home.path())
+                .arg("history")
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(&id));
+            let manifest = fs::read(store.join(&id).join("operation.json")).unwrap();
+            let metadata: Value = serde_json::from_slice(&manifest).unwrap();
+            assert_eq!(metadata["files"].as_array().unwrap().len(), COUNT);
+
+            // Simulate an interruption after the intent was persisted, before staging.
+            fs::write(
+                store.join(".restore"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "token": "00000000-0000-0000-0000-000000000000"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            sedx_isolated(home.path())
+                .args(["backup", "restore", &id])
+                .assert()
+                .success();
+            for path in &paths {
+                assert_eq!(fs::read(path).unwrap(), b"before\n");
+            }
+            assert!(!store.join(".restore").exists());
+            assert!(!store.join(".restore-ready").exists());
+        }
+    }
+}

@@ -7,9 +7,11 @@ use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+
+const CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// SedX configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +183,7 @@ fn config_directory_at(state_dir: &Path) -> Result<PathBuf> {
 }
 
 fn stage_config(path: &Path, content: &str) -> Result<NamedTempFile> {
+    crate::metadata_limits::check_bytes(path, content.len() as u64, CONFIG_BYTES)?;
     let mut staged = NamedTempFile::new_in(path.parent().context("Config path has no parent")?)?;
     // Drop inherited entries before setting the final mode, which can unmask them.
     #[cfg(target_os = "linux")]
@@ -303,13 +306,14 @@ fn read_snapshot(path: &Path) -> Result<Option<ConfigSnapshot>> {
     let Some(_) = path_policy::validate_file(path)? else {
         return Ok(None);
     };
-    let mut file = path_policy::open_regular_file(path)?;
+    let file = path_policy::open_regular_file(path)?;
     let metadata = file.metadata()?;
     #[cfg(unix)]
     path_policy::validate_config_access(path, &metadata)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)
+    let bytes = crate::metadata_limits::read_open_file(&file, path, CONFIG_BYTES)
         .with_context(|| format!("Cannot read configuration {}", visible_path(path)))?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in configuration {}", visible_path(path)))?;
     Ok(Some(ConfigSnapshot {
         text,
         identity: FileIdentity::of(&file)?,
