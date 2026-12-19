@@ -192,6 +192,8 @@ Show current configuration without editing.
 .TP
 \fBsedx config --log-path\fR
 Show the selected debug log path without creating or changing any files.
+The output is one line. Paths containing control characters, non-UTF-8
+bytes, or a leading double quote are double-quoted and escaped.
 On Unix, SedX prefers a writable, safe \fI/var/log/sedx.log\fR.
 The fallback is \fI$SEDX_HOME/.sedx/sedx.log\fR, or \fI~/.sedx/sedx.log\fR
 when \fBSEDX_HOME\fR is unset or empty.

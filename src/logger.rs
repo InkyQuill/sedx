@@ -12,7 +12,7 @@ const LOG_NAME: &str = "sedx.log";
 
 /// Set up file logging when enabled, returning the path of the opened log.
 pub fn init_debug_logging(debug_enabled: bool) -> Result<Option<PathBuf>> {
-    let Some((log_path, log_file)) = open_debug_log(debug_enabled, get_current_log_path) else {
+    let Some((log_path, log_file)) = open_debug_log(debug_enabled, try_current_log_path) else {
         return Ok(None);
     };
     tracing::subscriber::set_global_default(log_subscriber(log_file))
@@ -60,7 +60,20 @@ fn open_debug_log(
 }
 
 /// Select the log path without creating directories or opening a log for write.
-pub fn get_current_log_path() -> Result<PathBuf> {
+///
+/// If no home directory can be determined and the system log is unavailable,
+/// return the conventional `~/.sedx/sedx.log` placeholder.
+///
+/// ```no_run
+/// let path: std::path::PathBuf = sedx::logger::get_current_log_path();
+/// assert!(path.ends_with("sedx.log"));
+/// ```
+#[allow(dead_code, reason = "public library entry point")]
+pub fn get_current_log_path() -> PathBuf {
+    try_current_log_path().unwrap_or_else(|_| PathBuf::from("~").join(".sedx").join(LOG_NAME))
+}
+
+pub(crate) fn try_current_log_path() -> Result<PathBuf> {
     select_log_path(
         #[cfg(unix)]
         Path::new("/var/log"),

@@ -31,6 +31,62 @@ pub(crate) fn visible_path(path: &Path) -> String {
     visible(&path.to_string_lossy()).into_owned()
 }
 
+/// Keep ordinary paths verbatim and use a quoted form for exceptional paths.
+#[allow(dead_code, reason = "used by CLI path queries")]
+pub(crate) fn single_line_path(path: &Path) -> Cow<'_, str> {
+    if let Some(text) = path.to_str()
+        && !text.starts_with('"')
+        && !text.chars().any(char::is_control)
+    {
+        return Cow::Borrowed(text);
+    }
+
+    let mut quoted = String::from("\"");
+    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_control() || matches!(ch, '"' | '\\') {
+                quoted.extend(ch.escape_debug());
+            } else {
+                quoted.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(quoted, "\\x{byte:02x}");
+        }
+    }
+    quoted.push('"');
+    Cow::Owned(quoted)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn single_line_path_distinguishes_controls_literals_and_non_utf8_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    for (bytes, expected) in [
+        (
+            &b"home with spaces/.sedx/sedx.log"[..],
+            r#"home with spaces/.sedx/sedx.log"#,
+        ),
+        (
+            &b"home\n\r/.sedx/sedx.log"[..],
+            r#""home\n\r/.sedx/sedx.log""#,
+        ),
+        (
+            &b"home\\n\\r/.sedx/sedx.log"[..],
+            r#"home\n\r/.sedx/sedx.log"#,
+        ),
+        (&b"\"home\\n\\r\""[..], r#""\"home\\n\\r\"""#),
+        (&b"home\xff"[..], r#""home\xff""#),
+    ] {
+        assert_eq!(
+            single_line_path(Path::new(OsStr::from_bytes(bytes))),
+            expected
+        );
+    }
+}
+
 fn escape(text: &str, keep_newlines: bool) -> Cow<'_, str> {
     let needs_escape = |ch: char| ch.is_control() && !(keep_newlines && ch == '\n');
     let Some(start) = text.find(needs_escape) else {

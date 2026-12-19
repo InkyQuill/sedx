@@ -233,6 +233,8 @@ The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and b
 
 `sedx config` opens `~/.sedx/config.toml` in an editor. `sedx config --show` displays the effective configuration. `sedx config --log-path` prints the selected debug log path without creating or changing any files or directories.
 
+The path occupies one line. Paths with control characters, non-UTF-8 bytes, or a leading double quote use double quotes and backslash escapes. For example, a newline in a directory name is printed as `\n` inside the quotes. Unquoted paths are printed verbatim.
+
 On Unix, SedX prefers `/var/log/sedx.log` when the directory is writable and the log can be safely created or appended to, including when `SEDX_HOME` is set. Otherwise it selects `<SEDX_HOME>/.sedx/sedx.log` or `~/.sedx/sedx.log` when `SEDX_HOME` is unset or empty. With debug logging enabled, SedX appends to the selected log or creates it if needed. If opening it fails, SedX warns on stderr and continues without debug logging.
 
 | TOML field | Default | Purpose |
