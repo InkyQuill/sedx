@@ -949,3 +949,102 @@ fn trailing_separator_on_script_read_source_preserves_directory_and_link_rejecti
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batches_across_many_parents_stay_within_the_open_file_limit() -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let inputs = (0..80)
+        .map(|index| {
+            let parent = root.join(format!("dir-{index}"));
+            fs::create_dir(&parent)?;
+            Ok(parent.join("input"))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let run = |program: &mut Command| -> std::io::Result<_> {
+        // SAFETY: The child hook only calls setrlimit and retrieves errno on failure.
+        unsafe {
+            program.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64,
+                    rlim_max: 64,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+        program.output()
+    };
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for parallel in [false, true] {
+            for backup in [false, true] {
+                for input in &inputs {
+                    fs::write(input, b"x\nkeep")?;
+                }
+                let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                command
+                    .env("LC_ALL", "C")
+                    .env("SEDX_HOME", root.join("state"))
+                    .env("TMPDIR", root)
+                    .args(["-B", "--json", mode]);
+                if parallel {
+                    command.args(["--jobs", "2"]);
+                }
+                if !backup {
+                    command.args(["--no-backup", "--force"]);
+                }
+                command.arg("s/x/y/").args(&inputs);
+                let result = run(&mut command)?;
+                assert!(
+                    result.status.success() && result.stderr.is_empty(),
+                    "{command:?}: {result:?}"
+                );
+                let report: Value = serde_json::from_slice(&result.stdout)?;
+                assert_eq!(report["files"].as_array().unwrap().len(), inputs.len());
+                for input in &inputs {
+                    assert_eq!(fs::read(input)?, b"y\nkeep");
+                    assert_eq!(fs::read_dir(input.parent().unwrap())?.count(), 1);
+                }
+            }
+        }
+    }
+
+    // Backup validation fails after preparation and before the first edit.
+    let bad_store = root.join("bad-store");
+    fs::write(&bad_store, b"regular file")?;
+    for mode in ["--streaming", "--no-streaming"] {
+        let result = run(Command::new(env!("CARGO_BIN_EXE_sedx"))
+            .env("LC_ALL", "C")
+            .env("SEDX_HOME", root.join("state"))
+            .env("TMPDIR", root)
+            .args(["-B", "--json", mode, "--jobs", "2", "--backup-dir"])
+            .arg(&bad_store)
+            .arg("s/y/z/")
+            .args(&inputs))?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("bad-store"), "{stderr}");
+        let report: Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(report["files"], serde_json::json!([]));
+        for input in &inputs {
+            assert_eq!(fs::read(input)?, b"y\nkeep");
+            assert_eq!(fs::read_dir(input.parent().unwrap())?.count(), 1);
+        }
+    }
+    assert!(fs::read_dir(root)?.all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".sedx-")
+    }));
+    Ok(())
+}

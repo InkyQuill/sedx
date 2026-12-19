@@ -1,9 +1,7 @@
 use super::common::{
     PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
 };
-use crate::batch_resources::{
-    ApplySpace, ClosedScratch, RewriteDirectory, ScratchBudget, ScratchFile,
-};
+use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile};
 use crate::cli::RegexFlavor;
 use crate::command::Command;
 use crate::file_processor::common::{
@@ -32,8 +30,6 @@ pub struct PreparedRewrite {
     rewritten: ClosedScratch,
     input_binding: path_policy::OperandBinding,
     destination: RewriteDestination,
-    // Keep the private directory alive until both paths have been removed.
-    _directory: std::sync::Arc<RewriteDirectory>,
 }
 
 impl PreparedRewrite {
@@ -50,18 +46,14 @@ impl PreparedRewrite {
         input_binding: path_policy::OperandBinding,
         budget: &ScratchBudget,
     ) -> Result<Self> {
-        let directory =
-            budget.rewrite_directory(rewrite_parent(path), Some(input_binding.parent))?;
-        let mut original = directory.scratch_file(budget)?;
+        let (mut original, mut rewritten) = budget.rewrite_files(path, input_binding.parent)?;
         original.write_all(before)?;
-        let mut rewritten = directory.scratch_file(budget)?;
         rewritten.write_all(after)?;
         Ok(Self {
             original: original.seal()?,
             rewritten: rewritten.seal()?,
             input_binding,
             destination: RewriteDestination::InPlace,
-            _directory: directory,
         })
     }
 
@@ -100,22 +92,60 @@ impl PreparedRewrite {
 
     pub(crate) fn verify_batch_target(&self, path: &Path, space: &mut ApplySpace) -> Result<()> {
         self.verify(path)?;
-        if matches!(self.destination, RewriteDestination::InPlace) {
-            space.check(rewrite_parent(path), path, self.rewritten.len())?;
+        let in_place = matches!(self.destination, RewriteDestination::InPlace);
+        let uses_stage = self.needs_local_stage();
+        if in_place || uses_stage {
+            let cumulative =
+                in_place || self.rewritten.volume() != self.input_binding.parent.volume();
+            space.check(
+                rewrite_parent(path),
+                path,
+                self.rewritten.len(),
+                uses_stage,
+                cumulative,
+            )?;
         }
         Ok(())
     }
 
+    fn needs_local_stage(&self) -> bool {
+        matches!(self.destination, RewriteDestination::Replace)
+            && !self.rewritten.is_in_parent(self.input_binding.parent)
+    }
+
     pub fn apply(self, path: &Path) -> Result<()> {
         let directory = path_policy::open_output_parent(path)?;
+        anyhow::ensure!(
+            path_policy::FileIdentity::of(&directory)? == self.input_binding.parent,
+            "{} changed after preview. Run sedx again.",
+            visible_path(path)
+        );
+        let local_stage = if self.needs_local_stage() {
+            let scratch = std::sync::Arc::new(path_policy::ScratchDirectory::create_in(
+                directory.try_clone()?,
+                rewrite_parent(path),
+            )?);
+            let (mut file, stage) = scratch.scratch_file()?;
+            io::copy(&mut self.rewritten.open()?, &mut file)
+                .with_context(|| format!("Cannot stage rewrite for {}", visible_path(path)))?;
+            Some(stage)
+        } else {
+            None
+        };
         let mut target = self.verified_target(&directory, path)?;
         match self.destination {
             RewriteDestination::Replace => {
                 let permissions = target.metadata()?.permissions();
-                // MoveFileEx cannot replace an open destination.
+                // Windows may refuse to replace an open destination.
                 #[cfg(windows)]
                 drop(target);
-                self.rewritten.persist(permissions, &directory, path)
+                if let Some(stage) = local_stage {
+                    stage.persist(permissions, &directory, path, |file| {
+                        self.rewritten.verify_contents(file)
+                    })
+                } else {
+                    self.rewritten.persist(permissions, &directory, path)
+                }
             }
             RewriteDestination::InPlace => {
                 let mut rewritten = self.rewritten.open()?;
@@ -523,18 +553,15 @@ impl StreamProcessor {
     ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
         let (mut input, input_binding) =
             path_policy::open_input_snapshot(path, self.input_binding)?;
-        let directory = self
-            .scratch
-            .rewrite_directory(rewrite_parent(path), Some(input_binding.parent))?;
-        let mut original = directory.scratch_file(&self.scratch)?;
+        let (mut original, mut rewritten) =
+            self.scratch.rewrite_files(path, input_binding.parent)?;
         io::copy(&mut input, &mut original)?;
         drop(input);
         original.rewind()?;
-        let mut rewritten = directory.scratch_file(&self.scratch)?;
         let (diff, changed) = self.compare_file_rewrite(
             path,
             &mut original,
-            input_binding.file,
+            input_binding,
             &mut rewritten,
             &mut on_change,
         )?;
@@ -544,7 +571,6 @@ impl StreamProcessor {
                 rewritten: rewritten.seal()?,
                 input_binding,
                 destination: RewriteDestination::Replace,
-                _directory: directory,
             })
         } else {
             None
@@ -577,16 +603,23 @@ impl StreamProcessor {
         &mut self,
         path: &Path,
         input: impl io::Read + Seek,
-        input_identity: path_policy::FileIdentity,
+        input_binding: path_policy::OperandBinding,
         rewritten: &mut ScratchFile,
         on_change: &mut dyn FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, bool)> {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(&mut *rewritten);
-        let parent = path.parent().unwrap_or(Path::new("."));
-        let edits = BufWriter::new(ScratchFile::new(parent, &self.scratch)?);
+        let spool = || {
+            ScratchFile::new_bound(
+                rewrite_parent(path),
+                &self.scratch,
+                Some(input_binding.parent),
+            )
+            .map(BufWriter::new)
+        };
+        let edits = spool()?;
         if !self.no_default_output {
-            self.change_records = Some(BufWriter::new(ScratchFile::new(parent, &self.scratch)?));
+            self.change_records = Some(spool()?);
         }
         self.pattern_edits = Some(edits);
         let result = self.process_stream(
@@ -594,7 +627,7 @@ impl StreamProcessor {
             writer,
             &path.to_string_lossy(),
             !self.no_default_output,
-            Some(input_identity),
+            Some(input_binding.file),
         );
         let edits = self.pattern_edits.take();
         let changes = self.change_records.take();
@@ -671,7 +704,7 @@ impl StreamProcessor {
             return self.compare_file_rewrite(
                 file_path,
                 input_file,
-                input_identity,
+                input_binding,
                 &mut scratch,
                 on_change,
             );

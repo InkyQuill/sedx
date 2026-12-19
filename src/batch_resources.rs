@@ -6,79 +6,107 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
+
+// Keep cleanup handles independent of the number of input directories and volumes.
+const MAX_REWRITE_DIRECTORIES: usize = 2;
+
+type Volumes = Arc<Mutex<HashMap<PathBuf, Volume>>>;
 
 /// The scratch reservation is shared by active work and completed results.
 #[derive(Clone, Default)]
-pub(crate) struct ScratchBudget(Arc<Mutex<HashMap<PathBuf, Volume>>>);
+pub(crate) struct ScratchBudget {
+    volumes: Volumes,
+    rewrites: Arc<Mutex<Vec<RewriteDirectory>>>,
+}
 
 impl ScratchBudget {
-    pub(crate) fn rewrite_directory(
+    pub(crate) fn rewrite_files(
         &self,
-        parent: &Path,
-        expected: Option<FileIdentity>,
-    ) -> Result<Arc<RewriteDirectory>> {
-        // A temporary replacement must inherit the destination parent's group
-        // and creation policy, even when other parents share its filesystem.
-        let parent = parent.canonicalize()?;
-        let key = volume_key(&parent)?;
-        let mut volumes = self.0.lock().expect("scratch budget lock");
-        let volume = volume(&mut volumes, key.clone(), &parent)?;
-        if let Some(directory) = volume.rewrites.get(&parent).and_then(Weak::upgrade) {
-            ensure!(
-                expected.is_none_or(|expected| expected == directory.directory.parent_identity()),
-                "Temporary rewrite parent changed: {}",
-                visible_path(&parent)
-            );
-            return Ok(directory);
-        }
-        let block = volume.block;
-        volume.reserve(block, &parent)?;
-        let directory = match path_policy::ScratchDirectory::create(&parent, expected) {
-            Ok(directory) => directory,
-            Err(error) => {
-                volume.used -= block;
-                return Err(error).with_context(|| {
-                    format!(
-                        "Cannot create temporary directory in {}",
-                        visible_path(&parent)
-                    )
-                });
+        input: &Path,
+        expected: FileIdentity,
+    ) -> Result<(ScratchFile, ScratchFile)> {
+        let parent = path_policy::open_output_parent(input)?;
+        ensure!(
+            FileIdentity::of(&parent)? == expected,
+            "Temporary rewrite parent changed: {}",
+            visible_path(input)
+        );
+        let key = PathBuf::from(expected.volume().to_string());
+        let mut rewrites = self.rewrites.lock().expect("rewrite directories lock");
+        let storage = rewrites
+            .iter()
+            .find(|dir| dir.reservation.key == key)
+            .or_else(|| (rewrites.len() == MAX_REWRITE_DIRECTORIES).then(|| &rewrites[0]));
+        let (key, directory) = if let Some(storage) = storage {
+            let key = storage.reservation.key.clone();
+            let directory = storage.directory.clone();
+            drop(rewrites);
+            if directory.parent_identity() != expected {
+                // Check destination creation rights in operand order, even when
+                // the retained bytes will live under another parent.
+                let path = path_policy::verified_output_location(&parent, input)?;
+                let parent_path = path.parent().context("Missing rewrite parent")?;
+                drop(create_rewrite_directory(parent, parent_path)?);
             }
+            (key, directory)
+        } else {
+            let path = path_policy::verified_output_location(&parent, input)?;
+            let parent_path = path.parent().context("Missing rewrite parent")?;
+            let reservation = self.reserve_file(key.clone(), parent_path)?;
+            let directory = Arc::new(create_rewrite_directory(parent, parent_path)?);
+            rewrites.push(RewriteDirectory {
+                directory: directory.clone(),
+                reservation,
+            });
+            (key, directory)
         };
-        let directory = Arc::new(RewriteDirectory {
-            directory: Arc::new(directory),
-            _reservation: Reservation {
-                budget: self.clone(),
-                key,
-                path: parent.clone(),
-                bytes: block,
-            },
-        });
-        volume.rewrites.insert(parent, Arc::downgrade(&directory));
-        Ok(directory)
+        let open = || {
+            ScratchFile::create_reserved(self, key.clone(), directory.path(), || {
+                directory.scratch_file()
+            })
+        };
+        Ok((open()?, open()?))
+    }
+
+    fn reserve_file(&self, key: PathBuf, path: &Path) -> Result<Reservation> {
+        let block = {
+            let mut volumes = self.volumes.lock().expect("scratch budget lock");
+            volume(&mut volumes, key.clone(), path)?.block
+        };
+        let mut reservation = Reservation {
+            volumes: self.volumes.clone(),
+            key,
+            path: path.into(),
+            bytes: 0,
+            block,
+        };
+        reservation.grow(block)?;
+        Ok(reservation)
     }
 }
 
-pub(crate) struct RewriteDirectory {
+fn create_rewrite_directory(
+    parent: File,
+    parent_path: &Path,
+) -> Result<path_policy::ScratchDirectory> {
+    path_policy::ScratchDirectory::create_in(parent, parent_path).with_context(|| {
+        format!(
+            "Cannot create temporary directory in {}",
+            visible_path(parent_path)
+        )
+    })
+}
+
+struct RewriteDirectory {
     directory: Arc<path_policy::ScratchDirectory>,
-    _reservation: Reservation,
-}
-
-impl RewriteDirectory {
-    pub(crate) fn path(&self) -> &Path {
-        self.directory.path()
-    }
-    pub(crate) fn scratch_file(&self, budget: &ScratchBudget) -> Result<ScratchFile> {
-        ScratchFile::reserve_then_create(self.path(), budget, || self.directory.scratch_file())
-    }
+    reservation: Reservation,
 }
 
 struct Volume {
     limit: u64,
     used: u64,
     block: u64,
-    rewrites: HashMap<PathBuf, Weak<RewriteDirectory>>,
 }
 
 impl Volume {
@@ -108,7 +136,6 @@ fn volume<'a>(
                 limit: stats.available_space() / 2,
                 used: 0,
                 block: stats.allocation_granularity().max(1),
-                rewrites: HashMap::new(),
             })
         }
     })
@@ -116,7 +143,8 @@ fn volume<'a>(
 
 // The sequential coordinator keeps one report, at most one active processor,
 // and one backup source open. Reserve room for their transient handles,
-// directory walks and backup verification in addition to script streams.
+// directory walks, retained rewrite directories and backup verification in
+// addition to script streams.
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
 pub(crate) fn worker_descriptor_limit(
@@ -176,25 +204,48 @@ pub(crate) fn worker_descriptor_limit(
     Ok(usize::MAX)
 }
 
-/// Verify enough space for the sum of in-place rewrites on each volume. The
-/// check runs again with the staged backup already occupying disk space.
+/// Account for cumulative writes and one local replacement stage at a time.
+/// The check runs again with the staged backup already occupying disk space.
 #[derive(Default)]
-pub(crate) struct ApplySpace(HashMap<PathBuf, u64>);
+pub(crate) struct ApplySpace(HashMap<PathBuf, VolumeApplySpace>);
+
+#[derive(Default)]
+struct VolumeApplySpace {
+    cumulative: u64,
+    largest_stage: u64,
+}
 
 impl ApplySpace {
-    pub(crate) fn check(&mut self, parent: &Path, path: &Path, bytes: u64) -> Result<()> {
+    pub(crate) fn check(
+        &mut self,
+        parent: &Path,
+        path: &Path,
+        bytes: u64,
+        uses_stage: bool,
+        cumulative: bool,
+    ) -> Result<()> {
         let volume = volume_key(parent)?;
         let space = fs2::statvfs(parent)?;
         let block = space.allocation_granularity().max(1);
-        let needed = bytes.div_ceil(block).saturating_mul(block);
+        let rounded = bytes.div_ceil(block).saturating_mul(block);
         let reserved = self.0.entry(volume).or_default();
-        let available = space.available_space().saturating_sub(*reserved);
+        if cumulative {
+            reserved.cumulative = reserved.cumulative.saturating_add(rounded);
+        }
+        if uses_stage {
+            let transient = if cumulative { 0 } else { rounded };
+            let overhead = block.saturating_mul(2);
+            reserved.largest_stage = reserved
+                .largest_stage
+                .max(transient.saturating_add(overhead));
+        }
+        let needed = reserved.cumulative.saturating_add(reserved.largest_stage);
+        let available = space.available_space();
         ensure!(
             needed <= available,
             "Not enough temporary space to safely rewrite {}: need {needed} bytes, {available} bytes available. Free space and retry.",
             visible_path(path)
         );
-        *reserved += needed;
         Ok(())
     }
 }
@@ -221,15 +272,16 @@ fn volume_key(path: &Path) -> io::Result<PathBuf> {
 }
 
 struct Reservation {
-    budget: ScratchBudget,
+    volumes: Volumes,
     key: PathBuf,
     path: PathBuf,
     bytes: u64,
+    block: u64,
 }
 
 impl Reservation {
     fn grow(&mut self, amount: u64) -> io::Result<()> {
-        let mut volumes = self.budget.0.lock().expect("scratch budget lock");
+        let mut volumes = self.volumes.lock().expect("scratch budget lock");
         let volume = volumes
             .get_mut(&self.key)
             .expect("registered scratch volume");
@@ -239,7 +291,7 @@ impl Reservation {
     }
 
     fn release(&mut self, amount: u64) {
-        let mut volumes = self.budget.0.lock().expect("scratch budget lock");
+        let mut volumes = self.volumes.lock().expect("scratch budget lock");
         volumes
             .get_mut(&self.key)
             .expect("registered scratch volume")
@@ -288,17 +340,17 @@ impl ScratchFile {
         create: impl FnOnce() -> Result<(File, path_policy::ScratchPath)>,
     ) -> Result<Self> {
         let key = volume_key(parent)?;
-        let block = {
-            let mut volumes = budget.0.lock().expect("scratch budget lock");
-            volume(&mut volumes, key.clone(), parent)?.block
-        };
-        let mut reservation = Reservation {
-            budget: budget.clone(),
-            key,
-            path: parent.into(),
-            bytes: 0,
-        };
-        reservation.grow(block)?;
+        Self::create_reserved(budget, key, parent, create)
+    }
+
+    fn create_reserved(
+        budget: &ScratchBudget,
+        key: PathBuf,
+        parent: &Path,
+        create: impl FnOnce() -> Result<(File, path_policy::ScratchPath)>,
+    ) -> Result<Self> {
+        let reservation = budget.reserve_file(key, parent)?;
+        let block = reservation.block;
         let (file, path) = create()
             .with_context(|| format!("Cannot create temporary file in {}", visible_path(parent)))?;
         Ok(Self {
@@ -407,10 +459,7 @@ impl ClosedScratch {
     pub(crate) fn open(&self) -> Result<File> {
         let verify = || -> Result<File> {
             let mut file = self.path.reopen(false)?;
-            ensure!(
-                hash_file(&mut file)? == self.hash,
-                "Temporary file content changed"
-            );
+            self.verify_contents(&mut file)?;
             file.rewind()?;
             Ok(file)
         };
@@ -426,20 +475,33 @@ impl ClosedScratch {
         self.length
     }
 
+    pub(crate) fn volume(&self) -> u64 {
+        self.path.volume()
+    }
+
+    pub(crate) fn is_in_parent(&self, parent: FileIdentity) -> bool {
+        self.path.is_in_parent(parent)
+    }
+
+    pub(crate) fn verify_contents(&self, file: &mut File) -> Result<()> {
+        verify_hash(file, self.hash)
+    }
+
     pub(crate) fn persist(
         self,
         permissions: std::fs::Permissions,
         directory: &File,
         path: &Path,
     ) -> Result<()> {
-        self.path.persist(permissions, directory, path, |file| {
-            ensure!(
-                hash_file(file)? == self.hash,
-                "Temporary file content changed"
-            );
-            Ok(())
-        })
+        let hash = self.hash;
+        self.path
+            .persist(permissions, directory, path, |file| verify_hash(file, hash))
     }
+}
+
+fn verify_hash(file: &mut File, hash: blake3::Hash) -> Result<()> {
+    ensure!(hash_file(file)? == hash, "Temporary file content changed");
+    Ok(())
 }
 
 fn hash_file(file: &mut File) -> io::Result<blake3::Hash> {
@@ -455,35 +517,24 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn rewrite_directories_reuse_a_parent_and_share_the_volume_budget() {
-        let root = tempfile::tempdir().unwrap();
+    fn rewrite_files_share_scratch_on_the_same_volume() -> Result<()> {
+        let root = tempfile::tempdir()?;
         let other_parent = root.path().join("other");
-        fs::create_dir(&other_parent).unwrap();
+        fs::create_dir(&other_parent)?;
         let budget = ScratchBudget::default();
-        let first = budget.rewrite_directory(root.path(), None).unwrap();
-        let key = volume_key(root.path()).unwrap();
-        {
-            let mut volumes = budget.0.lock().unwrap();
-            let volume = volumes.get_mut(&key).unwrap();
-            assert_eq!(volume.used, volume.block);
-            volume.limit = volume.block;
+        for input in [root.path().join("input"), other_parent.join("input")] {
+            let parent = path_policy::open_output_parent(&input)?;
+            let (before, after) = budget.rewrite_files(&input, FileIdentity::of(&parent)?)?;
+            assert_eq!(before.path.as_ref().parent(), after.path.as_ref().parent());
         }
-
-        let same = budget.rewrite_directory(root.path(), None).unwrap();
-        assert!(Arc::ptr_eq(&first, &same));
-        let error = budget.rewrite_directory(&other_parent, None).err().unwrap();
-        assert!(error.to_string().contains("0 bytes available"));
-        let first_path = first.path().to_owned();
-        drop(first);
-        assert!(first_path.exists());
-        drop(same);
-        assert!(!first_path.exists());
-
-        let other = budget.rewrite_directory(&other_parent, None).unwrap();
-        assert_eq!(
-            other.path().parent().unwrap(),
-            other_parent.canonicalize().unwrap()
-        );
+        let directories = budget.rewrites.lock().unwrap();
+        assert_eq!(directories.len(), 1);
+        let scratch = directories[0].directory.path().to_owned();
+        assert_eq!(fs::read_dir(&scratch)?.count(), 0);
+        drop(directories);
+        drop(budget);
+        assert!(!scratch.exists());
+        Ok(())
     }
 
     #[test]
@@ -493,7 +544,7 @@ mod tests {
         let mut first = ScratchFile::new(dir.path(), &budget).unwrap();
         let block = first.block;
         let key = volume_key(dir.path()).unwrap();
-        budget.0.lock().unwrap().get_mut(&key).unwrap().limit = 3 * block;
+        budget.volumes.lock().unwrap().get_mut(&key).unwrap().limit = 3 * block;
 
         first.write_all(&[1]).unwrap();
         let first = first.seal().unwrap();

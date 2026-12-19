@@ -92,14 +92,16 @@ fn open_directory_with(
     ) {
         current.push(components.next().expect("peeked root component"));
     }
-    if current.as_os_str().is_empty() {
-        current.push(".");
-    }
+    let anchor_path = if current.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &current
+    };
     let keep_ancestors = components
         .clone()
         .any(|component| component == Component::ParentDir);
-    let anchor = open_directory_anchor(&current)?;
-    check(&current, &anchor, components.peek().is_some())?;
+    let anchor = open_directory_anchor(anchor_path)?;
+    check(anchor_path, &anchor, components.peek().is_some())?;
     let mut directories = vec![anchor];
     while let Some(component) = components.next() {
         current.push(component);
@@ -823,12 +825,8 @@ pub(crate) struct ScratchDirectory {
 }
 
 impl ScratchDirectory {
-    pub(crate) fn create(parent: &Path, expected: Option<FileIdentity>) -> Result<Self> {
-        let path = resolve_system_directory_alias(parent)
-            .join(format!(".sedx-rewrite-{}", uuid::Uuid::new_v4()));
-        let directory = open_output_parent(&path)?;
-        verify_scratch_parent(&directory, &path, expected)?;
-        let path = verified_output_location(&directory, &path)?;
+    pub(crate) fn create_in(directory: File, parent: &Path) -> Result<Self> {
+        let path = parent.join(format!(".sedx-rewrite-{}", uuid::Uuid::new_v4()));
         let name = literal_file_name(&path).context("Missing scratch directory name")?;
         #[cfg(unix)]
         let file = {
@@ -872,7 +870,7 @@ impl ScratchDirectory {
         let path = self
             .path
             .join(format!(".sedx-scratch-{}", uuid::Uuid::new_v4()));
-        ScratchPath::create_in(&directory, path, Some(self.clone()))
+        ScratchPath::create_in(&directory, path, ScratchParent::Private(self.clone()))
     }
 
     fn remove(&self) -> Result<()> {
@@ -894,11 +892,17 @@ impl Drop for ScratchDirectory {
     }
 }
 
+enum ScratchParent {
+    ByPath,
+    Verified(File),
+    Private(std::sync::Arc<ScratchDirectory>),
+}
+
 pub(crate) struct ScratchPath {
     path: PathBuf,
     binding: OperandBinding,
     cleanup: bool,
-    rewrite_directory: Option<std::sync::Arc<ScratchDirectory>>,
+    parent: ScratchParent,
 }
 
 impl AsRef<Path> for ScratchPath {
@@ -914,14 +918,14 @@ impl ScratchPath {
         let directory = open_output_parent(&path)?;
         verify_scratch_parent(&directory, &path, expected)?;
         let path = verified_output_location(&directory, &path)?;
-        Self::create_in(&directory, path, None)
+        let (file, mut scratch) = Self::create_in(&directory, path, ScratchParent::ByPath)?;
+        if expected.is_some() {
+            scratch.parent = ScratchParent::Verified(directory);
+        }
+        Ok((file, scratch))
     }
 
-    fn create_in(
-        directory: &File,
-        path: PathBuf,
-        rewrite_directory: Option<std::sync::Arc<ScratchDirectory>>,
-    ) -> Result<(File, Self)> {
+    fn create_in(directory: &File, path: PathBuf, parent: ScratchParent) -> Result<(File, Self)> {
         let file = create_restore_file_in(directory, &path)?;
         let binding = operand_binding(directory, &file)?;
         Ok((
@@ -930,13 +934,29 @@ impl ScratchPath {
                 binding,
                 path,
                 cleanup: true,
-                rewrite_directory,
+                parent,
             },
         ))
     }
 
+    fn open_parent(&self) -> Result<File> {
+        match &self.parent {
+            ScratchParent::Private(directory) => directory.open(Access::Directory),
+            ScratchParent::Verified(directory) => Ok(directory.try_clone()?),
+            ScratchParent::ByPath => open_output_parent(&self.path),
+        }
+    }
+
+    pub(crate) fn volume(&self) -> u64 {
+        self.binding.parent.volume()
+    }
+
+    pub(crate) fn is_in_parent(&self, parent: FileIdentity) -> bool {
+        matches!(&self.parent, ScratchParent::Private(directory) if directory.binding.parent == parent)
+    }
+
     pub(crate) fn reopen(&self, write: bool) -> Result<File> {
-        let directory = open_output_parent(&self.path)?;
+        let directory = self.open_parent()?;
         let file = read_restore_file_in(&directory, &self.path, write)?
             .with_context(|| format!("Temporary file missing: {}", visible_path(&self.path)))?;
         ensure!(
@@ -954,7 +974,7 @@ impl ScratchPath {
         target: &Path,
         verify: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<()> {
-        let source = open_output_parent(&self.path)?;
+        let source = self.open_parent()?;
         let mut file = open_restore_stage(&source, &self.path)?
             .with_context(|| format!("Prepared file missing: {}", visible_path(&self.path)))?;
         ensure!(
@@ -971,10 +991,7 @@ impl ScratchPath {
     }
 
     fn remove(&self) -> Result<()> {
-        let directory = match &self.rewrite_directory {
-            Some(rewrite_directory) => rewrite_directory.open(Access::Directory)?,
-            None => open_output_parent(&self.path)?,
-        };
+        let directory = self.open_parent()?;
         let Some(file) = open_restore_stage(&directory, &self.path)? else {
             return Ok(());
         };
@@ -1667,7 +1684,6 @@ pub(crate) fn operand_identity(path: &Path, _metadata: &Metadata) -> Result<File
 }
 
 impl FileIdentity {
-    #[cfg(windows)]
     pub(crate) fn volume(self) -> u64 {
         self.0
     }
@@ -1718,6 +1734,24 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn bound_temporary_file_is_cleaned_up_after_its_parent_moves() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("parent");
+        let moved = root.join("moved");
+        fs::create_dir(&parent)?;
+        let directory = open_output_parent(&parent.join("input"))?;
+        let (file, scratch) = ScratchPath::create(&parent, Some(FileIdentity::of(&directory)?))?;
+        drop(file);
+        fs::rename(&parent, &moved)?;
+
+        assert!(scratch.reopen(false).is_ok());
+        drop(scratch);
+        assert_eq!(fs::read_dir(moved)?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn opened_parent_supports_read_and_write_after_rename() -> Result<()> {

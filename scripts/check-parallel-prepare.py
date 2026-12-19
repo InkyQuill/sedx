@@ -722,8 +722,10 @@ def check_staged_script_outputs(target):
                             bad_output = "s/x/y/\n" + command.format(path="protected/side")
                             if os.geteuid() != 0:
                                 for bad in ("missing", "folder", "link"):
-                                    early = check_failure(run(*opts, bad_output, "first", bad), "first")
-                                    assert b"protected/side" in early, early
+                                    early = check_failure(
+                                        run(*opts, bad_output, "first", bad), "protected/side",
+                                    )
+                                    assert b"Permission denied" in early and os.fsencode(bad) not in early, early
                                     check_failure(run(*opts, bad_output, bad, "first"), bad)
                                 check_failure(run(*opts, script, "first", "protected/second"),
                                               "protected/second")

@@ -13,8 +13,8 @@ for confirmation once without holding an open descriptor per input.
   per distinct persistent `R` source and `w` or `W` destination, plus
   12 slots for SedX. With `--jobs`, each script output also reserves a
   descriptor for its staging file. The allowance covers report files, active
-  processor and verification handles, archive locking, compression and
-  directory traversal.
+  processor and verification handles, archive locking, compression,
+  directory traversal and up to two retained scratch directory handles.
   The operating system enforces open-file limits on other platforms and when
   `/proc` is unavailable. At most one prepared source is open for compression
   at any time. The same descriptor allowance applies regardless of batch size.
@@ -33,18 +33,20 @@ for confirmation once without holding an open descriptor per input.
   before extending the file. Truncation and removal release the corresponding
   charges. The volume key is the device on Unix and the volume serial number
   on Windows. The ordered report uses the system temporary directory
-  (`TMPDIR` on Unix). Each destination parent has a private directory shared
-  by its retained rewrites. The streaming processor can rename them into
-  place with the group inherited from that parent. All parents on the same
-  filesystem share the scratch allowance. Other transient streaming spools
-  use the input filesystem.
+  (`TMPDIR` on Unix). Prepared rewrites share a private directory on each of
+  the first two filesystems used for rewrites. Further filesystems reuse the
+  first scratch directory. These directories retain verified parent handles
+  for cleanup. If a streaming replacement was prepared outside its destination
+  parent, SedX copies it to a private directory there before renaming it into
+  place. This preserves the destination parent's group and creation policy.
+  Other transient streaming spools use the input filesystem.
 - **Backup and apply.** The staged compressed payloads and manifest share the
   configured backup byte limit. Each is also limited by the free space on the
   backup filesystem immediately before writing it. This measurement sees any
   scratch files already occupying that filesystem. Before editing, each
-  destination volume must have enough space for the sum of the rounded sizes
-  of prepared in-place rewrites. The backup path repeats that check with the
-  archive already staged. SedX leaves other processes free to use the disk.
+  destination volume must have enough space for the rounded sizes of in-place
+  and cross-filesystem writes, plus one local streaming replacement stage.
+  The backup path repeats that check with the archive already staged. SedX leaves other processes free to use the disk.
   The filesystem can still report a quota, inode or space failure after a
   check.
 
