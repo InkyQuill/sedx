@@ -875,3 +875,77 @@ fn permissive_umask_does_not_make_new_backups_untrusted() {
         .success();
     assert_eq!(fs::read(&input).unwrap(), b"before\n");
 }
+
+#[test]
+fn missing_script_read_sources_are_empty_with_or_without_a_trailing_separator() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    let input = write_file(&root, "input", "x\n");
+    let other = write_file(&root, "other", "x\n");
+    for command in ["r", "R"] {
+        for source in ["missing", "missing/", "dir/missing", "dir/missing/"] {
+            let script = format!("{command} {source}");
+            let run = || {
+                let mut cmd = sedx_isolated(&root);
+                cmd.current_dir(&root).env("LC_ALL", "C");
+                cmd
+            };
+            run()
+                .args(["-B", &script])
+                .write_stdin("x\n")
+                .assert()
+                .success()
+                .stdout("x\n")
+                .stderr("");
+            for (flags, operands) in [
+                (vec!["--streaming"], vec![&input]),
+                (vec!["--no-streaming"], vec![&input]),
+                (vec!["--streaming", "--dry-run"], vec![&input]),
+                (vec!["--no-streaming", "--dry-run"], vec![&input]),
+                (vec!["--jobs", "2"], vec![&input, &other]),
+            ] {
+                let output = run()
+                    .args(["-B", "--json"])
+                    .args(&flags)
+                    .arg(&script)
+                    .args(operands)
+                    .assert()
+                    .success()
+                    .stderr("");
+                let json: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+                let files = json["files"].as_array().unwrap();
+                assert_eq!(files.len(), if flags.contains(&"--jobs") { 2 } else { 1 });
+                assert!(files.iter().all(|file| file["summary"]["total"] == 0));
+                assert_eq!(fs::read(&input).unwrap(), b"x\n");
+                assert_eq!(fs::read(&other).unwrap(), b"x\n");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trailing_separator_on_script_read_source_preserves_directory_and_link_rejection() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("absent", root.join("dangling")).unwrap();
+    for command in ["r", "R"] {
+        for (source, message) in [
+            ("dir/", "Is a directory"),
+            ("link/", "Expected a directory without symlinks"),
+            ("dangling/", "Expected a directory without symlinks"),
+        ] {
+            sedx_isolated(&root)
+                .current_dir(&root)
+                .args(["-B", &format!("{command} {source}")])
+                .write_stdin("x\n")
+                .assert()
+                .code(1)
+                .stdout("")
+                .stderr(predicate::str::contains(message));
+        }
+    }
+}

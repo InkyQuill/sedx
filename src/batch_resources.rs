@@ -47,7 +47,7 @@ impl ScratchBudget {
             }
         };
         let directory = Arc::new(RewriteDirectory {
-            directory,
+            directory: Arc::new(directory),
             _reservation: Reservation {
                 budget: self.clone(),
                 key,
@@ -61,7 +61,7 @@ impl ScratchBudget {
 }
 
 pub(crate) struct RewriteDirectory {
-    directory: path_policy::ScratchDirectory,
+    directory: Arc<path_policy::ScratchDirectory>,
     _reservation: Reservation,
 }
 
@@ -70,7 +70,7 @@ impl RewriteDirectory {
         self.directory.path()
     }
     pub(crate) fn scratch_file(&self, budget: &ScratchBudget) -> Result<ScratchFile> {
-        ScratchFile::new_bound(self.path(), budget, Some(self.directory.identity()))
+        ScratchFile::reserve_then_create(self.path(), budget, || self.directory.scratch_file())
     }
 }
 
@@ -277,6 +277,16 @@ impl ScratchFile {
         } else {
             parent
         };
+        Self::reserve_then_create(parent, budget, || {
+            path_policy::ScratchPath::create(parent, expected)
+        })
+    }
+
+    fn reserve_then_create(
+        parent: &Path,
+        budget: &ScratchBudget,
+        create: impl FnOnce() -> Result<(File, path_policy::ScratchPath)>,
+    ) -> Result<Self> {
         let key = volume_key(parent)?;
         let block = {
             let mut volumes = budget.0.lock().expect("scratch budget lock");
@@ -289,7 +299,7 @@ impl ScratchFile {
             bytes: 0,
         };
         reservation.grow(block)?;
-        let (file, path) = path_policy::ScratchPath::create(parent, expected)
+        let (file, path) = create()
             .with_context(|| format!("Cannot create temporary file in {}", visible_path(parent)))?;
         Ok(Self {
             file,

@@ -1602,6 +1602,122 @@ mod tests {
     use std::fs;
     use std::io::Write;
 
+    #[cfg(unix)]
+    fn with_replaced_parent(
+        mut exercise: impl FnMut(&Path, &Path, &dyn Fn() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        for replace_ancestor in [false, true] {
+            for use_symlink in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path().canonicalize()?;
+                let parent = root.join("active/parent");
+                let replacement = root.join("replacement/parent");
+                let displaced = root.join("displaced");
+                fs::create_dir_all(&parent)?;
+                fs::create_dir_all(&replacement)?;
+                let replaced = if replace_ancestor {
+                    root.join("active")
+                } else {
+                    parent.clone()
+                };
+                let replacement_root = if replace_ancestor {
+                    root.join("replacement")
+                } else {
+                    replacement.clone()
+                };
+                let original = if replace_ancestor {
+                    displaced.join("parent")
+                } else {
+                    displaced.clone()
+                };
+                let change_parent = || {
+                    fs::rename(&replaced, &displaced)?;
+                    if use_symlink {
+                        std::os::unix::fs::symlink(&replacement_root, &replaced)?;
+                    } else {
+                        fs::rename(&replacement_root, &replaced)?;
+                    }
+                    Ok(())
+                };
+                exercise(&parent, &original, &change_parent).with_context(|| {
+                    format!("replace_ancestor={replace_ancestor}, use_symlink={use_symlink}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_script_output_refuses_to_truncate_or_create_after_parent_changes() -> Result<()> {
+        with_replaced_parent(|parent, original, change_parent| {
+            let existing = parent.join("existing");
+            let missing = parent.join("missing");
+            fs::write(&existing, b"original\n")?;
+            let commands = [&existing, &missing].map(|path| Command::WriteFile {
+                filename: path.to_str().expect("UTF-8 test path").to_owned(),
+                range: None,
+            });
+            let mut outputs = WriteOutputs::default();
+            outputs.bind_script_if_needed(&commands)?;
+            change_parent()?;
+            fs::write(&existing, b"keep\n")?;
+
+            for command in &commands {
+                let filename = command.output_filename().expect("script output");
+                let error = outputs.prepare(filename, None).unwrap_err();
+                assert!(format!("{error:#}").contains("script output"));
+            }
+            assert_eq!(fs::read(&existing)?, b"keep\n");
+            assert_eq!(fs::read(original.join("existing"))?, b"original\n");
+            assert!(!missing.exists());
+            assert!(!original.join("missing").exists());
+            assert_eq!(fs::read_dir(parent)?.count(), 1);
+            assert_eq!(fs::read_dir(original)?.count(), 1);
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_rewrite_refuses_changed_parent_and_cleans_up_its_files() -> Result<()> {
+        for streaming in [false, true] {
+            with_replaced_parent(|parent, original, change_parent| {
+                let input = parent.join("input");
+                fs::write(&input, b"before\n")?;
+                let prepared = if streaming {
+                    let commands = Parser::new(RegexFlavor::BRE).parse("s/before/after/")?;
+                    StreamProcessor::new(commands)
+                        .prepare_file_rewrite(&input, |_| Ok(()))?
+                        .1
+                        .context("expected a prepared rewrite")?
+                } else {
+                    PreparedRewrite::from_bytes(&input, b"before\n", b"after\n")?
+                };
+                prepared.verify(&input)?;
+                assert!(fs::read_dir(parent)?.count() > 1);
+                change_parent()?;
+                // Preserve file identity as well as bytes. The parent
+                // binding alone must stop the rewrite in the new tree.
+                fs::hard_link(original.join("input"), &input)?;
+
+                let error = prepared.apply(&input).unwrap_err();
+                let diagnostic = format!("{error:#}");
+                assert!(
+                    diagnostic.contains("changed after preview")
+                        || diagnostic.contains("directory without symlinks"),
+                    "{diagnostic}"
+                );
+                assert_eq!(fs::read(&input)?, b"before\n");
+                assert_eq!(fs::read(original.join("input"))?, b"before\n");
+                assert_eq!(fs::read_dir(parent)?.count(), 1);
+                assert_eq!(fs::read_dir(original)?.count(), 1);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_streaming_passthrough() {
         let dir = tempfile::tempdir().unwrap();

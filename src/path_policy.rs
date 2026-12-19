@@ -405,13 +405,13 @@ impl ScriptParents {
             match command {
                 Command::Group { commands, .. } => self.capture(commands)?,
                 Command::ReadLine { filename, .. } => {
-                    read_line_source_or_absent(self.capture_file(filename))?;
+                    read_line_source_or_absent(self.capture_file(filename, true))?;
                 }
                 Command::ReadFile { filename, .. } => {
-                    self.capture_file(filename)?;
+                    self.capture_file(filename, true)?;
                 }
                 command if let Some(filename) = command.output_filename() => {
-                    self.capture_file(filename).with_context(|| {
+                    self.capture_file(filename, false).with_context(|| {
                         ScriptOutputContext::new("prepare", Path::new(filename))
                     })?;
                 }
@@ -421,12 +421,12 @@ impl ScriptParents {
         Ok(())
     }
 
-    fn capture_file(&mut self, filename: &str) -> Result<Option<()>> {
+    fn capture_file(&mut self, filename: &str, read_source: bool) -> Result<Option<()>> {
         let path = Path::new(filename);
         let directory = if self.0.contains_key(filename) {
-            self.directory(filename)
+            self.reopen_directory(filename, read_source)
         } else {
-            open_output_parent(path)
+            open_file_parent(path, read_source)
         };
         let Some(directory) = optional_not_found(directory)? else {
             self.0.entry(filename.to_owned()).or_insert(None);
@@ -439,8 +439,12 @@ impl ScriptParents {
     }
 
     pub(crate) fn directory(&self, filename: &str) -> Result<File> {
+        self.reopen_directory(filename, false)
+    }
+
+    fn reopen_directory(&self, filename: &str, read_source: bool) -> Result<File> {
         let path = Path::new(filename);
-        let directory = match open_output_parent(path) {
+        let directory = match open_file_parent(path, read_source) {
             Err(error) if matches!(self.0.get(filename), Some(Some(_))) => {
                 anyhow::bail!(
                     "Cannot reopen script file parent for {}: {error:#}",
@@ -461,7 +465,7 @@ impl ScriptParents {
 
     pub(crate) fn read(&self, filename: &str, line_source: bool) -> Result<Option<File>> {
         let read = || {
-            let Some(directory) = optional_not_found(self.directory(filename))? else {
+            let Some(directory) = optional_not_found(self.reopen_directory(filename, true))? else {
                 return Ok(None);
             };
             optional_file_in(&directory, Path::new(filename), Access::Read)
@@ -815,6 +819,7 @@ fn verify_scratch_parent(
 pub(crate) struct ScratchDirectory {
     path: PathBuf,
     binding: OperandBinding,
+    parent: File,
 }
 
 impl ScratchDirectory {
@@ -833,38 +838,52 @@ impl ScratchDirectory {
         #[cfg(windows)]
         let file = open_relative(&directory, name, Access::DeleteDirectory, Some(0))?;
         let binding = operand_binding(&directory, &file)?;
-        Ok(Self { path, binding })
+        Ok(Self {
+            path,
+            binding,
+            parent: directory,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(crate) fn identity(&self) -> FileIdentity {
-        self.binding.file
-    }
-
     pub(crate) fn parent_identity(&self) -> FileIdentity {
         self.binding.parent
     }
 
-    fn remove(&self) -> Result<()> {
-        let directory = open_output_parent(&self.path)?;
+    fn open(&self, access: Access) -> Result<File> {
         let name = literal_file_name(&self.path).context("Missing scratch directory name")?;
-        #[cfg(unix)]
-        let file = open_relative(&directory, name, Access::Directory, None)?;
-        #[cfg(windows)]
-        let file = open_relative(&directory, name, Access::DeleteDirectory, None)?;
+        let file = open_relative(&self.parent, name, access, None)?;
         let metadata = file.metadata()?;
-        if metadata.is_dir()
-            && !is_link(&metadata)
-            && operand_binding(&directory, &file)? == self.binding
+        ensure!(
+            metadata.is_dir()
+                && !is_link(&metadata)
+                && FileIdentity::of(&file)? == self.binding.file,
+            "Temporary rewrite directory changed: {}",
+            visible_path(&self.path)
+        );
+        Ok(file)
+    }
+
+    pub(crate) fn scratch_file(self: &std::sync::Arc<Self>) -> Result<(File, ScratchPath)> {
+        let directory = self.open(Access::Directory)?;
+        let path = self
+            .path
+            .join(format!(".sedx-scratch-{}", uuid::Uuid::new_v4()));
+        ScratchPath::create_in(&directory, path, Some(self.clone()))
+    }
+
+    fn remove(&self) -> Result<()> {
+        #[cfg(unix)]
         {
-            #[cfg(unix)]
-            unlink_child(&directory, name, libc::AT_REMOVEDIR)?;
-            #[cfg(windows)]
-            delete_windows_file(&file)?;
+            let _file = self.open(Access::Directory)?;
+            let name = literal_file_name(&self.path).context("Missing scratch directory name")?;
+            unlink_child(&self.parent, name, libc::AT_REMOVEDIR)?;
         }
+        #[cfg(windows)]
+        delete_windows_file(&self.open(Access::DeleteDirectory)?)?;
         Ok(())
     }
 }
@@ -879,6 +898,7 @@ pub(crate) struct ScratchPath {
     path: PathBuf,
     binding: OperandBinding,
     cleanup: bool,
+    rewrite_directory: Option<std::sync::Arc<ScratchDirectory>>,
 }
 
 impl AsRef<Path> for ScratchPath {
@@ -894,14 +914,23 @@ impl ScratchPath {
         let directory = open_output_parent(&path)?;
         verify_scratch_parent(&directory, &path, expected)?;
         let path = verified_output_location(&directory, &path)?;
-        let file = create_restore_file_in(&directory, &path)?;
-        let binding = operand_binding(&directory, &file)?;
+        Self::create_in(&directory, path, None)
+    }
+
+    fn create_in(
+        directory: &File,
+        path: PathBuf,
+        rewrite_directory: Option<std::sync::Arc<ScratchDirectory>>,
+    ) -> Result<(File, Self)> {
+        let file = create_restore_file_in(directory, &path)?;
+        let binding = operand_binding(directory, &file)?;
         Ok((
             file,
             Self {
                 binding,
                 path,
                 cleanup: true,
+                rewrite_directory,
             },
         ))
     }
@@ -942,7 +971,10 @@ impl ScratchPath {
     }
 
     fn remove(&self) -> Result<()> {
-        let directory = open_output_parent(&self.path)?;
+        let directory = match &self.rewrite_directory {
+            Some(rewrite_directory) => rewrite_directory.open(Access::Directory)?,
+            None => open_output_parent(&self.path)?,
+        };
         let Some(file) = open_restore_stage(&directory, &self.path)? else {
             return Ok(());
         };
@@ -1343,14 +1375,25 @@ fn unlink_child(directory: &File, name: &OsStr, flags: libc::c_int) -> std::io::
 }
 
 pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
+    open_file_parent(path, false)
+}
+
+fn open_file_parent(path: &Path, read_source: bool) -> Result<File> {
     if literal_file_name(path).is_none() {
+        // Walk read operands even with a trailing slash so a missing
+        // directory stays distinguishable from an existing directory or link.
+        if read_source {
+            open_directory(path, false)?;
+        }
         #[cfg(unix)]
         if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR).into());
         }
         // A terminal "." or ".." can only name a directory. Resolve its
         // directory components securely to retain a missing-component error.
-        open_directory(path, false)?;
+        if !read_source {
+            open_directory(path, false)?;
+        }
         anyhow::bail!(
             "Expected a regular file without symlinks: {}",
             visible_path(path)
@@ -1757,8 +1800,8 @@ mod tests {
         let input_name = input.to_str().context("fixture path must be UTF-8")?;
         let output_name = output.to_str().context("fixture path must be UTF-8")?;
         let mut parents = ScriptParents::default();
-        parents.capture_file(input_name)?;
-        parents.capture_file(output_name)?;
+        parents.capture_file(input_name, true)?;
+        parents.capture_file(output_name, false)?;
         fs::rename(&parent, &archive)?;
         fs::create_dir(&parent)?;
         fs::write(&input, b"other\n")?;
