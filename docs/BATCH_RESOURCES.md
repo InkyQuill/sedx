@@ -90,6 +90,9 @@ applied prefix, the failed path, the remaining operands and the backup ID if one
 exists. Temporary files are released on normal completion, decline and error.
 An abrupt process termination or externally revoked directory permissions can
 leave temporary directory entries behind.
+Streaming edit logs and report spools are released when their last handle
+closes. See [cleanup after interruption](USER_GUIDE.md#temporary-files-after-an-interrupted-edit)
+for named working files that remain.
 
 ## Linux checks
 

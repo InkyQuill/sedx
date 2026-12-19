@@ -23,6 +23,14 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Interrupted rewrite integration
+
+On Linux, run `python3 scripts/check-abandoned-rewrites.py target/debug/sedx`
+after a debug build to check interrupted edits in both processors. The
+streaming case observes populated spools through `/proc` before sending
+SIGKILL. The in-memory case waits at the apply prompt. Both exercise a new
+edit and exact-path cleanup while a second SedX invocation is active.
+
 ## Native backup scheduler integration
 
 GitHub Actions runs the scheduler integration on its stable macOS and Windows

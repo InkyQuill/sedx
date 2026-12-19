@@ -20,7 +20,7 @@ mod transliteration;
 
 use anyhow::{Context, Result, ensure};
 use backup_manager::{BackupManager, BackupMetadata};
-use batch_resources::{ScratchBudget, ScratchFile};
+use batch_resources::{ScratchBudget, ScratchSpool};
 use cli::{Args, BackupAction, BatchScriptReadError, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
@@ -334,7 +334,7 @@ fn execute_command(
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
     let temp_dir = std::env::temp_dir();
-    let mut report = match ScratchFile::new(&temp_dir, &scratch) {
+    let mut report = match ScratchSpool::spool(&temp_dir, &scratch, None) {
         Ok(file) => BufWriter::new(file),
         Err(error) => return report_processing_error(&temp_dir, &error, expression, json),
     };
@@ -354,7 +354,7 @@ fn execute_command(
     if let Err(error) = header {
         return report_processing_error(&temp_dir, &error.into(), expression, json);
     }
-    let mut output_spool: Option<ScratchFile> = None;
+    let mut output_spool: Option<ScratchSpool> = None;
 
     let max_mem_bytes =
         (config.processing.max_memory_mb.unwrap_or(100) as u64).saturating_mul(1024 * 1024);
@@ -395,7 +395,7 @@ fn execute_command(
     };
     let mut append_report = |index: usize,
                              preview: Result<FilePreview>,
-                             output_spool: &mut Option<ScratchFile>|
+                             output_spool: &mut Option<ScratchSpool>|
      -> Result<()> {
         let file_path = &file_paths[index];
         let (diff, changed, mut json_changes, prepared) = preview?;
@@ -711,7 +711,7 @@ impl Preparation<'_> {
         use_streaming: bool,
         previous_regex: &PreviousRegex,
         write_outputs: &WriteOutputs,
-        output_spool: &mut Option<ScratchFile>,
+        output_spool: &mut Option<ScratchSpool>,
     ) -> Result<FilePreview> {
         let Self {
             commands,
@@ -733,7 +733,7 @@ impl Preparation<'_> {
         if !report_changes {
             (|| {
                 if !json && has_quit && output_spool.is_none() {
-                    *output_spool = Some(ScratchFile::new(temp_dir, scratch)?);
+                    *output_spool = Some(ScratchSpool::spool(temp_dir, scratch, None)?);
                 }
                 let mut sink = io::sink();
                 let mut writer = BufWriter::new(match output_spool {

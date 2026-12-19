@@ -600,6 +600,8 @@ enum Access {
     Probe,
     Edit,
     #[cfg(windows)]
+    Temporary,
+    #[cfg(windows)]
     Delete,
     #[cfg(windows)]
     DeleteDirectory,
@@ -919,6 +921,15 @@ impl AsRef<Path> for ScratchPath {
 }
 
 impl ScratchPath {
+    pub(crate) fn create_private(parent: &Path, expected: FileIdentity) -> Result<(File, Self)> {
+        let probe = parent.join(".sedx-rewrite");
+        let directory = open_output_parent(&probe)?;
+        verify_scratch_parent(&directory, &probe, Some(expected))?;
+        let path = verified_output_location(&directory, &probe)?;
+        let parent = path.parent().context("Missing scratch parent")?;
+        std::sync::Arc::new(ScratchDirectory::create_in(directory, parent)?).scratch_file()
+    }
+
     pub(crate) fn create(parent: &Path, expected: Option<FileIdentity>) -> Result<(File, Self)> {
         let path = resolve_system_directory_alias(parent)
             .join(format!(".sedx-scratch-{}", uuid::Uuid::new_v4()));
@@ -1006,6 +1017,41 @@ impl ScratchPath {
             remove_file_in(&directory, &file, &self.path)?;
         }
         Ok(())
+    }
+}
+
+pub(crate) fn create_scratch_spool(parent: &Path, expected: Option<FileIdentity>) -> Result<File> {
+    let name = format!(".sedx-spool-{}", uuid::Uuid::new_v4());
+    let path = resolve_system_directory_alias(parent).join(&name);
+    let directory = open_output_parent(&path)?;
+    verify_scratch_parent(&directory, &path, expected)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, fstat, statat};
+
+        let name = OsStr::new(&name);
+        let file = open_relative(&directory, name, Access::Edit, Some(0o600))?;
+        // Check the entry without reopening it for read access. The caller's
+        // umask may restrict permissions further than the requested mode.
+        let owned = fstat(&file)?;
+        let entry = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            (entry.st_dev, entry.st_ino) == (owned.st_dev, owned.st_ino),
+            "Temporary spool was replaced: {}",
+            visible_path(&path)
+        );
+        // Remove the name before writing any data. The open handle owns the spool.
+        unlink_child(&directory, name, 0)?;
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        Ok(open_relative(
+            &directory,
+            OsStr::new(&name),
+            Access::Temporary,
+            Some(0o600),
+        )?)
     }
 }
 
@@ -1620,6 +1666,7 @@ fn open_relative(
         Access::Append => FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
         Access::Probe => FILE_GENERIC_WRITE | DELETE,
         Access::Edit => FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        Access::Temporary => FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
         Access::Delete => FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES | DELETE,
     };
     let disposition = match (access, create) {
@@ -1630,7 +1677,7 @@ fn open_relative(
     let options = match access {
         Access::Directory | Access::DeleteDirectory => FILE_DIRECTORY_FILE,
         Access::Inspect => 0,
-        Access::Probe => FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
+        Access::Probe | Access::Temporary => FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
         _ => FILE_NON_DIRECTORY_FILE,
     };
     let mut handle: HANDLE = null_mut();
