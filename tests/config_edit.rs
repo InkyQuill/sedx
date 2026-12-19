@@ -271,36 +271,9 @@ fn concurrent_mode_change_is_preserved() {
 #[cfg(target_os = "linux")]
 #[test]
 fn replacement_preserves_access_acl_without_inheriting_new_entries() {
-    use std::path::Path;
-    use std::process::Command;
-
-    if ["setfacl", "getfacl"].iter().any(|program| {
-        Command::new(program)
-            .arg("--version")
-            .output()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        eprintln!("Skipping POSIX ACL test: setfacl and getfacl are required");
+    if !acl_tools_available() {
         return;
     }
-
-    let set_acl = |path: &Path, entry: &str| {
-        let output = Command::new("setfacl")
-            .args(["-m", entry])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-    };
-    let read_acl = |path: &Path| {
-        let output = Command::new("getfacl")
-            .arg("-cpn")
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
 
     for existing_acl in [false, true] {
         let fixture = Fixture::new(Some(VALID));
@@ -327,6 +300,83 @@ fn replacement_preserves_access_acl_without_inheriting_new_entries() {
     assert_eq!(fs::read(&fixture.config).unwrap(), VALID);
     assert_eq!(fs::metadata(&fixture.config).unwrap().mode() & 0o777, 0o640);
     assert!(read_acl(&fixture.config).contains("user:65534:---"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_default_acl_does_not_block_creation_or_repeated_edits() {
+    if !acl_tools_available() {
+        return;
+    }
+
+    for owner in ["rwx", "r-x", "rw-", "---"] {
+        for contents in [Some(VALID), None] {
+            let fixture = Fixture::new(contents);
+            let directory = fixture.config.parent().unwrap();
+            let original_acl = contents.map(|_| read_acl(&fixture.config));
+            set_acl(directory, &format!("d:u::{owner},d:g::---,d:o::---"));
+            let parent_acl = read_acl(directory);
+            assert_success(fixture.edit(
+                r#"test -s "$1"
+printf '[backup]\nkeep_days = 4\n' > "$1.new"
+mv "$1.new" "$1""#,
+            ));
+            assert_eq!(fs::read(&fixture.config).unwrap(), CHANGED_DAYS, "{owner}");
+            fixture.assert_clean();
+
+            assert_success(fixture.edit(r#"printf '[backup]\nkeep_days = 5\n' > "$1""#));
+            assert_eq!(
+                fs::read(&fixture.config).unwrap(),
+                b"[backup]\nkeep_days = 5\n"
+            );
+            let mode = if contents.is_some() { 0o640 } else { 0o600 };
+            assert_eq!(fs::metadata(&fixture.config).unwrap().mode() & 0o777, mode);
+            assert_eq!(
+                fs::metadata(directory.join(".config.lock")).unwrap().mode() & 0o777,
+                0o600
+            );
+            if let Some(acl) = original_acl {
+                assert_eq!(read_acl(&fixture.config), acl);
+            }
+            assert_eq!(read_acl(directory), parent_acl);
+            fixture.assert_clean();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acl_tools_available() -> bool {
+    if ["setfacl", "getfacl"].iter().any(|program| {
+        std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        eprintln!("Skipping POSIX ACL test: setfacl and getfacl are required");
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn set_acl(path: &std::path::Path, entry: &str) {
+    let output = std::process::Command::new("setfacl")
+        .args(["-m", entry])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(target_os = "linux")]
+fn read_acl(path: &std::path::Path) -> String {
+    let output = std::process::Command::new("getfacl")
+        .arg("-cpn")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]

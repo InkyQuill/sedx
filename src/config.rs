@@ -184,8 +184,16 @@ fn stage_config(path: &Path, content: &str) -> Result<NamedTempFile> {
     let mut staged = NamedTempFile::new_in(path.parent().context("Config path has no parent")?)?;
     // Drop inherited entries before setting the final mode, which can unmask them.
     #[cfg(target_os = "linux")]
-    linux_acl::replace(staged.as_file(), None)
-        .context("Cannot clear inherited configuration ACL")?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        linux_acl::replace(staged.as_file(), None)
+            .context("Cannot clear inherited configuration ACL")?;
+        // A default ACL can also remove the owner's access at creation.
+        staged
+            .as_file()
+            .set_permissions(Permissions::from_mode(0o600))?;
+    }
     staged.write_all(content.as_bytes())?;
     Ok(staged)
 }
@@ -222,11 +230,25 @@ mod linux_acl {
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
     const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
 
     fn acl_unavailable(error: &io::Error) -> bool {
         matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+    }
+
+    pub(super) fn clear_default(directory: &Path) -> io::Result<()> {
+        let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
+        // SAFETY: both strings are NUL-terminated. Do not follow a final symlink.
+        if unsafe { libc::lremovexattr(path.as_ptr(), c"system.posix_acl_default".as_ptr()) } < 0 {
+            let error = io::Error::last_os_error();
+            if !acl_unavailable(&error) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn read(file: &File) -> io::Result<Option<Vec<u8>>> {
@@ -362,7 +384,19 @@ fn save_config_text(path: &Path, original: Option<&ConfigSnapshot>, text: &str) 
     }
 
     // Use a stable lock path because successful saves replace the config inode.
-    let lock = path_policy::open_private_output(&parent.join(".config.lock"))?;
+    let lock_path = parent.join(".config.lock");
+    #[cfg(target_os = "linux")]
+    if path_policy::validate_file(&lock_path)?.is_none() {
+        // Publish the lock only after restoring owner access so other editors
+        // can open it as soon as it appears.
+        let staged = stage_config(&lock_path, "")?;
+        if let Err(error) = staged.persist_noclobber(&lock_path)
+            && error.error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+    }
+    let lock = path_policy::open_private_output(&lock_path)?;
     fs2::FileExt::lock_exclusive(&lock).context("Failed to lock the configuration")?;
     ensure_current_config(path, original)?;
 
@@ -410,6 +444,17 @@ pub(crate) fn edit_config_at(
         builder.permissions(Permissions::from_mode(0o700));
     }
     let workspace = builder.tempdir_in(&directory)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Restore owner traversal and prevent the draft and the editor's
+        // replacement files from inheriting the configuration directory's ACL.
+        std::fs::set_permissions(workspace.path(), Permissions::from_mode(0o700))
+            .context("Cannot set configuration draft directory permissions")?;
+        linux_acl::clear_default(workspace.path())
+            .context("Cannot clear inherited configuration draft directory ACL")?;
+    }
     let draft = workspace.path().join("config.toml");
     path_policy::open_private_output(&draft)?.write_all(initial_text.as_bytes())?;
 
