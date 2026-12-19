@@ -1,6 +1,6 @@
 use crate::path_policy::{
-    create_directory, create_private_directory, open_private_output, open_regular_file,
-    private_file_options, reject_parent_traversal, validate_directory, validate_file,
+    create_private_directory, open_private_output, open_regular_file, private_file_options,
+    reject_parent_traversal, validate_directory, validate_file,
 };
 use crate::terminal_text::{visible, visible_lines, visible_path};
 use anyhow::{Context, Result, ensure};
@@ -678,13 +678,17 @@ pub fn sedx_home() -> Result<PathBuf> {
 impl BackupManager {
     #[allow(dead_code)] // Public library entry point.
     pub fn new() -> Result<Self> {
-        Self::configured(None)
+        let manager = Self::configured(None)?;
+        manager.ensure_store()?;
+        Ok(manager)
     }
 
     /// Create a BackupManager with a custom backup directory
     #[allow(dead_code)] // Public library entry point.
     pub fn with_directory(dir: String) -> Result<Self> {
-        Self::with_path(&dir, crate::config::BackupConfig::default())
+        let manager = Self::with_path(&dir, crate::config::BackupConfig::default())?;
+        manager.ensure_store()?;
+        Ok(manager)
     }
 
     pub fn configured(directory: Option<String>) -> Result<Self> {
@@ -692,42 +696,52 @@ impl BackupManager {
     }
 
     pub fn configured_at(directory: Option<String>, state_dir: &Path) -> Result<Self> {
-        let config = crate::config::load_config_at(state_dir)?;
+        let config = crate::config::read_config_at(state_dir)?;
         crate::config::validate_config(&config)?;
         let policy = config.backup;
         if let Some(directory) = directory.or_else(|| policy.backup_dir.clone()) {
             Self::with_path(&directory, policy)
         } else {
-            Self::from_configured_root(&absolute(state_dir)?, Path::new(".sedx/backups"), policy)
+            Ok(Self::from_configured_path(
+                absolute(state_dir)?.join(".sedx/backups"),
+                policy,
+            ))
         }
     }
 
     fn with_path(dir: &str, policy: crate::config::BackupConfig) -> Result<Self> {
         let path = absolute(dir)?;
-        let parent = path
-            .parent()
-            .context("Backup directory must have a parent")?;
-        let name = path.file_name().context("Missing backup directory name")?;
-        Self::from_configured_root(parent, Path::new(name), policy)
+        ensure!(path.file_name().is_some(), "Missing backup directory name");
+        Ok(Self::from_configured_path(path, policy))
     }
 
-    fn from_configured_root(
-        root: &Path,
-        subdir: &Path,
+    fn from_configured_path(
+        legacy_backups_dir: PathBuf,
         policy: crate::config::BackupConfig,
-    ) -> Result<Self> {
-        // The configured root can be an OS alias (for example macOS /var).
-        // Resolve it once, then disallow symlinks inside the backup store.
-        if !root.try_exists()? {
-            create_directory(root)?;
-        }
-        let backups_dir = root.canonicalize()?.join(subdir);
-        create_directory(&backups_dir)?;
-        Ok(Self {
+    ) -> Self {
+        let backups_dir = crate::path_policy::resolve_system_directory_alias(&legacy_backups_dir);
+
+        Self {
             backups_dir,
-            legacy_backups_dir: root.join(subdir),
+            legacy_backups_dir,
             policy,
-        })
+        }
+    }
+
+    pub(crate) fn verify_store_trust(&self) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            if !crate::path_policy::trusted_store_path(&self.backups_dir, false)? {
+                return Ok(false);
+            }
+            crate::path_policy::validate_store_contents(&self.backups_dir)?;
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!(
+            "Cannot verify ownership and write access for backup store {} on this platform. Use a platform with store trust checks to manage verified backups.",
+            self.backups_dir.display()
+        )
     }
 
     /// Get the backup directory path
@@ -737,6 +751,7 @@ impl BackupManager {
 
     #[allow(dead_code)] // Public library entry point.
     pub fn create_backup(&mut self, expression: &str, files: &[PathBuf]) -> Result<String> {
+        self.ensure_store()?;
         let _lock = self.lock()?;
         let sources = files
             .iter()
@@ -779,6 +794,7 @@ impl BackupManager {
         paths: &[PathBuf],
         rewrites: &mut HashMap<&PathBuf, crate::file_processor::streaming::PreparedRewrite>,
     ) -> Result<String> {
+        self.ensure_store()?;
         let _lock = self.lock()?;
         let id = self.publish_snapshot(
             expression,
@@ -941,20 +957,57 @@ impl BackupManager {
         Ok(())
     }
 
+    fn ensure_store(&self) -> Result<()> {
+        if !self.verify_store_trust()? {
+            #[cfg(unix)]
+            crate::path_policy::trusted_store_path(&self.backups_dir, true)?;
+        }
+        Ok(())
+    }
+
     fn acquire_lock(&self) -> Result<fs::File> {
-        let lock = open_private_output(&self.backups_dir.join(".lock"))?;
+        ensure!(self.verify_store_trust()?, "No backups found");
+        let path = self.backups_dir.join(".lock");
+        let lock = open_private_output(&path)?;
         FileExt::lock_exclusive(&lock).context("Failed to lock the backup store")?;
+        ensure!(
+            self.verify_store_trust()?,
+            "Backup store disappeared while locking"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let locked = lock.metadata()?;
+            let current = fs::symlink_metadata(&path)?;
+            ensure!(
+                locked.dev() == current.dev() && locked.ino() == current.ino(),
+                "Backup store lock changed while waiting: {}",
+                path.display()
+            );
+        }
         Ok(lock)
     }
 
-    fn lock(&self) -> Result<(fs::File, Option<String>)> {
+    fn lock(&self) -> Result<fs::File> {
         let lock = self.acquire_lock()?;
+        self.check_old_restore_record()?;
+        self.recover_restore(None)?;
+        self.clean_abandoned_store_files()?;
+        Ok(lock)
+    }
+
+    fn check_old_restore_record(&self) -> Result<()> {
         #[cfg(unix)]
         ensure!(
             validate_file(&self.backups_dir.join(RESTORE_READ_RECORD))?.is_none(),
             "Backup store contains an interrupted permission change from an older SedX build. Manual recovery required: {}",
             visible_path(&self.backups_dir.join(RESTORE_READ_RECORD))
         );
+        Ok(())
+    }
+
+    fn clean_abandoned_store_files(&self) -> Result<()> {
         for entry in fs::read_dir(&self.backups_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -966,7 +1019,6 @@ impl BackupManager {
                 fs::remove_file(entry.path())?;
             }
         }
-        let recovered = self.recover_restore()?;
         for name in [".restored", ".pruned"] {
             let retired = self.backups_dir.join(name);
             if retired.try_exists()? {
@@ -974,10 +1026,10 @@ impl BackupManager {
                 fs::remove_dir_all(retired)?;
             }
         }
-        Ok((lock, recovered))
+        Ok(())
     }
 
-    fn recover_restore(&self) -> Result<Option<String>> {
+    fn recover_restore(&self, legacy_id: Option<&str>) -> Result<Option<String>> {
         let path = self.backups_dir.join(".restore");
         if validate_file(&path)?.is_none() {
             return Ok(None);
@@ -995,7 +1047,7 @@ impl BackupManager {
             return Ok(Some(journal.id));
         }
 
-        let entries = self.restore_entries(&journal.id)?;
+        let entries = self.restore_entries(&journal.id, legacy_id == Some(journal.id.as_str()))?;
         let ready = self.backups_dir.join(".restore-ready");
         if validate_file(&ready)?.is_some() {
             let ready: ReadyRestore = serde_json::from_reader(open_regular_file(&ready)?).context(
@@ -1040,26 +1092,62 @@ impl BackupManager {
         Ok(())
     }
 
+    #[allow(dead_code)] // Public library entry point.
     pub fn restore_backup(&self, id: &str) -> Result<()> {
+        self.restore_selected(id, false)
+    }
+
+    /// Restore the exact ID, optionally accepting an archive without a destination binding.
+    pub fn restore_selected(&self, id: &str, allow_legacy: bool) -> Result<()> {
         validate_backup_id(id)?;
-        let (_lock, recovered) = self.lock()?;
-        if recovered.as_deref() == Some(id) {
-            return Ok(());
-        }
-        self.restore_inner(id)
+        self.restore(Some(id), allow_legacy)?;
+        Ok(())
     }
 
     pub fn restore_latest(&self) -> Result<String> {
-        let (_lock, recovered) = self.lock()?;
-        if let Some(id) = recovered {
+        self.restore(None, false)
+    }
+
+    fn restore(&self, requested_id: Option<&str>, allow_legacy: bool) -> Result<String> {
+        let legacy_id = requested_id.filter(|_| allow_legacy);
+        ensure!(self.verify_store_trust()?, "No backups found");
+        // An imported store might never have had a lock. Check the archive
+        // before creating one, and repeat selection under the lock below.
+        if !self.backups_dir.join(".lock").try_exists()?
+            && !self.backups_dir.join(".restore").try_exists()?
+        {
+            self.select_restore(requested_id, allow_legacy)?;
+        }
+
+        let _lock = self.acquire_lock()?;
+        self.check_old_restore_record()?;
+        if let Some(id) = self.recover_restore(legacy_id)?
+            && requested_id.is_none_or(|requested| requested == id)
+        {
+            self.clean_abandoned_store_files()?;
             return Ok(id);
         }
-        let id = self.get_last_backup_id()?.context("No backups found")?;
-        self.restore_inner(&id)?;
+
+        let (id, entries) = self.select_restore(requested_id, allow_legacy)?;
+        self.clean_abandoned_store_files()?;
+        self.restore_inner(&id, &entries)?;
         Ok(id)
     }
 
-    fn restore_entries(&self, id: &str) -> Result<Vec<RestoreEntry>> {
+    fn select_restore(
+        &self,
+        id: Option<&str>,
+        allow_legacy: bool,
+    ) -> Result<(String, Vec<RestoreEntry>)> {
+        let id = match id {
+            Some(id) => id.to_owned(),
+            None => self.get_last_backup_id()?.context("No backups found")?,
+        };
+        let entries = self.restore_entries(&id, allow_legacy)?;
+        Ok((id, entries))
+    }
+
+    fn restore_entries(&self, id: &str, allow_legacy: bool) -> Result<Vec<RestoreEntry>> {
         let store = &self.backups_dir;
         let backup_dir = store.join(id);
         validate_directory(&backup_dir)
@@ -1069,6 +1157,10 @@ impl BackupManager {
             metadata.format_version <= ZSTD_FORMAT,
             "Unsupported backup format: {}",
             metadata.format_version
+        );
+        ensure!(
+            metadata.format_version >= BOUND_FORMAT || allow_legacy,
+            "Legacy backup {id} has no destination binding. Review its provenance and destinations with sedx backup show {id}, then use sedx rollback {id} --allow-legacy with the full ID."
         );
         self.validate_restore_entries(&backup_dir, store, metadata)
     }
@@ -1083,8 +1175,7 @@ impl BackupManager {
         sync_directory(&self.backups_dir)
     }
 
-    fn restore_inner(&self, id: &str) -> Result<()> {
-        let entries = self.restore_entries(id)?;
+    fn restore_inner(&self, id: &str, entries: &[RestoreEntry]) -> Result<()> {
         let journal = RestoreJournal {
             id: id.into(),
             token: Uuid::new_v4(),
@@ -1107,7 +1198,7 @@ impl BackupManager {
         let targets = match targets {
             Ok(targets) => targets,
             Err(error) => {
-                self.clean_restore_stages(&journal, &entries)?;
+                self.clean_restore_stages(&journal, entries)?;
                 self.clear_restore_journal()?;
                 return Err(error);
             }
@@ -1117,7 +1208,7 @@ impl BackupManager {
             targets,
         };
         self.write_restore_record(".restore-ready", &ready)?;
-        self.apply_restore(&journal, &entries, &ready, false)
+        self.apply_restore(&journal, entries, &ready, false)
     }
 
     fn apply_restore(
@@ -1378,7 +1469,9 @@ impl BackupManager {
     }
 
     fn read_backups(&self, for_rollback: bool) -> Result<Vec<BackupMetadata>> {
-        validate_directory(&self.backups_dir)?;
+        if !self.verify_store_trust()? {
+            return Ok(Vec::new());
+        }
         let mut backups = Vec::new();
 
         for entry in fs::read_dir(&self.backups_dir).with_context(|| {
@@ -1422,8 +1515,29 @@ impl BackupManager {
     }
 
     pub fn prune_policy(&self) -> Result<usize> {
+        if !self.verify_store_trust()? {
+            return Ok(0);
+        }
         let _lock = self.lock()?;
         self.cleanup_old_backups()
+    }
+
+    #[allow(dead_code, reason = "used by the CLI scheduler")]
+    pub(crate) fn maintenance(
+        &self,
+        record: impl FnOnce(&Result<usize>) -> Result<()>,
+    ) -> Result<usize> {
+        if !self.verify_store_trust()? {
+            return Ok(0);
+        }
+        let _lock = self.lock()?;
+        let result = self.cleanup_old_backups();
+        ensure!(
+            self.verify_store_trust()?,
+            "Backup store disappeared during maintenance"
+        );
+        record(&result)?;
+        result
     }
 
     pub fn store_status(
@@ -1434,7 +1548,6 @@ impl BackupManager {
         u64,
         &crate::config::BackupConfig,
     )> {
-        let _lock = self.acquire_lock()?;
         let StoreInventory {
             snapshots,
             reserved_slots,
@@ -1453,6 +1566,13 @@ impl BackupManager {
     }
 
     fn inventory(&self) -> Result<StoreInventory> {
+        if !self.verify_store_trust()? {
+            return Ok(StoreInventory {
+                snapshots: Vec::new(),
+                reserved_slots: 0,
+                reserved_bytes: 0,
+            });
+        }
         let mut snapshots = Vec::new();
         let mut unclassified_count = 0;
         let mut unclassified_bytes = 0u64;
@@ -1565,6 +1685,9 @@ impl BackupManager {
     /// Prune backups keeping only the N most recent ones
     #[allow(dead_code)] // Part of the public BackupManager API — lets library consumers enforce count-based retention.
     pub fn prune_backups(&self, keep_count: usize) -> Result<usize> {
+        if !self.verify_store_trust()? {
+            return Ok(0);
+        }
         let _lock = self.lock()?;
         let mut backups = self.list_backups()?;
         backups.sort_by_key(|b| b.timestamp);
@@ -1588,6 +1711,9 @@ impl BackupManager {
     }
 
     fn prune_backups_older_than_at(&self, days: i64, now: Timestamp) -> Result<usize> {
+        if !self.verify_store_trust()? {
+            return Ok(0);
+        }
         let _lock = self.lock()?;
         let seconds = days
             .checked_mul(86_400)
@@ -1742,7 +1868,11 @@ mod tests {
             ("raw", b"raw\r\n".as_slice()),
         ] {
             fs::write(&original, b"edited").unwrap();
-            manager.restore_backup(id).unwrap();
+            if id == "raw" {
+                manager.restore_selected(id, true).unwrap();
+            } else {
+                manager.restore_backup(id).unwrap();
+            }
             assert_eq!(fs::read(&original).unwrap(), expected);
         }
     }
@@ -2575,7 +2705,8 @@ mod tests {
         // Mutate the original so we can detect that restore ran.
         fs::write(&original, "after-edit").unwrap();
 
-        manager.restore_backup(&backup_id).unwrap();
+        assert!(manager.restore_backup(&backup_id).is_err());
+        manager.restore_selected(&backup_id, true).unwrap();
         assert_eq!(fs::read_to_string(&original).unwrap(), "pre-upgrade");
     }
 

@@ -76,7 +76,11 @@ fn run() -> Result<ExitCode> {
             list_width,
             json,
         } => {
-            let config = load_config();
+            let config = if !files.is_empty() && !no_backup {
+                backup_manager::sedx_home().and_then(|home| config::read_config_at(&home))
+            } else {
+                load_config()
+            };
             if let Ok(config) = &config {
                 match init_debug_logging(config.processing.debug.unwrap_or(false)) {
                     Ok(Some(path)) => {
@@ -125,8 +129,12 @@ fn run() -> Result<ExitCode> {
                 );
             }
         }
-        Args::Rollback { id, backup_dir } => {
-            rollback(&BackupManager::configured(backup_dir)?, id)?;
+        Args::Rollback {
+            id,
+            allow_legacy,
+            backup_dir,
+        } => {
+            rollback(&BackupManager::configured(backup_dir)?, id, allow_legacy)?;
         }
         Args::History { backup_dir } => {
             show_history(&BackupManager::configured(backup_dir)?)?;
@@ -143,7 +151,9 @@ fn run() -> Result<ExitCode> {
                 match action {
                     BackupAction::List { verbose } => backup_list(&manager, verbose)?,
                     BackupAction::Show { id } => backup_show(&manager, &id)?,
-                    BackupAction::Restore { id } => backup_restore(&manager, &id)?,
+                    BackupAction::Restore { id, allow_legacy } => {
+                        backup_restore(&manager, &id, allow_legacy)?
+                    }
                     BackupAction::Remove { id, force } => backup_remove(&manager, &id, force)?,
                     BackupAction::Prune {
                         keep,
@@ -154,6 +164,9 @@ fn run() -> Result<ExitCode> {
                     }
                     BackupAction::Status => show_status(&manager)?,
                     BackupAction::Schedule { action } => {
+                        if !matches!(action, cli::ScheduleAction::Disable) {
+                            manager.verify_store_trust()?;
+                        }
                         backup_schedule::run(manager.backups_dir(), action)?;
                     }
                     BackupAction::Maintenance { .. } => unreachable!(),
@@ -602,6 +615,10 @@ fn execute_command(
             Ok(None)
         } else {
             let manager = backup_manager::BackupManager::configured(backup_dir.clone())?;
+            // Create the default config only after the selected store passes
+            // the trust check. The edit revalidates the store under its lock.
+            manager.verify_store_trust()?;
+            load_config()?;
             manager
                 .edit_with_backup(expression, &files_to_apply, &mut prepared_rewrites)
                 .map(Some)
@@ -962,9 +979,9 @@ fn contains_quit(commands: &[Command]) -> bool {
     })
 }
 
-fn rollback(bm: &BackupManager, id: Option<String>) -> Result<()> {
+fn rollback(bm: &BackupManager, id: Option<String>, allow_legacy: bool) -> Result<()> {
     if let Some(id) = id {
-        bm.restore_backup(&id)?;
+        bm.restore_selected(&id, allow_legacy)?;
     } else {
         bm.restore_latest()?;
     }
@@ -1059,8 +1076,8 @@ fn backup_show(bm: &BackupManager, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn backup_restore(bm: &BackupManager, id: &str) -> Result<()> {
-    bm.restore_backup(id)?;
+fn backup_restore(bm: &BackupManager, id: &str, allow_legacy: bool) -> Result<()> {
+    bm.restore_selected(id, allow_legacy)?;
     println!("Restore successful.");
     Ok(())
 }

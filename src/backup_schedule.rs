@@ -12,17 +12,17 @@ use tempfile::NamedTempFile;
 const LAST_RUN: &str = ".last-maintenance";
 
 pub fn maintenance(manager: &BackupManager) -> Result<()> {
-    let result = manager.prune_policy();
-    let message = match &result {
-        Ok(count) => format!("Pruned {count} backups"),
-        Err(error) => format!("Failed: {error:#}"),
-    };
-    write_atomic(
-        &manager.backups_dir().join(LAST_RUN),
-        &format!("{} {message}\n", Timestamp::now()),
-    )?;
-    result?;
-    println!("{message}");
+    let removed = manager.maintenance(|result| {
+        let message = match result {
+            Ok(count) => format!("Pruned {count} backups"),
+            Err(error) => format!("Failed: {error:#}"),
+        };
+        write_atomic(
+            &manager.backups_dir().join(LAST_RUN),
+            &format!("{} {message}\n", Timestamp::now()),
+        )
+    })?;
+    println!("Pruned {removed} backups");
     Ok(())
 }
 
@@ -46,7 +46,9 @@ pub fn run(store: &Path, action: ScheduleAction) -> Result<()> {
     ];
     println!("Scheduled backup directory: {}", visible_path(store));
     if matches!(action, ScheduleAction::Status) {
-        if let Some(last) = crate::path_policy::validate_file(&store.join(LAST_RUN))? {
+        if store.try_exists()?
+            && let Some(last) = crate::path_policy::validate_file(&store.join(LAST_RUN))?
+        {
             if last.len() < 65_536 {
                 let record = fs::read_to_string(store.join(LAST_RUN))?;
                 let (message, ending) = record

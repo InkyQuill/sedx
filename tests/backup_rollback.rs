@@ -906,7 +906,7 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
             .stdout(predicate::str::contains(canonical));
         std::fs::write(&file, b"legacy bar\n").unwrap();
         sedx_isolated(home.path())
-            .args(["backup", "restore", id])
+            .args(["backup", "restore", id, "--allow-legacy"])
             .assert()
             .success();
         assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
@@ -989,8 +989,47 @@ fn legacy_backup_works_alongside_new_backup() {
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy bar\n");
+    legacy["timestamp"] = Value::from("2099-01-01T00:00:00Z");
+    std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
     sedx_isolated(home.path())
-        .args(["backup", "restore", &legacy_id])
+        .args(["--streaming", "-B", "s/bar/baz/"])
+        .arg(&file)
+        .assert()
+        .success();
+    let lock = backups_dir(home.path()).join(".lock");
+    std::fs::remove_file(&lock).unwrap();
+    for args in [
+        vec!["rollback"],
+        vec!["rollback", &legacy_id],
+        vec!["backup", "restore", &legacy_id],
+    ] {
+        sedx_isolated(home.path())
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("has no destination binding"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"legacy baz\n");
+        assert!(legacy_dir.exists());
+        assert!(!lock.exists());
+    }
+    let legacy_prefix = &legacy_id[..legacy_id.len() - 1];
+    sedx_isolated(home.path())
+        .args(["backup", "show", legacy_prefix])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&legacy_id));
+    for action in [&["backup", "restore"][..], &["rollback"]] {
+        sedx_isolated(home.path())
+            .args(action)
+            .args([legacy_prefix, "--allow-legacy"])
+            .assert()
+            .code(1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"legacy baz\n");
+        assert!(legacy_dir.exists());
+        assert!(!lock.exists());
+    }
+    sedx_isolated(home.path())
+        .args(["backup", "restore", &legacy_id, "--allow-legacy"])
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy foo\n");
@@ -1096,7 +1135,7 @@ fn restore_pre_port_main_archive(repeated_input: bool) {
     )
     .unwrap();
     sedx_isolated(&root)
-        .args(["backup", "restore", &id])
+        .args(["backup", "restore", &id, "--allow-legacy"])
         .assert()
         .success();
     for (name, _, original) in fixtures {
@@ -1519,6 +1558,21 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                             }
                             _ => unreachable!(),
                         }
+                        if format != "zstd" {
+                            if !matches!(entry, "rollback" | "restore") {
+                                command
+                                    .assert()
+                                    .code(1)
+                                    .stderr(predicate::str::contains("has no destination binding"));
+                                assert!(archive.exists() && store.join(".restore-ready").exists());
+                                assert_eq!(fs::read_to_string(&paths[0]).unwrap(), original[0]);
+                                continue;
+                            }
+                            if entry == "rollback" {
+                                command.arg(&id);
+                            }
+                            command.arg("--allow-legacy");
+                        }
                         if permissions != 0o600 {
                             command
                                 .assert()
@@ -1655,6 +1709,12 @@ fn restore_keeps_staged_and_recreated_files_private() {
                             command.arg("rollback");
                         } else {
                             command.args(["backup", "restore", &id]);
+                        }
+                        if format != "zstd" {
+                            if entry == "rollback" {
+                                command.arg(&id);
+                            }
+                            command.arg("--allow-legacy");
                         }
                         // SAFETY: the child performs only async-signal-safe libc calls before exec.
                         unsafe {
