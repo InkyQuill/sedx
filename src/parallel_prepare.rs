@@ -56,7 +56,13 @@ impl ReplacementGrowth {
         growth
     }
 
-    pub(crate) fn working_set(&self, path: &Path, input: u64, budget: u64) -> u64 {
+    pub(crate) fn working_set(
+        &self,
+        path: &Path,
+        binding: Option<path_policy::OperandBinding>,
+        input: u64,
+        budget: u64,
+    ) -> u64 {
         // Allow for vectors and allocations of input records, edits, emitted
         // records, line changes, context and finished previews. Each explicit
         // print can retain another record per source line.
@@ -73,7 +79,7 @@ impl ReplacementGrowth {
         } else {
             // Read only enough to decide whether this file must run alone.
             // Let the processor report any I/O failure in operand order.
-            match count_lines(path, input, line_limit) {
+            match count_lines(path, binding, input, line_limit) {
                 Some(lines) => lines,
                 None => return u64::MAX,
             }
@@ -97,8 +103,13 @@ impl ReplacementGrowth {
     }
 }
 
-fn count_lines(path: &Path, size: u64, limit: u64) -> Option<u64> {
-    let mut reader = path_policy::open_input(path)
+fn count_lines(
+    path: &Path,
+    binding: Option<path_policy::OperandBinding>,
+    size: u64,
+    limit: u64,
+) -> Option<u64> {
+    let mut reader = path_policy::open_bound_input(path, binding)
         .ok()?
         .take(size.saturating_add(1));
     let mut buffer = [0; 32 * 1024];

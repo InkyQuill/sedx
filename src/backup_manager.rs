@@ -1,8 +1,5 @@
-use crate::metadata_limits::{MetadataLimit, check_bytes, read_bytes};
-use crate::path_policy::{
-    create_private_directory, open_private_output, open_regular_file, private_file_options,
-    reject_parent_traversal, validate_directory, validate_file,
-};
+use crate::metadata_limits::{MetadataLimit, check_bytes, read_open_file};
+use crate::path_policy::{self, FileIdentity, reject_parent_traversal};
 use crate::terminal_text::{visible, visible_lines, visible_path};
 use anyhow::{Context, Result, ensure};
 use flate2::bufread::GzDecoder;
@@ -15,8 +12,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write, copy as io_copy};
 use std::path::{Component, Path, PathBuf, absolute};
-use std::sync::LazyLock;
-use tempfile::NamedTempFile;
+use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 const GZ_EXT: &str = ".gz";
@@ -43,12 +39,20 @@ const BINDING_PREFIX: &[u8] = b"sedx-backup-v1:";
 
 const ARCHIVE_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 const RESTORE_JOURNAL_BYTES: u64 = 64 * 1024;
+const RESTORE_PARENT_RECORD: &str = ".restore-parents";
+const RESTORE_PARENT_BYTES: u64 = 2 * 1024 * 1024;
 const READY_RESTORE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_METADATA_ENTRIES: usize = 32_768;
 const ENTRY_LIMIT_MESSAGE: &str = "Metadata entry limit exceeded";
 
-fn read_json_record<T: de::DeserializeOwned>(path: &Path, limit: u64, kind: &str) -> Result<T> {
-    let bytes = read_bytes(path, limit)?;
+fn read_json_record_in<T: de::DeserializeOwned>(
+    file: &fs::File,
+    path: &Path,
+    limit: u64,
+    kind: &str,
+) -> Result<T> {
+    let bytes = read_open_file(file, path, limit)
+        .with_context(|| format!("Cannot read {}", visible_path(path)))?;
     let json = std::str::from_utf8(&bytes)
         .with_context(|| format!("Invalid UTF-8 in {}", visible_path(path)))?;
     serde_json::from_str(json)
@@ -64,6 +68,16 @@ fn read_json_record<T: de::DeserializeOwned>(path: &Path, limit: u64, kind: &str
             }
         })
         .with_context(|| format!("Failed to parse {kind} at {}", visible_path(path)))
+}
+
+#[cfg(test)]
+fn read_json_record<T: de::DeserializeOwned>(path: &Path, limit: u64, kind: &str) -> Result<T> {
+    read_json_record_in(
+        &crate::path_policy::open_regular_file(path)?,
+        path,
+        limit,
+        kind,
+    )
 }
 
 fn deserialize_metadata_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -190,11 +204,10 @@ impl<W: Write> Write for LimitedOutput<W> {
 
 fn zstd_copy(
     reader: &mut impl Read,
-    dst: &Path,
+    dest: fs::File,
     binding: &[u8],
     remaining: u64,
 ) -> Result<PayloadIntegrity> {
-    let dest = private_file_options().create_new(true).open(dst)?;
     let mut encoder = zstd::stream::write::Encoder::new(
         LimitedOutput {
             inner: BufWriter::new(dest),
@@ -209,7 +222,8 @@ fn zstd_copy(
     dest.sync_all()?;
 
     let mut compressed = blake3::Hasher::new();
-    let mut source = BufReader::new(open_regular_file(dst)?);
+    dest.rewind()?;
+    let mut source = BufReader::new(dest);
     let compressed_size = copy_and_hash(&mut source, &mut std::io::sink(), &mut compressed)?;
     let integrity = PayloadIntegrity {
         codec: Codec::Zstd,
@@ -281,18 +295,17 @@ fn copy_payload(
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 fn is_store_temp(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
     })
+}
+
+fn is_store_temp_name(name: &str, prefix: &str) -> bool {
+    is_store_temp(name, prefix)
+        || name.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 pub(crate) fn apply_prepared(
@@ -326,90 +339,19 @@ pub(crate) fn apply_prepared(
     Ok(())
 }
 
-fn archive_size(path: &Path) -> Result<u64> {
+fn archive_size(directory: &fs::File, path: &Path) -> Result<u64> {
     let mut bytes = 0u64;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_file() {
-            bytes = bytes.saturating_add(entry.metadata()?.len());
-        } else if kind.is_dir() {
-            bytes = bytes.saturating_add(archive_size(&entry.path())?);
+    for name in path_policy::directory_names(directory)? {
+        let path = path.join(name);
+        let metadata = path_policy::entry_metadata_in(directory, &path)?
+            .context("Archive member disappeared")?;
+        if metadata.is_file() && !path_policy::is_link(&metadata) {
+            bytes = bytes.saturating_add(metadata.len());
+        } else if let Some(child) = path_policy::directory_in(directory, &path)? {
+            bytes = bytes.saturating_add(archive_size(&child, &path)?);
         }
     }
     Ok(bytes)
-}
-
-fn archive_members(dir: &Path) -> Result<HashSet<OsString>> {
-    fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<_>>()
-        .with_context(|| format!("Cannot list backup directory: {}", visible_path(dir)))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // Both paths are live, NUL-terminated strings. Use the syscall on Linux
-    // so the binary doesn't require a newer glibc for the renameat2 wrapper.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result =
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(windows)]
-fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    let source = wide(source);
-    let destination = wide(destination);
-    // Both paths are live, NUL-terminated strings. Zero flags disallow
-    // replacing the destination or falling back to a copy.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn publish_archive(source: &Path, destination: &Path) -> std::io::Result<()> {
-    // Protect existing empty directories. A competing publisher's completed
-    // archive is nonempty and cannot be replaced by a directory rename.
-    match fs::symlink_metadata(destination) {
-        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::rename(source, destination)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn validate_backup_id(id: &str) -> Result<()> {
@@ -424,31 +366,46 @@ fn validate_backup_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_destination(path: &Path, store: &Path) -> Result<Option<fs::Metadata>> {
+fn restore_directory(path: &Path, store: &Path) -> Result<fs::File> {
     reject_parent_traversal(path)?;
     ensure!(
         path.is_absolute() && matches!(path.components().next_back(), Some(Component::Normal(_))),
         "Expected an absolute restore destination: {}",
         visible_path(path)
     );
-    let parent = path
-        .parent()
-        .context("Restore destination must have a parent")?;
-    let metadata = validate_file(path)?;
-    let resolved = parent
-        .canonicalize()?
-        .join(path.file_name().context("Missing restore filename")?);
+    let directory = path_policy::open_output_parent(path)?;
+    let resolved = path_policy::verified_output_location(&directory, path)?;
     ensure!(
         !resolved.starts_with(store),
         "Restore destination is inside the backup store: {}",
         visible_path(path)
     );
-    Ok(metadata)
+    Ok(directory)
+}
+
+fn validate_destination(path: &Path, store: &Path) -> Result<Option<fs::Metadata>> {
+    let directory = restore_directory(path, store)?;
+    path_policy::inspect_output_in(&directory, path)?
+        .map(|file| file.metadata().map_err(Into::into))
+        .transpose()
+}
+
+struct LockedStore {
+    _lock: fs::File,
+    directory: fs::File,
+}
+
+struct RestoreArchive {
+    directory: fs::File,
+    entries: Vec<RestoreEntry>,
 }
 
 struct RestoreEntry {
     destination: PathBuf,
+    destination_parent: FileIdentity,
     source: PathBuf,
+    source_parent: Arc<fs::File>,
+    source_identity: FileIdentity,
     compressed: bool,
     binding: Option<Vec<u8>>,
     integrity: Option<PayloadIntegrity>,
@@ -458,6 +415,31 @@ struct RestoreEntry {
 struct RestoreJournal {
     id: String,
     token: Uuid,
+    #[serde(default)]
+    bound_parents: bool,
+    #[serde(skip)]
+    parents: Option<Vec<FileIdentity>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestoreParents {
+    token: Uuid,
+    #[serde(deserialize_with = "deserialize_metadata_entries")]
+    directories: Vec<FileIdentity>,
+}
+
+impl RestoreJournal {
+    fn verify_parent(&self, index: usize, directory: &fs::File, destination: &Path) -> Result<()> {
+        if let Some(parents) = &self.parents {
+            ensure!(
+                parents.get(index) == Some(&FileIdentity::of(directory)?),
+                "Restore parent changed: {}. Backup {} retained.",
+                visible_path(destination),
+                self.id
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -513,10 +495,6 @@ impl RestoreFileState {
         let mut hasher = blake3::Hasher::new();
         copy_and_hash(&mut BufReader::new(file), &mut std::io::sink(), &mut hasher)?;
         Ok(hasher.finalize().to_hex().to_string())
-    }
-
-    fn read(path: &Path) -> Result<Self> {
-        Self::read_open_file(&open_regular_file(path)?)
     }
 
     fn read_open_file(file: &fs::File) -> Result<Self> {
@@ -591,21 +569,25 @@ impl RestoreEntry {
             .with_file_name(format!(".sedx-restore-{token}-{index}"))
     }
 
-    fn destination_state(&self, store: &Path, pending: bool) -> Result<Option<RestoreFileState>> {
-        validate_destination(&self.destination, store)?
-            .map(|_| {
-                let file = if pending {
-                    crate::path_policy::open_edit_target(&self.destination)?
-                } else {
-                    open_regular_file(&self.destination)?
-                };
-                RestoreFileState::read_open_file(&file)
-            })
+    fn destination_state(
+        &self,
+        directory: &fs::File,
+        pending: bool,
+    ) -> Result<Option<RestoreFileState>> {
+        path_policy::read_restore_file_in(directory, &self.destination, pending)?
+            .map(|file| RestoreFileState::read_open_file(&file))
             .transpose()
     }
 
     fn decode(&self, mut out: impl Write) -> Result<()> {
-        let source = open_regular_file(&self.source)?;
+        let source =
+            path_policy::read_restore_file_in(&self.source_parent, &self.source, false)?
+                .with_context(|| format!("Backup file missing: {}", visible_path(&self.source)))?;
+        ensure!(
+            FileIdentity::of(&source)? == self.source_identity,
+            "Backup payload changed: {}",
+            visible_path(&self.source)
+        );
         if let Some(integrity) = &self.integrity {
             let mut reader = BufReader::new(source);
             let mut compressed = blake3::Hasher::new();
@@ -630,30 +612,44 @@ impl RestoreEntry {
         Ok(())
     }
 
-    fn stage(&self, path: &Path, store: &Path) -> Result<RestoreTarget> {
-        let before = self.destination_state(store, true)?;
-        let metadata = validate_destination(&self.destination, store)?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+    fn stage(
+        &self,
+        path: &Path,
+        store: &Path,
+        journal: &RestoreJournal,
+        index: usize,
+    ) -> Result<(RestoreTarget, FileIdentity)> {
+        let directory = restore_directory(&self.destination, store)?;
+        journal.verify_parent(index, &directory, &self.destination)?;
+        let destination = path_policy::read_restore_file_in(&directory, &self.destination, true)?;
+        let before = destination
+            .as_ref()
+            .map(RestoreFileState::read_open_file)
+            .transpose()?;
+        let mut file = path_policy::create_restore_file_in(&directory, path)?;
+        let identity = FileIdentity::of(&file)?;
+        let result = (|| {
+            self.decode(&mut file)?;
+            file.rewind()?;
+            let digest = RestoreFileState::digest(&file)?;
+            if let Some(destination) = destination {
+                file.set_permissions(destination.metadata()?.permissions())?;
+            }
+            file.sync_all()?;
+            path_policy::sync_open_directory(&directory)?;
+            Ok((
+                RestoreTarget {
+                    destination: self.destination.clone(),
+                    before,
+                    after: RestoreFileState::from_metadata(&file.metadata()?, Some(digest)),
+                },
+                identity,
+            ))
+        })();
+        if result.is_err() {
+            path_policy::clean_owned_stage(&directory, path, identity)?;
         }
-        let mut file = options.open(path)?;
-        self.decode(&mut file)?;
-        file.rewind()?;
-        let digest = RestoreFileState::digest(&file)?;
-        if let Some(metadata) = metadata {
-            file.set_permissions(metadata.permissions())?;
-        }
-        file.sync_all()?;
-        sync_directory(path.parent().context("Restore stage has no parent")?)?;
-        Ok(RestoreTarget {
-            destination: self.destination.clone(),
-            before,
-            after: RestoreFileState::from_metadata(&file.metadata()?, Some(digest)),
-        })
+        result
     }
 }
 
@@ -723,6 +719,8 @@ pub(crate) struct StoreInventory {
     reserved_bytes: u64,
     limit_error: Option<anyhow::Error>,
 }
+
+type BackupList = (Vec<(BackupMetadata, FileIdentity)>, Option<anyhow::Error>);
 
 fn warn_cleanup(error: &anyhow::Error) {
     eprintln!(
@@ -842,13 +840,18 @@ impl BackupManager {
     }
 
     pub(crate) fn verify_store_trust(&self) -> Result<bool> {
+        self.open_trusted_store()
+            .map(|directory| directory.is_some())
+    }
+
+    fn open_trusted_store(&self) -> Result<Option<fs::File>> {
         #[cfg(unix)]
         {
-            if !crate::path_policy::trusted_store_path(&self.backups_dir, false)? {
-                return Ok(false);
+            let directory = path_policy::trusted_store_directory(&self.backups_dir, false)?;
+            if let Some(directory) = &directory {
+                path_policy::validate_store_contents(directory, &self.backups_dir)?;
             }
-            crate::path_policy::validate_store_contents(&self.backups_dir)?;
-            Ok(true)
+            Ok(directory)
         }
         #[cfg(not(unix))]
         anyhow::bail!(
@@ -865,26 +868,37 @@ impl BackupManager {
     #[allow(dead_code)] // Public library entry point.
     pub fn create_backup(&mut self, expression: &str, files: &[PathBuf]) -> Result<String> {
         self.ensure_store()?;
-        let _lock = self.lock()?;
-        let sources = files
-            .iter()
-            .filter_map(|path| match crate::path_policy::validate_operand(path) {
-                Ok(Some(_)) => Some(Ok(path)),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let lock = self.lock()?;
+        let mut sources = HashMap::new();
+        let mut order = Vec::new();
+        for path in files {
+            if let Some((original, binding, _)) = path_policy::resolve_operand(path, false)? {
+                if let Some(previous) = sources.insert(original.clone(), binding) {
+                    ensure!(
+                        previous == binding,
+                        "Backup source changed: {}",
+                        visible_path(&original)
+                    );
+                } else {
+                    order.push(original);
+                }
+            }
+        }
         let id = self.publish_snapshot(
+            &lock.directory,
             expression,
-            sources,
-            |path| crate::path_policy::open_input(path),
-            |path, id| {
-                let metadata = Self::read_archive_metadata(path, id)?;
+            &order,
+            |path| path_policy::open_bound_input(path, sources.get(path).copied()),
+            |archive, path, id| {
+                let metadata = Self::read_archive_metadata_in(archive, path, id)?;
                 for file in metadata.files {
                     let integrity = file.integrity.context("Missing zstd integrity metadata")?;
                     let key = binding(id, &file.backup_path, &file.original_path)?;
                     let mut hash = payload_hasher(&key);
-                    let mut source = BufReader::new(open_regular_file(&file.original_path)?);
+                    let mut source = BufReader::new(path_policy::open_bound_input(
+                        &file.original_path,
+                        sources.get(&file.original_path).copied(),
+                    )?);
                     let size = copy_and_hash(&mut source, &mut std::io::sink(), &mut hash)?;
                     ensure!(
                         size == integrity.original_size
@@ -896,7 +910,7 @@ impl BackupManager {
                 Ok(())
             },
         )?;
-        match self.cleanup_old_backups() {
+        match self.cleanup_old_backups(&lock.directory) {
             Err(error) if error.is::<MetadataLimit>() => warn_cleanup(&error),
             result => {
                 result?;
@@ -913,8 +927,9 @@ impl BackupManager {
         rewrites: &mut HashMap<&PathBuf, crate::file_processor::streaming::PreparedRewrite>,
     ) -> Result<String> {
         self.ensure_store()?;
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         let id = self.publish_snapshot(
+            &lock.directory,
             expression,
             paths,
             |path| {
@@ -923,7 +938,7 @@ impl BackupManager {
                     .context("Missing prepared file rewrite")?
                     .original_for_backup()
             },
-            |_, _| {
+            |_, _, _| {
                 let mut space = crate::batch_resources::ApplySpace::default();
                 for path in paths {
                     rewrites
@@ -935,7 +950,7 @@ impl BackupManager {
             },
         )?;
         apply_prepared(paths, rewrites, Some(&id))?;
-        if let Err(error) = self.cleanup_old_backups() {
+        if let Err(error) = self.cleanup_old_backups(&lock.directory) {
             warn_cleanup(&error);
         }
         Ok(id)
@@ -943,16 +958,18 @@ impl BackupManager {
 
     fn publish_snapshot<'a>(
         &self,
+        directory: &fs::File,
         expression: &str,
         sources: impl IntoIterator<Item = &'a PathBuf>,
         open_source: impl Fn(&PathBuf) -> Result<fs::File>,
-        verify_sources: impl FnOnce(&Path, &str) -> Result<()>,
+        verify_sources: impl FnOnce(&fs::File, &Path, &str) -> Result<()>,
     ) -> Result<String> {
         let store = &self.backups_dir;
         let mut originals = Vec::new();
         let mut seen = HashSet::new();
         for path in sources {
-            let original = path.canonicalize()?;
+            let (original, _, _) = path_policy::resolve_operand(path, false)?
+                .with_context(|| format!("Source file disappeared: {}", visible_path(path)))?;
             if seen.insert(original.clone()) {
                 ensure!(
                     originals.len() < MAX_METADATA_ENTRIES,
@@ -965,9 +982,7 @@ impl BackupManager {
             }
         }
 
-        // A ready journal stores each destination once, plus two file states.
-        // Each state contains a fixed-size digest and bounded-width integers.
-        // Reserve 1 KiB per target for both states, keys, and delimiters.
+        // A ready journal stores each destination once plus two fixed-width file states.
         let mut ready_budget = LimitedOutput {
             inner: std::io::sink(),
             remaining: READY_RESTORE_BYTES - 1024 * (originals.len() as u64 + 1),
@@ -977,78 +992,79 @@ impl BackupManager {
                 .context("Destination paths exceed the restore journal budget. Split the batch.")?;
         }
 
-        // Generate unique backup ID with millisecond precision for deterministic sorting
         let id = format!(
             "{}-{}",
             Timestamp::now().strftime("%Y%m%d-%H%M%S%3f"),
             Uuid::new_v4().to_string().split_at(8).0
         );
         let backup_dir = store.join(&id);
-        // The dot puts staging directories outside the backup ID namespace,
-        // including when a killed process leaves one behind.
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".backup-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let staging = builder
-            .tempdir_in(store)
+        let staging = store.join(format!(".backup-{}", Uuid::new_v4().simple()));
+        let archive = path_policy::create_private_directory_in(directory, &staging)
             .context("Failed to create backup staging directory")?;
+        let identity = FileIdentity::of(&archive)?;
         let retry = "Check available space or raise [backup].max_size_gb / keep_operations. To skip the backup explicitly, retry with --no-backup --force.";
-        Self::write_archive(
-            &id,
-            expression,
-            staging.path(),
-            originals,
-            open_source,
-            self.policy.max_bytes(),
-        )
-        .context(retry)?;
-        let bytes = archive_size(staging.path())?;
-        let StoreInventory {
-            reserved_slots,
-            reserved_bytes,
-            snapshots,
-            limit_error,
-        } = self.inventory()?;
-        if let Some(error) = limit_error {
-            let total_bytes = snapshots.iter().fold(reserved_bytes, |total, (_, bytes)| {
-                total.saturating_add(*bytes)
-            });
-            if total_bytes.saturating_add(bytes) > self.policy.max_bytes()
-                || snapshots.len().saturating_add(reserved_slots) >= self.policy.keep_operations
-            {
-                return Err(error).context(
-                    "The snapshot cannot fit without pruning the incomplete backup inventory",
-                );
+        let outcome = (|| {
+            Self::write_archive(
+                &id,
+                expression,
+                &archive,
+                &staging,
+                originals,
+                open_source,
+                self.policy.max_bytes(),
+            )
+            .context(retry)?;
+            let bytes = archive_size(&archive, &staging)?;
+            let StoreInventory {
+                snapshots,
+                reserved_slots,
+                reserved_bytes,
+                limit_error,
+            } = self.inventory_in(directory)?;
+            if let Some(error) = limit_error {
+                let total_bytes = snapshots.iter().fold(reserved_bytes, |total, (_, bytes)| {
+                    total.saturating_add(*bytes)
+                });
+                if total_bytes.saturating_add(bytes) > self.policy.max_bytes()
+                    || snapshots.len().saturating_add(reserved_slots) >= self.policy.keep_operations
+                {
+                    return Err(error).context(
+                        "The snapshot cannot fit without pruning the incomplete backup inventory",
+                    );
+                }
             }
+            ensure!(
+                bytes.saturating_add(reserved_bytes) <= self.policy.max_bytes()
+                    && reserved_slots < self.policy.keep_operations,
+                "Snapshot needs {bytes} bytes and one operation slot. Unreadable or unsupported snapshots reserve {reserved_bytes} bytes and {reserved_slots} slots. The configured limits cannot fit the operation. {retry}"
+            );
+            verify_sources(&archive, &staging, &id)?;
+            path_policy::sync_open_directory(&archive)?;
+            path_policy::retire_directory_in(directory, &archive, &staging, &backup_dir)
+                .with_context(|| {
+                    format!("Failed to publish backup: {}", visible_path(&backup_dir))
+                })?;
+            path_policy::sync_open_directory(directory)
+        })();
+        drop(archive);
+        if outcome.is_err() && path_policy::directory_in(directory, &staging)?.is_some() {
+            path_policy::remove_directory_tree_in(directory, &staging, Some(identity))?;
         }
-        ensure!(
-            bytes.saturating_add(reserved_bytes) <= self.policy.max_bytes()
-                && reserved_slots < self.policy.keep_operations,
-            "Snapshot needs {bytes} bytes and one operation slot. Unreadable or unsupported snapshots reserve {reserved_bytes} bytes and {reserved_slots} slots. The configured limits cannot fit the operation. {retry}"
-        );
-        verify_sources(staging.path(), &id)?;
-        sync_directory(staging.path())?;
-        publish_archive(staging.path(), &backup_dir)
-            .with_context(|| format!("Failed to publish backup: {}", visible_path(&backup_dir)))?;
-        let _ = staging.keep();
-        sync_directory(store)?;
-
+        outcome?;
         Ok(id)
     }
 
     fn write_archive(
         id: &str,
         expression: &str,
+        directory: &fs::File,
         backup_dir: &Path,
         original_paths: Vec<(PathBuf, &PathBuf)>,
         open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         mut remaining: u64,
     ) -> Result<()> {
-        create_private_directory(&backup_dir.join(PAYLOADS_DIR))?;
+        let payloads =
+            path_policy::create_private_directory_in(directory, &backup_dir.join(PAYLOADS_DIR))?;
         let mut files = Vec::with_capacity(original_paths.len());
         for (index, (original_path, source_path)) in original_paths.into_iter().enumerate() {
             let source = open_source(source_path).with_context(|| {
@@ -1058,12 +1074,13 @@ impl BackupManager {
                 )
             })?;
             let backup_path = entry_name(index, ZSTD_FORMAT);
-            let disk_limit = fs2::available_space(backup_dir)?;
+            let dest =
+                path_policy::create_restore_file_in(&payloads, &backup_dir.join(&backup_path))?;
             let integrity = zstd_copy(
                 &mut BufReader::new(source),
-                &backup_dir.join(&backup_path),
+                dest,
                 &binding(id, &backup_path, &original_path)?,
-                remaining.min(disk_limit),
+                remaining.min(path_policy::directory_available_space(directory)?),
             )
             .with_context(|| format!("Failed to backup file: {}", visible_path(&original_path)))?;
 
@@ -1077,7 +1094,7 @@ impl BackupManager {
             });
         }
 
-        sync_directory(&backup_dir.join(PAYLOADS_DIR))?;
+        path_policy::sync_open_directory(&payloads)?;
         let metadata = BackupMetadata {
             id: id.into(),
             format_version: ZSTD_FORMAT,
@@ -1085,23 +1102,23 @@ impl BackupManager {
             expression: expression.into(),
             files,
         };
-        let disk_limit = fs2::available_space(backup_dir)?;
-        let mut file = NamedTempFile::new_in(backup_dir)?;
-        let mut output = LimitedOutput {
-            inner: BufWriter::new(&mut file),
-            remaining: remaining.min(disk_limit).min(ARCHIVE_METADATA_BYTES),
-        };
-        serde_json::to_writer_pretty(&mut output, &metadata).with_context(|| {
-            format!(
-                "Failed to serialize metadata for {} within its {ARCHIVE_METADATA_BYTES}-byte limit and available storage budget. Reduce the script size or split the batch.",
-                visible_path(&backup_dir.join("operation.json"))
-            )
-        })?;
-        output.flush().context("Failed to serialize metadata")?;
-        drop(output);
-        file.as_file().sync_all()?;
-        file.persist_noclobber(backup_dir.join("operation.json"))
-            .context("Failed to publish backup metadata")?;
+        let disk_limit = path_policy::directory_available_space(directory)?;
+        let metadata_path = backup_dir.join("operation.json");
+        let mut file = path_policy::create_restore_file_in(directory, &metadata_path)?;
+        {
+            let mut output = LimitedOutput {
+                inner: BufWriter::new(&mut file),
+                remaining: remaining.min(disk_limit).min(ARCHIVE_METADATA_BYTES),
+            };
+            serde_json::to_writer_pretty(&mut output, &metadata).with_context(|| {
+                format!(
+                    "Failed to serialize metadata for {} within its {ARCHIVE_METADATA_BYTES}-byte limit and available storage budget. Reduce the script size or split the batch.",
+                    visible_path(&metadata_path)
+                )
+            })?;
+            output.flush().context("Failed to serialize metadata")?;
+        }
+        file.sync_all()?;
         Ok(())
     }
 
@@ -1113,118 +1130,162 @@ impl BackupManager {
         Ok(())
     }
 
-    fn acquire_lock(&self) -> Result<fs::File> {
-        ensure!(self.verify_store_trust()?, "No backups found");
+    fn acquire_lock(&self) -> Result<LockedStore> {
+        let directory = self.open_trusted_store()?.context("No backups found")?;
+        self.acquire_lock_on(directory)
+    }
+
+    fn acquire_lock_on(&self, directory: fs::File) -> Result<LockedStore> {
         let path = self.backups_dir.join(".lock");
-        let lock = open_private_output(&path)?;
+        let lock = path_policy::open_private_lock_in(&directory, &path)?;
         FileExt::lock_exclusive(&lock).context("Failed to lock the backup store")?;
+        let current = self
+            .open_trusted_store()?
+            .context("Backup store disappeared while locking")?;
+        let current_lock = path_policy::inspect_output_in(&current, &path)?
+            .context("Backup store lock disappeared while waiting")?;
         ensure!(
-            self.verify_store_trust()?,
-            "Backup store disappeared while locking"
+            FileIdentity::of(&directory)? == FileIdentity::of(&current)?
+                && FileIdentity::of(&lock)? == FileIdentity::of(&current_lock)?,
+            "Backup store lock changed while waiting: {}",
+            path.display()
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-
-            let locked = lock.metadata()?;
-            let current = fs::symlink_metadata(&path)?;
-            ensure!(
-                locked.dev() == current.dev() && locked.ino() == current.ino(),
-                "Backup store lock changed while waiting: {}",
-                path.display()
-            );
-        }
-        Ok(lock)
+        Ok(LockedStore {
+            _lock: lock,
+            directory,
+        })
     }
 
-    fn lock(&self) -> Result<fs::File> {
+    fn lock(&self) -> Result<LockedStore> {
         let lock = self.acquire_lock()?;
-        self.check_old_restore_record()?;
-        self.recover_restore(None)?;
-        self.clean_abandoned_store_files()?;
+        self.check_old_restore_record(&lock.directory)?;
+        self.recover_restore(&lock.directory, None)?;
+        self.clean_abandoned_store_files(&lock.directory)?;
         Ok(lock)
     }
 
-    fn check_old_restore_record(&self) -> Result<()> {
+    fn check_old_restore_record(&self, store: &fs::File) -> Result<()> {
         #[cfg(unix)]
         ensure!(
-            validate_file(&self.backups_dir.join(RESTORE_READ_RECORD))?.is_none(),
+            path_policy::inspect_output_in(store, &self.backups_dir.join(RESTORE_READ_RECORD))?
+                .is_none(),
             "Backup store contains an interrupted permission change from an older SedX build. Manual recovery required: {}",
             visible_path(&self.backups_dir.join(RESTORE_READ_RECORD))
         );
+        #[cfg(windows)]
+        let _ = store;
         Ok(())
     }
 
-    fn clean_abandoned_store_files(&self) -> Result<()> {
-        for entry in fs::read_dir(&self.backups_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let file_type = entry.file_type()?;
-            if file_type.is_dir() && is_store_temp(name, ".backup-") {
-                fs::remove_dir_all(entry.path())?;
-            } else if file_type.is_file() && is_store_temp(name, RESTORE_JOURNAL_TEMP_PREFIX) {
-                fs::remove_file(entry.path())?;
-            }
-        }
-        for name in [".restored", ".pruned"] {
-            let retired = self.backups_dir.join(name);
-            if retired.try_exists()? {
-                validate_directory(&retired)?;
-                fs::remove_dir_all(retired)?;
+    fn clean_abandoned_store_files(&self, store: &fs::File) -> Result<()> {
+        for entry in path_policy::directory_names(store)? {
+            let Some(name) = entry.to_str() else { continue };
+            let path = self.backups_dir.join(name);
+            if is_store_temp_name(name, ".backup-") || matches!(name, ".restored" | ".pruned") {
+                if let Some(metadata) = path_policy::entry_metadata_in(store, &path)? {
+                    ensure!(
+                        !path_policy::is_link(&metadata),
+                        "Unsafe directory: {}",
+                        visible_path(&path)
+                    );
+                    if metadata.is_dir() {
+                        path_policy::remove_directory_tree_in(store, &path, None)?;
+                    } else {
+                        ensure!(
+                            !matches!(name, ".restored" | ".pruned"),
+                            "Expected a directory: {}",
+                            visible_path(&path)
+                        );
+                    }
+                }
+            } else if is_store_temp_name(name, RESTORE_JOURNAL_TEMP_PREFIX)
+                && path_policy::entry_metadata_in(store, &path)?
+                    .is_some_and(|metadata| metadata.is_file() && !path_policy::is_link(&metadata))
+            {
+                path_policy::clean_restore_stage(store, &path)?;
             }
         }
         Ok(())
     }
 
-    fn recover_restore(&self, legacy_id: Option<&str>) -> Result<Option<String>> {
+    fn recover_restore(&self, store: &fs::File, legacy_id: Option<&str>) -> Result<Option<String>> {
         let path = self.backups_dir.join(".restore");
         let ready_path = self.backups_dir.join(".restore-ready");
-        let has_ready = validate_file(&ready_path)?.is_some();
-        if validate_file(&path)?.is_none() {
+        let parents_path = self.backups_dir.join(RESTORE_PARENT_RECORD);
+        let ready_file = path_policy::read_restore_file_in(store, &ready_path, false)?;
+        let Some(file) = path_policy::read_restore_file_in(store, &path, false)? else {
             ensure!(
-                !has_ready,
+                ready_file.is_none(),
                 "Rollback journal has no matching {}. Preserve the journal and recover it manually.",
                 visible_path(&path)
             );
+            path_policy::clean_restore_stage(store, &parents_path)?;
             return Ok(None);
-        }
+        };
         let recover_hint =
             "Cannot verify interrupted rollback state; current files and snapshot retained";
-        let journal: RestoreJournal =
-            read_json_record(&path, RESTORE_JOURNAL_BYTES, "restore journal")
+        let mut journal: RestoreJournal =
+            read_json_record_in(&file, &path, RESTORE_JOURNAL_BYTES, "restore journal")
                 .context(recover_hint)?;
         validate_backup_id(&journal.id)?;
-        let ready: Option<ReadyRestore> = if has_ready {
-            let ready: ReadyRestore =
-                read_json_record(&ready_path, READY_RESTORE_BYTES, "ready restore journal")
-                    .context(recover_hint)?;
-            ensure!(
-                ready.token == journal.token,
-                "Rollback journal token mismatch"
-            );
-            Some(ready)
-        } else {
-            None
-        };
+        let ready = ready_file
+            .map(|file| -> Result<ReadyRestore> {
+                let ready: ReadyRestore = read_json_record_in(
+                    &file,
+                    &ready_path,
+                    READY_RESTORE_BYTES,
+                    "ready restore journal",
+                )
+                .context(recover_hint)?;
+                ensure!(
+                    ready.token == journal.token,
+                    "Rollback journal token mismatch"
+                );
+                Ok(ready)
+            })
+            .transpose()?;
         let consumed = self.backups_dir.join(".restored");
-        if consumed.try_exists()? {
-            validate_directory(&consumed)?;
+        if let Some(retired) = path_policy::directory_in(store, &consumed)? {
+            let identity = FileIdentity::of(&retired)?;
+            drop(retired);
             ensure!(
-                !self.backups_dir.join(&journal.id).try_exists()?,
+                path_policy::entry_metadata_in(store, &self.backups_dir.join(&journal.id))?
+                    .is_none(),
                 "Conflicting rollback journal and backup directory"
             );
-            self.finish_restore()?;
+            self.finish_restore(store, identity)?;
             return Ok(Some(journal.id));
         }
 
-        let entries = self.restore_entries(&journal.id, legacy_id == Some(journal.id.as_str()))?;
+        let archive = self.restore_entries(
+            store,
+            &journal.id,
+            legacy_id == Some(journal.id.as_str()),
+            None,
+        )?;
+        if journal.bound_parents {
+            let file = path_policy::read_restore_file_in(store, &parents_path, false)?
+                .context("Rollback journal has no matching parent directory record")?;
+            let parents: RestoreParents = read_json_record_in(
+                &file,
+                &parents_path,
+                RESTORE_PARENT_BYTES,
+                "restore parent directory record",
+            )
+            .context(recover_hint)?;
+            ensure!(
+                parents.token == journal.token
+                    && parents.directories.len() == archive.entries.len(),
+                "Invalid rollback parent directory record"
+            );
+            journal.parents = Some(parents.directories);
+        }
         if let Some(ready) = ready {
-            self.apply_restore(&journal, &entries, &ready, true)?;
+            self.apply_restore(store, &journal, archive, &ready, true)?;
             Ok(Some(journal.id))
         } else {
-            self.clean_restore_stages(&journal, &entries)?;
-            self.clear_restore_journal()?;
+            self.clean_restore_stages(&journal, &archive.entries)?;
+            self.clear_restore_journal(store)?;
             Ok(None)
         }
     }
@@ -1236,27 +1297,28 @@ impl BackupManager {
     ) -> Result<()> {
         for (index, entry) in entries.iter().enumerate() {
             let path = entry.staged_path(journal.token, index);
-            if validate_destination(&path, &self.backups_dir)?.is_some() {
-                fs::remove_file(path)?;
-            }
+            let directory = restore_directory(&path, &self.backups_dir)?;
+            journal.verify_parent(index, &directory, &entry.destination)?;
+            path_policy::clean_restore_stage(&directory, &path)?;
         }
         Ok(())
     }
 
-    fn clear_restore_journal(&self) -> Result<()> {
-        let ready = self.backups_dir.join(".restore-ready");
-        if validate_file(&ready)?.is_some() {
-            fs::remove_file(ready)?;
-        }
-        fs::remove_file(self.backups_dir.join(".restore"))?;
-        sync_directory(&self.backups_dir)?;
-        Ok(())
+    fn clear_restore_journal(&self, store: &fs::File) -> Result<()> {
+        path_policy::clean_restore_stage(store, &self.backups_dir.join(".restore-ready"))?;
+        path_policy::clean_restore_stage(store, &self.backups_dir.join(".restore"))?;
+        path_policy::sync_open_directory(store)?;
+        path_policy::clean_restore_stage(store, &self.backups_dir.join(RESTORE_PARENT_RECORD))?;
+        path_policy::sync_open_directory(store)
     }
 
-    fn finish_restore(&self) -> Result<()> {
-        self.clear_restore_journal()?;
-        fs::remove_dir_all(self.backups_dir.join(".restored"))?;
-        Ok(())
+    fn finish_restore(&self, store: &fs::File, identity: FileIdentity) -> Result<()> {
+        self.clear_restore_journal(store)?;
+        path_policy::remove_directory_tree_in(
+            store,
+            &self.backups_dir.join(".restored"),
+            Some(identity),
+        )
     }
 
     #[allow(dead_code)] // Public library entry point.
@@ -1277,49 +1339,74 @@ impl BackupManager {
 
     fn restore(&self, requested_id: Option<&str>, allow_legacy: bool) -> Result<String> {
         let legacy_id = requested_id.filter(|_| allow_legacy);
-        ensure!(self.verify_store_trust()?, "No backups found");
+        let preflight_store = self.open_trusted_store()?.context("No backups found")?;
+        let lock_path = self.backups_dir.join(".lock");
         // An imported store might never have had a lock. Check the archive
         // before creating one, and repeat selection under the lock below.
-        if !self.backups_dir.join(".lock").try_exists()?
-            && !self.backups_dir.join(".restore").try_exists()?
+        if path_policy::entry_metadata_in(&preflight_store, &lock_path)?.is_none()
+            && path_policy::entry_metadata_in(&preflight_store, &self.backups_dir.join(".restore"))?
+                .is_none()
         {
-            self.select_restore(requested_id, allow_legacy)?;
+            self.select_restore(&preflight_store, requested_id, allow_legacy)?;
         }
 
-        let _lock = self.acquire_lock()?;
-        self.check_old_restore_record()?;
-        if let Some(id) = self.recover_restore(legacy_id)?
+        let lock = self.acquire_lock_on(preflight_store)?;
+        let store = &lock.directory;
+        self.check_old_restore_record(store)?;
+        if let Some(id) = self.recover_restore(store, legacy_id)?
             && requested_id.is_none_or(|requested| requested == id)
         {
-            self.clean_abandoned_store_files()?;
+            self.clean_abandoned_store_files(store)?;
             return Ok(id);
         }
 
-        let (id, entries) = self.select_restore(requested_id, allow_legacy)?;
-        self.clean_abandoned_store_files()?;
-        self.restore_inner(&id, &entries)?;
+        let (id, archive) = self.select_restore(store, requested_id, allow_legacy)?;
+        self.clean_abandoned_store_files(store)?;
+        self.restore_inner(store, &id, archive)?;
         Ok(id)
     }
 
     fn select_restore(
         &self,
+        directory: &fs::File,
         id: Option<&str>,
         allow_legacy: bool,
-    ) -> Result<(String, Vec<RestoreEntry>)> {
-        let id = match id {
-            Some(id) => id.to_owned(),
-            None => self.get_last_backup_id()?.context("No backups found")?,
+    ) -> Result<(String, RestoreArchive)> {
+        let (id, expected) = match id {
+            Some(id) => (id.to_owned(), None),
+            None => {
+                let (metadata, identity) = self
+                    .read_backup_list_in(directory, true)?
+                    .0
+                    .pop()
+                    .context("No backups found")?;
+                (metadata.id, Some(identity))
+            }
         };
-        let entries = self.restore_entries(&id, allow_legacy)?;
-        Ok((id, entries))
+        let archive = self.restore_entries(directory, &id, allow_legacy, expected)?;
+        Ok((id, archive))
     }
 
-    fn restore_entries(&self, id: &str, allow_legacy: bool) -> Result<Vec<RestoreEntry>> {
+    fn restore_entries(
+        &self,
+        directory: &fs::File,
+        id: &str,
+        allow_legacy: bool,
+        expected: Option<FileIdentity>,
+    ) -> Result<RestoreArchive> {
         let store = &self.backups_dir;
         let backup_dir = store.join(id);
-        validate_directory(&backup_dir)
+        let archive = path_policy::directory_in(directory, &backup_dir)
+            .with_context(|| format!("Backup not found or unsafe: {}", visible(id)))?
             .with_context(|| format!("Backup not found or unsafe: {}", visible(id)))?;
-        let metadata = Self::read_archive_metadata(&backup_dir, id)?;
+        if let Some(expected) = expected {
+            ensure!(
+                FileIdentity::of(&archive)? == expected,
+                "Latest backup directory changed during selection: {}",
+                visible(id)
+            );
+        }
+        let metadata = Self::read_archive_metadata_in(&archive, &backup_dir, id)?;
         ensure!(
             metadata.format_version <= ZSTD_FORMAT,
             "Unsupported backup format: {}",
@@ -1329,85 +1416,155 @@ impl BackupManager {
             metadata.format_version >= BOUND_FORMAT || allow_legacy,
             "Legacy backup {id} has no destination binding. Review its provenance and destinations with sedx backup show {id}, then use sedx rollback {id} --allow-legacy with the full ID."
         );
-        self.validate_restore_entries(&backup_dir, store, metadata)
+        let entries = self.validate_restore_entries(&archive, &backup_dir, store, metadata)?;
+        Ok(RestoreArchive {
+            directory: archive,
+            entries,
+        })
     }
 
-    fn write_restore_record(&self, name: &str, limit: u64, record: &impl Serialize) -> Result<()> {
-        let mut temp = tempfile::Builder::new()
-            .prefix(RESTORE_JOURNAL_TEMP_PREFIX)
-            .tempfile_in(&self.backups_dir)?;
-        let path = self.backups_dir.join(name);
-        let mut output = LimitedOutput {
-            inner: BufWriter::new(&mut temp),
-            remaining: limit,
+    fn write_restore_record(
+        &self,
+        store: &fs::File,
+        name: &str,
+        limit: u64,
+        record: &impl Serialize,
+    ) -> Result<()> {
+        let token = Uuid::new_v4().simple().to_string();
+        let temporary = self
+            .backups_dir
+            .join(format!("{RESTORE_JOURNAL_TEMP_PREFIX}{token}"));
+        let target = self.backups_dir.join(name);
+        let mut file = path_policy::create_restore_file_in(store, &temporary)?;
+        let identity = FileIdentity::of(&file)?;
+        let mut publish = || -> Result<()> {
+            {
+                let mut output = LimitedOutput {
+                    inner: BufWriter::new(&mut file),
+                    remaining: limit,
+                };
+                serde_json::to_writer(&mut output, record).with_context(|| {
+                    format!(
+                        "Cannot write rollback journal {} within its {limit}-byte limit",
+                        visible_path(&target)
+                    )
+                })?;
+                output.flush().with_context(|| {
+                    format!("Cannot flush rollback journal {}", visible_path(&target))
+                })?;
+            }
+            file.sync_all()?;
+            let stage = path_policy::open_restore_stage(store, &temporary)?
+                .context("Restore journal stage disappeared before publication")?;
+            ensure!(
+                FileIdentity::of(&file)? == FileIdentity::of(&stage)?,
+                "Restore journal stage changed"
+            );
+            path_policy::publish_restore_file(store, &stage, &temporary, &target, false)?;
+            path_policy::sync_open_directory(store)
         };
-        serde_json::to_writer(&mut output, record).with_context(|| {
-            format!(
-                "Cannot write rollback journal {} within its {limit}-byte limit",
-                visible_path(&path)
-            )
-        })?;
-        output
-            .flush()
-            .with_context(|| format!("Cannot flush rollback journal {}", visible_path(&path)))?;
-        drop(output);
-        temp.as_file().sync_all()?;
-        temp.persist_noclobber(path)?;
-        sync_directory(&self.backups_dir)
+        let outcome = publish();
+        if outcome.is_err() {
+            path_policy::clean_owned_stage(store, &temporary, identity)?;
+        }
+        outcome
     }
 
-    fn restore_inner(&self, id: &str, entries: &[RestoreEntry]) -> Result<()> {
+    fn restore_inner(&self, store: &fs::File, id: &str, archive: RestoreArchive) -> Result<()> {
+        let entries = &archive.entries;
+        let parents = RestoreParents {
+            token: Uuid::new_v4(),
+            directories: entries
+                .iter()
+                .map(|entry| entry.destination_parent)
+                .collect(),
+        };
+        self.write_restore_record(store, RESTORE_PARENT_RECORD, RESTORE_PARENT_BYTES, &parents)?;
         let journal = RestoreJournal {
             id: id.into(),
-            token: Uuid::new_v4(),
+            token: parents.token,
+            bound_parents: true,
+            parents: Some(parents.directories),
         };
-        self.write_restore_record(".restore", RESTORE_JOURNAL_BYTES, &journal)?;
-        let targets = entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                entry
-                    .stage(&entry.staged_path(journal.token, index), &self.backups_dir)
-                    .with_context(|| {
+        if let Err(error) =
+            self.write_restore_record(store, ".restore", RESTORE_JOURNAL_BYTES, &journal)
+        {
+            if path_policy::inspect_output_in(store, &self.backups_dir.join(".restore"))?.is_none()
+            {
+                path_policy::clean_restore_stage(
+                    store,
+                    &self.backups_dir.join(RESTORE_PARENT_RECORD),
+                )?;
+            }
+            return Err(error);
+        }
+        let mut staged = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            match entry.stage(
+                &entry.staged_path(journal.token, index),
+                &self.backups_dir,
+                &journal,
+                index,
+            ) {
+                Ok(target) => staged.push(target),
+                Err(error) => {
+                    for (index, (_, identity)) in staged.iter().enumerate() {
+                        let entry = &entries[index];
+                        let directory = restore_directory(&entry.destination, &self.backups_dir)?;
+                        journal.verify_parent(index, &directory, &entry.destination)?;
+                        path_policy::clean_owned_stage(
+                            &directory,
+                            &entry.staged_path(journal.token, index),
+                            *identity,
+                        )?;
+                    }
+                    self.clear_restore_journal(store)?;
+                    return Err(error).with_context(|| {
                         format!(
                             "Failed to prepare restore of {}",
                             visible_path(&entry.destination)
                         )
-                    })
-            })
-            .collect::<Result<Vec<_>>>();
-        let targets = match targets {
-            Ok(targets) => targets,
-            Err(error) => {
-                self.clean_restore_stages(&journal, entries)?;
-                self.clear_restore_journal()?;
-                return Err(error);
+                    });
+                }
             }
-        };
+        }
+        let (targets, stage_identities): (Vec<_>, Vec<_>) = staged.into_iter().unzip();
         let ready = ReadyRestore {
             token: journal.token,
             targets,
         };
-        if let Err(error) = self.write_restore_record(".restore-ready", READY_RESTORE_BYTES, &ready)
+        if let Err(error) =
+            self.write_restore_record(store, ".restore-ready", READY_RESTORE_BYTES, &ready)
         {
-            // If publication succeeded but sync failed, leave the record and
-            // stages available for the next recovery attempt.
-            if !self.backups_dir.join(".restore-ready").try_exists()? {
-                self.clean_restore_stages(&journal, entries)?;
-                self.clear_restore_journal()?;
+            // Keep a published journal if only the directory sync failed.
+            if path_policy::inspect_output_in(store, &self.backups_dir.join(".restore-ready"))?
+                .is_none()
+            {
+                for (index, (entry, identity)) in entries.iter().zip(stage_identities).enumerate() {
+                    let directory = restore_directory(&entry.destination, &self.backups_dir)?;
+                    journal.verify_parent(index, &directory, &entry.destination)?;
+                    path_policy::clean_owned_stage(
+                        &directory,
+                        &entry.staged_path(journal.token, index),
+                        identity,
+                    )?;
+                }
+                self.clear_restore_journal(store)?;
             }
             return Err(error);
         }
-        self.apply_restore(&journal, entries, &ready, false)
+        self.apply_restore(store, &journal, archive, &ready, false)
     }
 
     fn apply_restore(
         &self,
+        store_directory: &fs::File,
         journal: &RestoreJournal,
-        entries: &[RestoreEntry],
+        archive: RestoreArchive,
         ready: &ReadyRestore,
         recovering: bool,
     ) -> Result<()> {
+        let entries = &archive.entries;
         let store = &self.backups_dir;
         ensure!(
             ready.token == journal.token && ready.targets.len() == entries.len(),
@@ -1425,9 +1582,11 @@ impl BackupManager {
             let stage = entry.staged_path(journal.token, index);
             // The same atomic rename that replaces a target consumes its stage.
             // A missing stage therefore requires the target to match its restored state.
-            let stage = if validate_destination(&stage, store)?.is_some() {
+            let directory = restore_directory(destination, store)?;
+            journal.verify_parent(index, &directory, destination)?;
+            let stage = if let Some(file) = path_policy::open_restore_stage(&directory, &stage)? {
                 ensure!(
-                    RestoreFileState::read(&stage)?.matches(&target.after, false, 0),
+                    RestoreFileState::read_open_file(&file)?.matches(&target.after, false, 0),
                     "Prepared restore file changed: {}",
                     visible_path(&stage)
                 );
@@ -1435,7 +1594,7 @@ impl BackupManager {
             } else {
                 ensure!(
                     restore_state_matches(
-                        entry.destination_state(store, false)?.as_ref(),
+                        entry.destination_state(&directory, false)?.as_ref(),
                         Some(&target.after),
                         true,
                         0,
@@ -1449,16 +1608,22 @@ impl BackupManager {
                 }
                 None
             };
-            targets.push((entry, target, stage));
+            targets.push((entry, target, stage, FileIdentity::of(&directory)?));
         }
 
-        for (entry, target, stage) in &targets {
+        for (entry, target, stage, parent) in &targets {
             let destination = &entry.destination;
+            let directory = restore_directory(destination, store)?;
+            ensure!(
+                FileIdentity::of(&directory)? == *parent,
+                "Restore parent changed: {}",
+                visible_path(destination)
+            );
             if stage.is_some() {
                 let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
                 ensure!(
                     restore_state_matches(
-                        entry.destination_state(store, true)?.as_ref(),
+                        entry.destination_state(&directory, true)?.as_ref(),
                         target.before.as_ref(),
                         false,
                         key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
@@ -1471,11 +1636,7 @@ impl BackupManager {
             if recovering {
                 // A crash can leave a completed rename visible before the
                 // destination directory was synced.
-                sync_directory(
-                    destination
-                        .parent()
-                        .context("Restore destination has no parent")?,
-                )?;
+                path_policy::sync_open_directory(&directory)?;
                 let mut digest = blake3::Hasher::new();
                 entry.decode(&mut digest).with_context(|| {
                     format!("Cannot resume restore of {}", visible_path(destination))
@@ -1488,13 +1649,27 @@ impl BackupManager {
             }
         }
 
-        for (entry, target, stage) in targets {
+        for (entry, target, stage, parent) in targets {
             let Some(stage) = stage else { continue };
             let destination = &entry.destination;
+            let directory = restore_directory(destination, store)?;
+            ensure!(
+                FileIdentity::of(&directory)? == parent,
+                "Restore parent changed: {}",
+                visible_path(destination)
+            );
+            let file = path_policy::open_restore_stage(&directory, &stage)?.with_context(|| {
+                format!("Prepared restore file missing: {}", visible_path(&stage))
+            })?;
+            ensure!(
+                RestoreFileState::read_open_file(&file)?.matches(&target.after, false, 0),
+                "Prepared restore file changed: {}",
+                visible_path(&stage)
+            );
             let key = target.before.as_ref().and_then(RestoreFileState::inode_key);
             ensure!(
                 restore_state_matches(
-                    entry.destination_state(store, true)?.as_ref(),
+                    entry.destination_state(&directory, true)?.as_ref(),
                     target.before.as_ref(),
                     false,
                     key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0),
@@ -1503,55 +1678,65 @@ impl BackupManager {
                 visible_path(destination),
                 journal.id
             );
-            if target.before.is_some() {
-                fs::rename(stage, destination)
-            } else {
-                publish_archive(&stage, destination)
-            }
+            path_policy::publish_restore_file(
+                &directory,
+                &file,
+                &stage,
+                destination,
+                target.before.is_some(),
+            )
             .with_context(|| format!("Failed to restore file: {}", visible_path(destination)))?;
             if let Some(key) = key {
                 *unlinks.entry(key).or_insert(0) += 1;
             }
-            sync_directory(
-                destination
-                    .parent()
-                    .context("Restore destination has no parent")?,
-            )?;
+            path_policy::sync_open_directory(&directory)?;
             println!("Restored: {}", visible_path(destination));
         }
 
         let id = &journal.id;
         let backup_dir = store.join(id);
-        validate_directory(&backup_dir)?;
-        publish_archive(&backup_dir, &store.join(".restored"))
-            .context("Failed to retire restored backup")?;
-        sync_directory(store)?;
-        self.finish_restore()?;
+        path_policy::retire_directory_in(
+            store_directory,
+            &archive.directory,
+            &backup_dir,
+            &store.join(".restored"),
+        )
+        .context("Failed to retire restored backup")?;
+        let identity = FileIdentity::of(&archive.directory)?;
+        drop(archive);
+        path_policy::sync_open_directory(store_directory)?;
+        self.finish_restore(store_directory, identity)?;
         println!("Backup {} removed after restore", visible(id));
         Ok(())
     }
 
     fn validate_restore_entries(
         &self,
+        archive: &fs::File,
         backup_dir: &Path,
         store: &Path,
         metadata: BackupMetadata,
     ) -> Result<Vec<RestoreEntry>> {
         let bound = metadata.format_version >= BOUND_FORMAT;
-        let mut inventory = archive_members(backup_dir)?;
+        let mut inventory: HashSet<_> =
+            path_policy::directory_names(archive)?.into_iter().collect();
         inventory.remove(std::ffi::OsStr::new("operation.json"));
-        let payload_dir = if bound {
+        let (payload_dir, payload_parent) = if bound {
             ensure!(
                 inventory.remove(std::ffi::OsStr::new(PAYLOADS_DIR)) && inventory.is_empty(),
                 "Unexpected backup directory layout"
             );
             let payload_dir = backup_dir.join(PAYLOADS_DIR);
-            validate_directory(&payload_dir)?;
-            inventory = archive_members(&payload_dir)?;
-            payload_dir
+            let directory = path_policy::directory_in(archive, &payload_dir)?
+                .context("Backup payload directory missing")?;
+            inventory = path_policy::directory_names(&directory)?
+                .into_iter()
+                .collect();
+            (payload_dir, directory)
         } else {
-            backup_dir.to_path_buf()
+            (backup_dir.to_path_buf(), archive.try_clone()?)
         };
+        let payload_parent = Arc::new(payload_parent);
         let mut destinations: HashMap<&PathBuf, &PathBuf> = HashMap::new();
         let mut entries = Vec::with_capacity(metadata.files.len());
 
@@ -1572,7 +1757,9 @@ impl BackupManager {
                 continue;
             }
             destinations.insert(destination, source);
-            validate_destination(destination, store)?;
+            let destination_directory = restore_directory(destination, store)?;
+            path_policy::inspect_output_in(&destination_directory, destination)?;
+            let destination_parent = FileIdentity::of(&destination_directory)?;
             reject_parent_traversal(source)?;
             let name = source
                 .file_name()
@@ -1613,18 +1800,18 @@ impl BackupManager {
                 visible_path(source)
             );
             let source = payload_dir.join(name);
-            ensure!(
-                validate_file(&source)?.is_some(),
-                "Backup file missing: {}",
-                visible_path(&source)
-            );
+            let payload = path_policy::inspect_output_in(&payload_parent, &source)?
+                .with_context(|| format!("Backup file missing: {}", visible_path(&source)))?;
             ensure!(
                 entry.integrity.is_some() == (metadata.format_version == ZSTD_FORMAT),
                 "Unexpected payload integrity metadata"
             );
             entries.push(RestoreEntry {
                 destination: destination.clone(),
+                destination_parent,
                 source,
+                source_parent: Arc::clone(&payload_parent),
+                source_identity: FileIdentity::of(&payload)?,
                 compressed,
                 binding: expected_binding,
                 integrity: entry.integrity.clone(),
@@ -1637,12 +1824,16 @@ impl BackupManager {
         Ok(entries)
     }
 
-    fn read_archive_metadata(dir: &Path, id: &str) -> Result<BackupMetadata> {
-        let metadata: BackupMetadata = read_json_record(
-            &dir.join("operation.json"),
-            ARCHIVE_METADATA_BYTES,
-            "backup metadata",
-        )?;
+    fn read_archive_metadata_in(
+        directory: &fs::File,
+        path: &Path,
+        id: &str,
+    ) -> Result<BackupMetadata> {
+        let path = path.join("operation.json");
+        let file = path_policy::read_restore_file_in(directory, &path, false)?
+            .with_context(|| format!("Backup file missing: {}", visible_path(&path)))?;
+        let metadata: BackupMetadata =
+            read_json_record_in(&file, &path, ARCHIVE_METADATA_BYTES, "backup metadata")?;
         ensure!(
             metadata.id == id,
             "Backup metadata ID does not match {}",
@@ -1653,17 +1844,20 @@ impl BackupManager {
 
     #[allow(dead_code, reason = "used by the CLI")]
     pub(crate) fn metadata_by_id(&self, id: &str) -> Result<Option<BackupMetadata>> {
-        if validate_backup_id(id).is_err() || !self.verify_store_trust()? {
+        if validate_backup_id(id).is_err() {
             return Ok(None);
         }
-        let dir = self.backups_dir.join(id);
-        if !dir.try_exists()? {
+        let Some(store) = self.open_trusted_store()? else {
             return Ok(None);
-        }
-        validate_directory(&dir)?;
-        Self::read_archive_metadata(&dir, id).map(Some)
+        };
+        let path = self.backups_dir.join(id);
+        let Some(archive) = path_policy::directory_in(&store, &path)? else {
+            return Ok(None);
+        };
+        Self::read_archive_metadata_in(&archive, &path, id).map(Some)
     }
 
+    #[allow(dead_code, reason = "public library entry point")]
     pub fn get_last_backup_id(&self) -> Result<Option<String>> {
         let (mut backups, _) = self.read_backups(true)?;
         Ok(backups.pop().map(|backup| backup.id))
@@ -1684,35 +1878,54 @@ impl BackupManager {
         &self,
         for_rollback: bool,
     ) -> Result<(Vec<BackupMetadata>, Option<anyhow::Error>)> {
-        if !self.verify_store_trust()? {
+        let Some(directory) = self.open_trusted_store()? else {
             return Ok((Vec::new(), None));
-        }
+        };
+        self.read_backups_in(&directory, for_rollback)
+    }
+
+    fn read_backups_in(
+        &self,
+        root: &fs::File,
+        for_rollback: bool,
+    ) -> Result<(Vec<BackupMetadata>, Option<anyhow::Error>)> {
+        let (backups, limit_error) = self.read_backup_list_in(root, for_rollback)?;
+        Ok((
+            backups.into_iter().map(|(metadata, _)| metadata).collect(),
+            limit_error,
+        ))
+    }
+
+    fn read_backup_list_in(&self, root: &fs::File, for_rollback: bool) -> Result<BackupList> {
         let mut backups = Vec::new();
         let mut limit_error = None;
 
-        for entry in fs::read_dir(&self.backups_dir).with_context(|| {
-            format!(
-                "Failed to read backups directory: {}",
-                visible_path(&self.backups_dir)
-            )
-        })? {
-            let entry = entry?;
-            let name = entry.file_name();
+        for name in path_policy::directory_names(root)? {
             let Some(id) = name.to_str() else { continue };
             if validate_backup_id(id).is_err() {
                 continue;
             }
 
-            let file_type = entry.file_type()?;
-            if !file_type.is_dir() {
-                ensure!(
-                    !for_rollback || !file_type.is_symlink(),
-                    "Unsafe backup directory {id}. Use rollback with an explicit backup ID."
-                );
-                continue;
-            }
-            match Self::read_archive_metadata(&entry.path(), id) {
-                Ok(metadata) => backups.push(metadata),
+            let path = self.backups_dir.join(&name);
+            let result = (|| -> Result<Option<_>> {
+                let Some(metadata) = path_policy::entry_metadata_in(root, &path)? else {
+                    return Ok(None);
+                };
+                if path_policy::is_link(&metadata) || !metadata.is_dir() {
+                    ensure!(
+                        !for_rollback || !path_policy::is_link(&metadata),
+                        "Unsafe backup directory {id}. Use rollback with an explicit backup ID."
+                    );
+                    return Ok(None);
+                }
+                let archive = path_policy::directory_in(root, &path)?
+                    .context("Backup directory disappeared while listing")?;
+                let metadata = Self::read_archive_metadata_in(&archive, &path, id)?;
+                Ok(Some((metadata, FileIdentity::of(&archive)?)))
+            })();
+            match result {
+                Ok(Some(metadata)) => backups.push(metadata),
+                Ok(None) => {}
                 Err(error) if for_rollback => {
                     // Without trustworthy timestamps we cannot tell which
                     // operation is newest. Never silently choose an older one.
@@ -1729,7 +1942,8 @@ impl BackupManager {
 
         // Sort by timestamp to ensure chronological order
         // When timestamps are equal (rare), use ID as tiebreaker for consistency
-        backups.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        backups
+            .sort_by(|(a, _), (b, _)| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
         Ok((backups, limit_error))
     }
 
@@ -1737,8 +1951,8 @@ impl BackupManager {
         if !self.verify_store_trust()? {
             return Ok(0);
         }
-        let _lock = self.lock()?;
-        self.cleanup_old_backups()
+        let lock = self.lock()?;
+        self.cleanup_old_backups(&lock.directory)
     }
 
     #[allow(dead_code, reason = "used by the CLI scheduler")]
@@ -1749,8 +1963,8 @@ impl BackupManager {
         if !self.verify_store_trust()? {
             return Ok(0);
         }
-        let _lock = self.lock()?;
-        let result = self.cleanup_old_backups();
+        let lock = self.lock()?;
+        let result = self.cleanup_old_backups(&lock.directory);
         ensure!(
             self.verify_store_trust()?,
             "Backup store disappeared during maintenance"
@@ -1786,35 +2000,42 @@ impl BackupManager {
     }
 
     fn inventory(&self) -> Result<StoreInventory> {
-        if !self.verify_store_trust()? {
+        let Some(directory) = self.open_trusted_store()? else {
             return Ok(StoreInventory {
                 snapshots: Vec::new(),
                 reserved_slots: 0,
                 reserved_bytes: 0,
                 limit_error: None,
             });
-        }
+        };
+        self.inventory_in(&directory)
+    }
+
+    fn inventory_in(&self, directory: &fs::File) -> Result<StoreInventory> {
         let mut snapshots = Vec::new();
         let mut unclassified_count = 0;
         let mut unclassified_bytes = 0u64;
         let mut limit_error = None;
-        for entry in fs::read_dir(&self.backups_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
+        for name in path_policy::directory_names(directory)? {
             let Some(id) = name.to_str() else { continue };
-            let kind = entry.file_type()?;
-            if kind.is_file()
-                && (matches!(id, ".restore" | ".restore-ready")
-                    || is_store_temp(id, RESTORE_JOURNAL_TEMP_PREFIX))
+            let path = self.backups_dir.join(&name);
+            let Some(metadata) = path_policy::entry_metadata_in(directory, &path)? else {
+                continue;
+            };
+            if metadata.is_file()
+                && (matches!(id, ".restore" | ".restore-ready" | RESTORE_PARENT_RECORD)
+                    || is_store_temp_name(id, RESTORE_JOURNAL_TEMP_PREFIX))
             {
-                unclassified_bytes = unclassified_bytes.saturating_add(entry.metadata()?.len());
+                unclassified_bytes = unclassified_bytes.saturating_add(metadata.len());
                 continue;
             }
-            if validate_backup_id(id).is_err() || !kind.is_dir() {
+            if validate_backup_id(id).is_err() || !metadata.is_dir() {
                 continue;
             }
-            let bytes = archive_size(&entry.path())?;
-            match Self::read_archive_metadata(&entry.path(), id) {
+            let archive = path_policy::directory_in(directory, &path)?
+                .context("Backup directory disappeared while counting inventory")?;
+            let bytes = archive_size(&archive, &path)?;
+            match Self::read_archive_metadata_in(&archive, &path, id) {
                 Ok(metadata) if metadata.format_version <= ZSTD_FORMAT => {
                     snapshots.push((metadata, bytes))
                 }
@@ -1841,24 +2062,24 @@ impl BackupManager {
         })
     }
 
-    fn cleanup_old_backups(&self) -> Result<usize> {
-        self.cleanup_old_backups_at(Timestamp::now())
+    fn cleanup_old_backups(&self, store: &fs::File) -> Result<usize> {
+        self.cleanup_old_backups_at(store, Timestamp::now())
     }
 
-    fn cleanup_old_backups_at(&self, now: Timestamp) -> Result<usize> {
+    fn cleanup_old_backups_at(&self, store: &fs::File, now: Timestamp) -> Result<usize> {
         let age = SignedDuration::from_secs(i64::from(self.policy.keep_days) * 86_400);
         let StoreInventory {
             snapshots,
             reserved_slots,
             reserved_bytes,
             limit_error,
-        } = self.inventory()?;
+        } = self.inventory_in(store)?;
         reject_incomplete(limit_error).context("Cannot prune backups")?;
         let mut retained = Vec::new();
         let mut removed = 0;
         for (backup, bytes) in snapshots {
             if now.duration_since(backup.timestamp) > age {
-                self.remove_snapshot(&backup.id)?;
+                self.remove_snapshot(store, &backup.id)?;
                 removed += 1;
             } else {
                 retained.push((backup.id, bytes));
@@ -1878,7 +2099,7 @@ impl BackupManager {
             if count <= self.policy.keep_operations && bytes <= self.policy.max_bytes() {
                 break;
             }
-            self.remove_snapshot(&id)?;
+            self.remove_snapshot(store, &id)?;
             count -= 1;
             bytes -= size;
             removed += 1;
@@ -1889,18 +2110,21 @@ impl BackupManager {
     /// Remove a backup by its ID (used for cleanup when no changes are made)
     #[allow(dead_code)] // Part of the public BackupManager API — lets library consumers remove backups programmatically.
     pub fn remove_backup_by_id(&self, backup_id: &str) -> Result<()> {
-        let _lock = self.lock()?;
-        self.remove_snapshot(backup_id)
+        let lock = self.lock()?;
+        self.remove_snapshot(&lock.directory, backup_id)
     }
 
-    fn remove_snapshot(&self, backup_id: &str) -> Result<()> {
+    fn remove_snapshot(&self, store: &fs::File, backup_id: &str) -> Result<()> {
         validate_backup_id(backup_id)?;
         let backup_dir = self.backups_dir.join(backup_id);
-        validate_directory(&backup_dir)?;
+        let archive =
+            path_policy::directory_in(store, &backup_dir)?.context("Backup directory missing")?;
         let retired = self.backups_dir.join(".pruned");
-        publish_archive(&backup_dir, &retired)
+        path_policy::retire_directory_in(store, &archive, &backup_dir, &retired)
             .with_context(|| format!("Failed to remove backup: {}", visible_path(&backup_dir)))?;
-        fs::remove_dir_all(retired)?;
+        let identity = FileIdentity::of(&archive)?;
+        drop(archive);
+        path_policy::remove_directory_tree_in(store, &retired, Some(identity))?;
         Ok(())
     }
 
@@ -1923,8 +2147,10 @@ impl BackupManager {
         if !self.verify_store_trust()? {
             return Ok(0);
         }
-        let _lock = self.lock()?;
-        let mut backups = self.list_backups()?;
+        let lock = self.lock()?;
+        let store = &lock.directory;
+        let (mut backups, limit_error) = self.read_backups_in(store, false)?;
+        reject_incomplete(limit_error).context("Cannot prune backups")?;
         backups.sort_by_key(|b| b.timestamp);
 
         if backups.len() <= keep_count {
@@ -1933,7 +2159,7 @@ impl BackupManager {
 
         let to_remove = backups.len() - keep_count;
         for backup in backups.iter().take(to_remove) {
-            self.remove_snapshot(&backup.id)?;
+            self.remove_snapshot(store, &backup.id)?;
         }
 
         Ok(to_remove)
@@ -1949,7 +2175,8 @@ impl BackupManager {
         if !self.verify_store_trust()? {
             return Ok(0);
         }
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
+        let store = &lock.directory;
         let seconds = days
             .checked_mul(86_400)
             .context("Backup retention in days is out of range")?;
@@ -1957,9 +2184,11 @@ impl BackupManager {
         let retention = SignedDuration::from_secs(seconds);
         let mut removed = 0;
 
-        for backup in self.list_backups()? {
+        let (backups, limit_error) = self.read_backups_in(store, false)?;
+        reject_incomplete(limit_error).context("Cannot prune backups")?;
+        for backup in backups {
             if now.duration_since(backup.timestamp) > retention {
-                self.remove_snapshot(&backup.id)?;
+                self.remove_snapshot(store, &backup.id)?;
                 removed += 1;
             }
         }
@@ -2029,14 +2258,16 @@ mod tests {
         seed("expired", boundary - SignedDuration::from_nanos(1), 1024);
         seed("boundary", boundary, 1024);
         seed("newest", now, 1024);
-        assert_eq!(manager.cleanup_old_backups_at(now).unwrap(), 1);
+        let directory =
+            path_policy::open_output_parent(&manager.backups_dir.join(".lock")).unwrap();
+        assert_eq!(manager.cleanup_old_backups_at(&directory, now).unwrap(), 1);
         assert_eq!(manager.list_backups().unwrap().len(), 2);
 
         seed("middle", now - SignedDuration::from_secs(1), 1024);
-        assert_eq!(manager.cleanup_old_backups_at(now).unwrap(), 1);
+        assert_eq!(manager.cleanup_old_backups_at(&directory, now).unwrap(), 1);
         assert!(!manager.backups_dir.join("boundary").exists());
         manager.policy.max_size_gb = Some(0.000002047);
-        assert_eq!(manager.cleanup_old_backups_at(now).unwrap(), 1);
+        assert_eq!(manager.cleanup_old_backups_at(&directory, now).unwrap(), 1);
         assert_eq!(
             manager.get_last_backup_id().unwrap().as_deref(),
             Some("newest")
@@ -2148,9 +2379,143 @@ mod tests {
         let published = store.path().join("existing");
         fs::create_dir(&published).unwrap();
 
-        assert!(publish_archive(staging.path(), &published).is_err());
-        assert!(archive_members(&published).unwrap().is_empty());
+        let directory = path_policy::open_output_parent(&published).unwrap();
+        let archive = path_policy::directory_in(&directory, staging.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            path_policy::retire_directory_in(&directory, &archive, staging.path(), &published)
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&published).unwrap().count(), 0);
         assert!(staging.path().join("operation.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_records_follow_the_locked_store_after_rename() -> Result<()> {
+        let (manager, temp) = create_test_manager();
+        let store = path_policy::open_output_parent(&manager.backups_dir.join(".restore"))?;
+        let original = temp.path().join("original");
+        fs::rename(&manager.backups_dir, &original)?;
+        fs::create_dir(&manager.backups_dir)?;
+        fs::write(manager.backups_dir.join(".restore"), b"keep")?;
+
+        manager.write_restore_record(&store, ".restore", RESTORE_JOURNAL_BYTES, &"journal")?;
+        assert_eq!(fs::read(original.join(".restore"))?, b"\"journal\"");
+        assert!(
+            manager
+                .write_restore_record(&store, ".restore", RESTORE_JOURNAL_BYTES, &"other")
+                .is_err()
+        );
+        assert_eq!(path_policy::directory_names(&store)?.len(), 1);
+        manager.clear_restore_journal(&store)?;
+
+        assert!(!original.join(".restore").exists());
+        assert_eq!(fs::read(manager.backups_dir.join(".restore"))?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_retirement_and_cleanup_use_the_open_store() -> Result<()> {
+        let (manager, temp) = create_test_manager();
+        let store = path_policy::open_output_parent(&manager.backups_dir.join(".restore"))?;
+        let archive = manager.backups_dir.join("archive");
+        fs::create_dir_all(archive.join("payloads"))?;
+        fs::write(archive.join("payloads/file"), b"original")?;
+        let opened_archive =
+            path_policy::directory_in(&store, &archive)?.context("missing archive")?;
+        let original = temp.path().join("original");
+        fs::rename(&manager.backups_dir, &original)?;
+        let retired = manager.backups_dir.join(".restored");
+        fs::create_dir_all(retired.join("payloads"))?;
+        let other = retired.join("payloads/file");
+        fs::write(&other, b"keep")?;
+
+        path_policy::retire_directory_in(&store, &opened_archive, &archive, &retired)?;
+        let identity = FileIdentity::of(&opened_archive)?;
+        drop(opened_archive);
+        assert!(original.join(".restored/payloads/file").is_file());
+        manager.finish_restore(&store, identity)?;
+
+        assert!(!original.join(".restored").exists());
+        assert_eq!(fs::read(other)?, b"keep");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_restore_retains_its_journal_when_a_destination_parent_changes() -> Result<()> {
+        let (mut manager, temp) = create_test_manager();
+        let root = temp.path().canonicalize()?;
+        let destination_dir = root.join("destination");
+        fs::create_dir(&destination_dir)?;
+        let destination = destination_dir.join("record");
+        fs::write(&destination, b"record\n")?;
+        let id = manager.create_backup("snapshot", std::slice::from_ref(&destination))?;
+        let lock = manager.lock()?;
+        let store = &lock.directory;
+        let archive = manager.restore_entries(store, &id, false, None)?;
+        let entry = &archive.entries[0];
+        let parents = RestoreParents {
+            token: Uuid::new_v4(),
+            directories: vec![entry.destination_parent],
+        };
+        manager.write_restore_record(
+            store,
+            RESTORE_PARENT_RECORD,
+            RESTORE_PARENT_BYTES,
+            &parents,
+        )?;
+        let journal = RestoreJournal {
+            id: id.clone(),
+            token: parents.token,
+            bound_parents: true,
+            parents: Some(parents.directories),
+        };
+        manager.write_restore_record(store, ".restore", RESTORE_JOURNAL_BYTES, &journal)?;
+        let stage = entry.staged_path(journal.token, 0);
+        entry.stage(&stage, &manager.backups_dir, &journal, 0)?;
+        let original = root.join("original");
+        fs::rename(&destination_dir, &original)?;
+        fs::create_dir(&destination_dir)?;
+        fs::write(&destination, b"keep\n")?;
+
+        let error = manager.recover_restore(store, None).unwrap_err();
+        assert!(format!("{error:#}").contains("Restore parent changed"));
+        assert!(manager.backups_dir.join(".restore").is_file());
+        assert!(manager.backups_dir.join(RESTORE_PARENT_RECORD).is_file());
+        assert!(manager.backups_dir.join(id).is_dir());
+        assert!(original.join(stage.file_name().unwrap()).is_file());
+        assert_eq!(fs::read(destination)?, b"keep\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_publication_uses_the_open_store() -> Result<()> {
+        let (manager, temp) = create_test_manager();
+        let root = temp.path().canonicalize()?;
+        let lock = manager.lock()?;
+        let original = root.join("original");
+        fs::rename(&manager.backups_dir, &original)?;
+        fs::create_dir(&manager.backups_dir)?;
+        let input = root.join("input");
+        fs::write(&input, b"record\n")?;
+
+        let id = manager.publish_snapshot(
+            &lock.directory,
+            "test",
+            &[input],
+            |path| path_policy::open_input(path),
+            |_, _, _| Ok(()),
+        )?;
+        let archive = original.join(id);
+        assert!(archive.join("operation.json").is_file());
+        assert!(archive.join("payloads/file-0.zst").is_file());
+        assert_eq!(fs::read_dir(&manager.backups_dir)?.count(), 0);
+        Ok(())
     }
 
     /// Helper function to create a test file with content
@@ -2242,7 +2607,9 @@ mod tests {
             let value = "x".repeat(size as usize - 2);
             let name = ".restore";
             let path = manager.backups_dir().join(name);
-            let result = manager.write_restore_record(name, RESTORE_JOURNAL_BYTES, &value);
+            let directory = path_policy::open_output_parent(&path).unwrap();
+            let result =
+                manager.write_restore_record(&directory, name, RESTORE_JOURNAL_BYTES, &value);
             if size <= RESTORE_JOURNAL_BYTES {
                 result.unwrap();
                 assert_eq!(fs::metadata(&path).unwrap().len(), size);

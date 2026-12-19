@@ -1,8 +1,9 @@
 use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -43,46 +44,19 @@ pub(crate) fn reject_parent_traversal(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_directory(path: &Path) -> Result<()> {
-    reject_parent_traversal(path)?;
-    walk_directory(path, false)
-}
-
 pub(crate) fn create_directory(path: &Path) -> Result<()> {
     reject_parent_traversal(path)?;
-    walk_directory(path, true)
-}
-
-pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-pub(crate) fn private_file_options() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
+    open_directory(path, true).map(drop)
 }
 
 pub(crate) fn open_private_output(path: &Path) -> Result<File> {
-    validate_file(path)?;
-    open_checked(path, private_file_options().create(true))
+    reject_parent_traversal(path)?;
+    open_operand(path, Access::Write, Some(0o600), "File not found")
 }
 
 pub(crate) fn open_private_append(path: &Path) -> Result<File> {
-    validate_file(path)?;
-    let file = open_checked(path, private_file_options().append(true).create(true))?;
+    reject_parent_traversal(path)?;
+    let file = open_operand(path, Access::Append, Some(0o600), "File not found")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -101,37 +75,94 @@ pub(crate) fn open_private_append(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
+fn open_directory(path: &Path, create_missing: bool) -> Result<File> {
+    open_directory_with(path, create_missing, |_, _, _| Ok(()))
+}
+
+fn open_directory_with(
+    path: &Path,
+    create_missing: bool,
+    check: impl Fn(&Path, &File, bool) -> Result<()>,
+) -> Result<File> {
+    let mut components = path.components().peekable();
     let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component);
-        // Windows drive/UNC prefixes are not directories by themselves.
-        if matches!(component, Component::Prefix(_)) {
-            continue;
-        }
-        let metadata = match fs::symlink_metadata(&current) {
-            Err(error) if create_missing && error.kind() == ErrorKind::NotFound => {
-                match create_private_directory(&current) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("Cannot create directory: {}", visible_path(&current))
-                        });
-                    }
-                }
-                fs::symlink_metadata(&current)
-            }
-            result => result,
-        }
-        .with_context(|| format!("Cannot inspect directory: {}", visible_path(&current)))?;
-        ensure!(
-            metadata.is_dir() && !is_link(&metadata),
-            "Expected a directory without symlinks: {}",
-            visible_path(&current)
-        );
+    while matches!(
+        components.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        current.push(components.next().expect("peeked root component"));
     }
-    Ok(())
+    if current.as_os_str().is_empty() {
+        current.push(".");
+    }
+    let keep_ancestors = components
+        .clone()
+        .any(|component| component == Component::ParentDir);
+    let anchor = open_directory_anchor(&current)?;
+    check(&current, &anchor, components.peek().is_some())?;
+    let mut directories = vec![anchor];
+    while let Some(component) = components.next() {
+        current.push(component);
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir if directories.len() > 1 => {
+                // Check traversal permission before returning to the held ancestor.
+                #[cfg(unix)]
+                open_child_directory(
+                    &directories[directories.len() - 1],
+                    OsStr::new("."),
+                    &current,
+                    false,
+                )?;
+                directories.pop();
+            }
+            Component::ParentDir => {
+                directories[0] =
+                    open_child_directory(&directories[0], OsStr::new(".."), &current, false)?;
+            }
+            Component::Normal(name) => {
+                let parent = &directories[directories.len() - 1];
+                let child = open_child_directory(parent, name, &current, create_missing)?;
+                check(&current, &child, components.peek().is_some())?;
+                if !keep_ancestors {
+                    directories.clear();
+                }
+                directories.push(child);
+            }
+            _ => unreachable!("root components were consumed before walking"),
+        }
+    }
+    Ok(directories
+        .pop()
+        .expect("each walk holds at least its anchor"))
+}
+
+fn open_child_directory(parent: &File, name: &OsStr, path: &Path, create: bool) -> Result<File> {
+    let result = match open_relative(parent, name, Access::Directory, None) {
+        Err(error) if create && error.kind() == ErrorKind::NotFound => {
+            create_child_directory(parent, name)
+                .with_context(|| format!("Cannot create directory: {}", visible_path(path)))?;
+            open_relative(parent, name, Access::Directory, None)
+        }
+        result => result,
+    };
+    checked_directory(result, path)
+}
+
+fn checked_directory(result: std::io::Result<File>, path: &Path) -> Result<File> {
+    let directory = result.with_context(|| {
+        format!(
+            "Expected a directory without symlinks: {}",
+            visible_path(path)
+        )
+    })?;
+    let metadata = directory.metadata()?;
+    ensure!(
+        metadata.is_dir() && !is_link(&metadata),
+        "Expected a directory without symlinks: {}",
+        visible_path(path)
+    );
+    Ok(directory)
 }
 
 pub(crate) fn resolve_system_directory_alias(path: &Path) -> PathBuf {
@@ -151,42 +182,26 @@ pub(crate) fn resolve_system_directory_alias(path: &Path) -> PathBuf {
 /// by root or the current user (such as /tmp) cannot replace a trusted child.
 #[cfg(unix)]
 pub(crate) fn trusted_store_path(path: &Path, create: bool) -> Result<bool> {
+    trusted_store_directory(path, create).map(|directory| directory.is_some())
+}
+
+#[cfg(unix)]
+pub(crate) fn trusted_store_directory(path: &Path, create: bool) -> Result<Option<File>> {
     reject_parent_traversal(path)?;
     let uid = effective_uid();
-    let mut current = PathBuf::new();
-    let mut components = path.components().peekable();
-    while let Some(component) = components.next() {
-        current.push(component);
-        let metadata = match fs::symlink_metadata(&current) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                if !create {
-                    return Ok(false);
-                }
-                match create_private_directory(&current) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("Cannot create directory: {}", current.display())
-                        });
-                    }
-                }
-                fs::symlink_metadata(&current)
-            }
-            result => result,
+    match open_directory_with(path, create, |path, file, ancestor| {
+        check_open_store_access(path, file, uid, ancestor)
+    }) {
+        Err(error)
+            if !create
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
         }
-        .with_context(|| format!("Cannot inspect directory: {}", current.display()))?;
-
-        ensure!(
-            metadata.is_dir() && !is_link(&metadata),
-            "Expected a directory without symlinks: {}",
-            current.display()
-        );
-        // The last component is the store. Its owner and write access must
-        // be exclusive even if the directory has the sticky bit.
-        check_store_access(&current, &metadata, uid, components.peek().is_some())?;
+        result => result.map(Some),
     }
-    Ok(true)
 }
 
 #[cfg(unix)]
@@ -196,7 +211,7 @@ fn effective_uid() -> u32 {
 }
 
 #[cfg(unix)]
-fn check_store_access(path: &Path, metadata: &Metadata, uid: u32, ancestor: bool) -> Result<()> {
+fn check_store_ownership(path: &Path, metadata: &Metadata, uid: u32, ancestor: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let owner = metadata.uid();
@@ -207,8 +222,17 @@ fn check_store_access(path: &Path, metadata: &Metadata, uid: u32, ancestor: bool
         "Untrusted backup store path {} (owner UID {owner}, mode {mode:04o}, effective UID {uid}). Verify archive provenance, then move verified backups to a store you own with no group or other write access.",
         path.display()
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_open_store_access(path: &Path, file: &File, uid: u32, ancestor: bool) -> Result<()> {
+    check_store_ownership(path, &file.metadata()?, uid, ancestor)?;
     #[cfg(target_os = "macos")]
-    macos_store_acl::validate(path, metadata)?;
+    macos_store_acl::inspect(file).with_context(|| format!(
+        "Cannot trust the backup store ACL at {}. Verify archive provenance and use a protected local store.",
+        visible_path(path)
+    ))?;
     Ok(())
 }
 
@@ -274,7 +298,7 @@ mod macos_store_acl {
         Ok(())
     }
 
-    fn inspect(file: &File) -> Result<()> {
+    pub(super) fn inspect(file: &File) -> Result<()> {
         // SAFETY: the borrowed descriptor is live and we own the returned ACL.
         let handle = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
         if handle.is_null() {
@@ -321,166 +345,332 @@ mod macos_store_acl {
 
 #[cfg(unix)]
 pub(crate) fn validate_config_access(path: &Path, metadata: &Metadata) -> Result<()> {
-    check_store_access(path, metadata, effective_uid(), false)
+    check_store_ownership(path, metadata, effective_uid(), false)?;
+    #[cfg(target_os = "macos")]
+    macos_store_acl::validate(path, metadata)?;
+    Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn validate_store_contents(path: &Path) -> Result<()> {
+pub(crate) fn validate_store_contents(directory: &File, path: &Path) -> Result<()> {
     let uid = effective_uid();
-    let mut directories = vec![path.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        let listing = match fs::read_dir(directory) {
-            Ok(listing) => listing,
-            // A concurrent SedX process may retire a snapshot before we lock.
+    for name in directory_names(directory)? {
+        let path = path.join(&name);
+        let entry = match open_relative(directory, &name, Access::Inspect, None) {
+            // Another SedX process may retire a snapshot before we lock.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+            result => result?,
         };
-        for entry in listing {
-            let path = entry?.path();
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            if is_link(&metadata) {
-                anyhow::bail!(
-                    "Expected a file without symlinks or a directory without symlinks in backup store: {}",
-                    path.display()
-                );
-            }
-            ensure!(
-                metadata.is_dir() || metadata.is_file(),
-                "Expected a regular file or directory in backup store: {}",
-                path.display()
-            );
-            check_store_access(&path, &metadata, uid, false)?;
-            if metadata.is_dir() {
-                directories.push(path);
-            }
+        let metadata = entry.metadata()?;
+        ensure!(
+            !is_link(&metadata),
+            "Expected a file without symlinks or a directory without symlinks in backup store: {}",
+            path.display()
+        );
+        ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "Expected a regular file or directory in backup store: {}",
+            path.display()
+        );
+        check_open_store_access(&path, &entry, uid, false)?;
+        if metadata.is_dir() {
+            validate_store_contents(&entry, &path)?;
         }
     }
     Ok(())
 }
 
 pub(crate) fn validate_file(path: &Path) -> Result<Option<Metadata>> {
-    let parent = path.parent().context("File path must have a parent")?;
-    validate_directory(parent)?;
-    inspect_file(path)
+    reject_parent_traversal(path)?;
+    let directory = open_output_parent(path)?;
+    inspect_output_in(&directory, path)?
+        .map(|file| file.metadata().map_err(Into::into))
+        .transpose()
 }
 
-// User operands may include "..". Walk in order so link/../file cannot hide a link.
-// Archive paths keep their stricter traversal rules above.
+// Walk user operands in order so link/../file cannot hide a link.
 pub(crate) fn validate_operand(path: &Path) -> Result<Option<Metadata>> {
-    let parent = path.parent().context("Expected a file path")?;
-    if let Err(error) = walk_directory(parent, false) {
-        if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == ErrorKind::NotFound)
-        {
+    optional_operand(path, Access::Inspect)?
+        .map(|file| file.metadata().map_err(Into::into))
+        .transpose()
+}
+
+#[derive(Default)]
+pub(crate) struct ScriptParents(HashMap<String, Option<FileIdentity>>);
+
+impl ScriptParents {
+    fn capture(&mut self, commands: &[crate::command::Command]) -> Result<()> {
+        use crate::command::Command;
+        for command in commands {
+            match command {
+                Command::Group { commands, .. } => self.capture(commands)?,
+                Command::ReadLine { filename, .. } => {
+                    read_line_source_or_absent(self.capture_file(filename))?;
+                }
+                Command::ReadFile { filename, .. } => {
+                    self.capture_file(filename)?;
+                }
+                command if let Some(filename) = command.output_filename() => {
+                    self.capture_file(filename).with_context(|| {
+                        ScriptOutputContext::new("prepare", Path::new(filename))
+                    })?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_file(&mut self, filename: &str) -> Result<Option<()>> {
+        let path = Path::new(filename);
+        let directory = if self.0.contains_key(filename) {
+            self.directory(filename)
+        } else {
+            open_output_parent(path)
+        };
+        let Some(directory) = optional_not_found(directory)? else {
+            self.0.entry(filename.to_owned()).or_insert(None);
             return Ok(None);
-        }
-        return Err(error);
+        };
+        inspect_output_in(&directory, path)?;
+        self.0
+            .insert(filename.to_owned(), Some(FileIdentity::of(&directory)?));
+        Ok(Some(()))
     }
-    inspect_file(path)
-}
 
-pub(crate) fn validate_script(commands: &[crate::command::Command]) -> Result<()> {
-    use crate::command::Command;
-    for command in commands {
-        match command {
-            Command::Group { commands, .. } => validate_script(commands)?,
-            Command::ReadLine { filename, .. } => {
-                read_line_source_or_absent(validate_operand(Path::new(filename)))?;
+    pub(crate) fn directory(&self, filename: &str) -> Result<File> {
+        let path = Path::new(filename);
+        let directory = match open_output_parent(path) {
+            Err(error) if matches!(self.0.get(filename), Some(Some(_))) => {
+                anyhow::bail!(
+                    "Cannot reopen script file parent for {}: {error:#}",
+                    visible_path(path)
+                );
             }
-            Command::ReadFile { filename, .. } => {
-                validate_operand(Path::new(filename))?;
-            }
-            command if let Some(filename) = command.output_filename() => {
-                let path = Path::new(filename);
-                validate_operand(path)
-                    .with_context(|| ScriptOutputContext::new("prepare", path))?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn inspect_file(path: &Path) -> Result<Option<Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
+            result => result?,
+        };
+        if let Some(expected) = self.0.get(filename) {
             ensure!(
-                metadata.is_file() && !is_link(&metadata),
-                "Expected a regular file without symlinks: {}",
+                Some(FileIdentity::of(&directory)?) == *expected,
+                "Script file parent changed: {}",
                 visible_path(path)
             );
-            Ok(Some(metadata))
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("Cannot inspect file: {}", visible_path(path)))
+        Ok(directory)
+    }
+
+    pub(crate) fn read(&self, filename: &str, line_source: bool) -> Result<Option<File>> {
+        let read = || {
+            let Some(directory) = optional_not_found(self.directory(filename))? else {
+                return Ok(None);
+            };
+            optional_file_in(&directory, Path::new(filename), Access::Read)
+        };
+        if line_source {
+            read_line_source_or_absent(read())
+        } else {
+            read()
         }
     }
+
+    pub(crate) fn verify(&self, commands: &[crate::command::Command]) -> Result<()> {
+        Self(self.0.clone()).capture(commands)
+    }
+}
+
+pub(crate) fn validate_script(commands: &[crate::command::Command]) -> Result<ScriptParents> {
+    let mut parents = ScriptParents::default();
+    parents.capture(commands)?;
+    Ok(parents)
 }
 
 pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
-    ensure!(
-        validate_file(path)?.is_some(),
-        "Backup file missing: {}",
-        visible_path(path)
-    );
-    open_checked(path, OpenOptions::new().read(true))
+    reject_parent_traversal(path)?;
+    open_operand(path, Access::Read, None, "Backup file missing")
 }
 
 pub(crate) fn open_input(path: &Path) -> Result<File> {
-    open_input_with(path, OpenOptions::new().read(true))
+    open_operand(path, Access::Read, None, "File not found")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OperandBinding {
+    pub(crate) parent: FileIdentity,
+    pub(crate) file: FileIdentity,
+}
+
+fn operand_binding(directory: &File, file: &File) -> Result<OperandBinding> {
+    Ok(OperandBinding {
+        parent: FileIdentity::of(directory)?,
+        file: FileIdentity::of(file)?,
+    })
+}
+
+#[allow(dead_code, reason = "used by CLI file previews")]
+pub(crate) fn open_bound_input(path: &Path, expected: Option<OperandBinding>) -> Result<File> {
+    open_input_snapshot(path, expected).map(|(file, _)| file)
+}
+
+pub(crate) fn open_input_snapshot(
+    path: &Path,
+    expected: Option<OperandBinding>,
+) -> Result<(File, OperandBinding)> {
+    let directory = open_output_parent(path)?;
+    let file = open_in(&directory, path, Access::Read)?;
+    let binding = operand_binding(&directory, &file)?;
+    ensure!(
+        expected.is_none_or(|expected| binding == expected),
+        "Input or its parent changed: {}",
+        visible_path(path)
+    );
+    Ok((file, binding))
 }
 
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn resolve_readable_operand(path: &Path) -> Result<(PathBuf, Metadata)> {
-    let file = open_input(path)?;
-    let resolved = fs::canonicalize(path)?;
-    let metadata = file.metadata()?;
-    Ok((resolved, metadata))
-}
-
-pub(crate) fn open_for_setting_permissions(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::{
-            Foundation::GENERIC_READ, Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+pub(crate) fn resolve_operand(
+    path: &Path,
+    require_readable: bool,
+) -> Result<Option<(PathBuf, OperandBinding, Metadata)>> {
+    let open = || -> Result<_> {
+        let directory = open_output_parent(path)?;
+        let access = if require_readable {
+            Access::Read
+        } else {
+            Access::Inspect
         };
-        options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
-    }
-    open_input_with(path, &mut options)
-}
-
-fn open_input_with(path: &Path, options: &mut OpenOptions) -> Result<File> {
+        let file = open_in(&directory, path, access)
+            .with_context(|| format!("Cannot open input: {}", visible_path(path)))?;
+        Ok((directory, file))
+    };
+    let (directory, file) = if require_readable {
+        match open() {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+            {
+                return Err(error)
+                    .with_context(|| format!("File not found: {}", visible_path(path)));
+            }
+            result => result?,
+        }
+    } else {
+        let Some(opened) = optional_not_found(open())? else {
+            return Ok(None);
+        };
+        opened
+    };
+    let binding = operand_binding(&directory, &file)?;
+    let resolved = fs::canonicalize(path)
+        .with_context(|| format!("Cannot resolve verified input: {}", visible_path(path)))?;
+    let resolved_directory = open_output_parent(&resolved)?;
+    let resolved_file = open_in(&resolved_directory, &resolved, Access::Inspect)?;
     ensure!(
-        validate_operand(path)?.is_some(),
-        "File not found: {}",
+        operand_binding(&resolved_directory, &resolved_file)? == binding,
+        "File changed while resolving its path: {}",
         visible_path(path)
     );
-    open_checked(path, options)
+    Ok(Some((resolved, binding, file.metadata()?)))
 }
 
-pub(crate) fn open_edit_target(path: &Path) -> Result<File> {
+pub(crate) fn open_existing_output_in(directory: &File, path: &Path) -> Result<Option<File>> {
+    optional_file_in(directory, path, Access::Write)
+}
+
+#[derive(Clone, Copy)]
+enum Access {
+    Directory,
+    Inspect,
+    Read,
+    Write,
+    Append,
+    Probe,
+    Edit,
+    #[cfg(windows)]
+    Delete,
+    #[cfg(windows)]
+    DeleteDirectory,
+}
+
+fn optional_not_found<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn optional_operand(path: &Path, access: Access) -> Result<Option<File>> {
+    optional_not_found(open_operand(path, access, None, "File not found"))
+}
+
+fn open_operand(
+    path: &Path,
+    access: Access,
+    create_mode: Option<u32>,
+    missing: &str,
+) -> Result<File> {
+    let directory = open_output_parent(path)?;
+    open_operand_in(&directory, path, access, create_mode, missing)
+}
+
+fn open_operand_in(
+    directory: &File,
+    path: &Path,
+    access: Access,
+    create_mode: Option<u32>,
+    missing: &str,
+) -> Result<File> {
+    let name = literal_file_name(path).expect("checked while opening parent");
+    let file = match open_in(directory, path, access) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            if let Some(mode) = create_mode {
+                return open_relative(directory, name, access, Some(mode))
+                    .with_context(|| format!("Cannot create file: {}", visible_path(path)));
+            }
+            return Err(error).with_context(|| format!("{missing}: {}", visible_path(path)));
+        }
+        result => result?,
+    };
+    Ok(file)
+}
+
+fn open_in(directory: &File, path: &Path, access: Access) -> Result<File> {
+    let name = literal_file_name(path)
+        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
+    // Inspect the entry through the bound directory before opening it for I/O.
+    let inspect = || open_relative(directory, name, Access::Inspect, None);
+    let context = || {
+        format!(
+            "Expected a regular file without symlinks: {}",
+            visible_path(path)
+        )
+    };
+    let entry = inspect().with_context(context)?;
+    let metadata = entry.metadata()?;
+    ensure!(metadata.is_file() && !is_link(&metadata), "{}", context());
+    if matches!(access, Access::Inspect) {
+        return Ok(entry);
+    }
+    let file = open_relative(directory, name, access, None).with_context(context)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && !is_link(&metadata), "{}", context());
     ensure!(
-        validate_operand(path)?.is_some(),
-        "File not found: {}",
+        FileIdentity::of(&entry)? == FileIdentity::of(&file)?,
+        "File changed while opening: {}",
         visible_path(path)
     );
-    open_checked(path, OpenOptions::new().read(true).write(true))
-}
-
-pub(crate) fn open_read_line_source(path: &Path) -> Result<Option<File>> {
-    if read_line_source_or_absent(validate_operand(path))?.is_none() {
-        return Ok(None);
-    }
-    read_line_source_or_absent(open_checked(path, OpenOptions::new().read(true)).map(Some))
+    Ok(file)
 }
 
 fn read_line_source_or_absent<T>(result: Result<Option<T>>) -> Result<Option<T>> {
@@ -506,48 +696,670 @@ pub(crate) fn file_location(path: &Path) -> Result<Option<PathBuf>> {
     let Some(name) = literal_file_name(path) else {
         return Ok(None);
     };
-    let parent = path.parent().context("Expected a file path")?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
+    let directory = match open_output_parent(path) {
+        Ok(directory) => directory,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
-    match fs::canonicalize(parent) {
-        Ok(parent) => Ok(Some(parent.join(name))),
-        // A write cannot create the file while its parent is missing.
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error)
-            .with_context(|| format!("Cannot resolve directory: {}", visible_path(parent))),
+    output_location_in(&directory, path, name).map(Some)
+}
+
+fn output_location_in(directory: &File, path: &Path, name: &OsStr) -> Result<PathBuf> {
+    let parent = output_parent(path);
+    let absolute = fs::canonicalize(parent)
+        .with_context(|| format!("Cannot resolve directory: {}", visible_path(parent)))?;
+    ensure!(
+        FileIdentity::of(directory)? == FileIdentity::of(&open_directory(&absolute, false)?)?,
+        "Directory changed while resolving its path: {}",
+        visible_path(parent)
+    );
+    Ok(absolute.join(name))
+}
+
+pub(crate) fn verified_output_location(directory: &File, path: &Path) -> Result<PathBuf> {
+    let name = literal_file_name(path)
+        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
+    output_location_in(directory, path, name)
+}
+
+pub(crate) fn inspect_output_in(directory: &File, path: &Path) -> Result<Option<File>> {
+    optional_file_in(directory, path, Access::Inspect)
+}
+
+pub(crate) fn read_restore_file_in(
+    directory: &File,
+    path: &Path,
+    write: bool,
+) -> Result<Option<File>> {
+    let access = if write { Access::Edit } else { Access::Read };
+    optional_file_in(directory, path, access)
+}
+
+fn optional_file_in(directory: &File, path: &Path, access: Access) -> Result<Option<File>> {
+    match open_in(directory, path, access) {
+        Ok(file) => Ok(Some(file)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
-pub(crate) fn open_output(path: &Path, create: bool) -> Result<File> {
-    let file = open_untruncated_output(path, create)?;
-    truncate_output(&file, path)?;
-    Ok(file)
+pub(crate) fn create_restore_file_in(directory: &File, path: &Path) -> Result<File> {
+    let name = literal_file_name(path)
+        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
+    open_relative(directory, name, Access::Edit, Some(0o600)).map_err(Into::into)
 }
 
-pub(crate) fn open_untruncated_output(path: &Path, create: bool) -> Result<File> {
-    validate_operand(path)?;
-    open_checked(path, OpenOptions::new().write(true).create(create))
+pub(crate) fn directory_available_space(directory: &File) -> Result<u64> {
+    #[cfg(unix)]
+    {
+        let stats = rustix::fs::fstatvfs(directory)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+    #[cfg(windows)]
+    {
+        let _ = directory;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+    }
 }
 
-pub(crate) fn probe_output_parent(path: &Path) -> Result<()> {
-    let parent = output_parent(path);
-    walk_directory(parent, false)?;
-    tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("Cannot create script output: {}", visible_path(path)))?
-        .close()
-        .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))
+pub(crate) fn sync_open_directory(directory: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // Search-only descriptors cannot be synced. Reopen this same directory.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // The returned descriptor is newly owned.
+        unsafe { File::from_raw_fd(fd) }.sync_all()?;
+    }
+    #[cfg(windows)]
+    let _ = directory;
+    Ok(())
+}
+
+fn verify_scratch_parent(
+    directory: &File,
+    path: &Path,
+    expected: Option<FileIdentity>,
+) -> Result<()> {
+    if let Some(expected) = expected {
+        ensure!(
+            FileIdentity::of(directory)? == expected,
+            "Temporary file parent changed: {}",
+            visible_path(output_parent(path))
+        );
+    }
+    Ok(())
+}
+
+pub(crate) struct ScratchDirectory {
+    path: PathBuf,
+    binding: OperandBinding,
+}
+
+impl ScratchDirectory {
+    pub(crate) fn create(parent: &Path, expected: Option<FileIdentity>) -> Result<Self> {
+        let path = resolve_system_directory_alias(parent)
+            .join(format!(".sedx-rewrite-{}", uuid::Uuid::new_v4()));
+        let directory = open_output_parent(&path)?;
+        verify_scratch_parent(&directory, &path, expected)?;
+        let path = verified_output_location(&directory, &path)?;
+        let name = literal_file_name(&path).context("Missing scratch directory name")?;
+        #[cfg(unix)]
+        let file = {
+            make_child_directory(&directory, name)?;
+            open_relative(&directory, name, Access::Directory, None)?
+        };
+        #[cfg(windows)]
+        let file = open_relative(&directory, name, Access::DeleteDirectory, Some(0))?;
+        let binding = operand_binding(&directory, &file)?;
+        Ok(Self { path, binding })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn identity(&self) -> FileIdentity {
+        self.binding.file
+    }
+
+    pub(crate) fn parent_identity(&self) -> FileIdentity {
+        self.binding.parent
+    }
+
+    fn remove(&self) -> Result<()> {
+        let directory = open_output_parent(&self.path)?;
+        let name = literal_file_name(&self.path).context("Missing scratch directory name")?;
+        #[cfg(unix)]
+        let file = open_relative(&directory, name, Access::Directory, None)?;
+        #[cfg(windows)]
+        let file = open_relative(&directory, name, Access::DeleteDirectory, None)?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir()
+            && !is_link(&metadata)
+            && operand_binding(&directory, &file)? == self.binding
+        {
+            #[cfg(unix)]
+            unlink_child(&directory, name, libc::AT_REMOVEDIR)?;
+            #[cfg(windows)]
+            delete_windows_file(&file)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScratchDirectory {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+pub(crate) struct ScratchPath {
+    path: PathBuf,
+    binding: OperandBinding,
+    cleanup: bool,
+}
+
+impl AsRef<Path> for ScratchPath {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl ScratchPath {
+    pub(crate) fn create(parent: &Path, expected: Option<FileIdentity>) -> Result<(File, Self)> {
+        let path = resolve_system_directory_alias(parent)
+            .join(format!(".sedx-scratch-{}", uuid::Uuid::new_v4()));
+        let directory = open_output_parent(&path)?;
+        verify_scratch_parent(&directory, &path, expected)?;
+        let path = verified_output_location(&directory, &path)?;
+        let file = create_restore_file_in(&directory, &path)?;
+        let binding = operand_binding(&directory, &file)?;
+        Ok((
+            file,
+            Self {
+                binding,
+                path,
+                cleanup: true,
+            },
+        ))
+    }
+
+    pub(crate) fn reopen(&self, write: bool) -> Result<File> {
+        let directory = open_output_parent(&self.path)?;
+        let file = read_restore_file_in(&directory, &self.path, write)?
+            .with_context(|| format!("Temporary file missing: {}", visible_path(&self.path)))?;
+        ensure!(
+            operand_binding(&directory, &file)? == self.binding,
+            "Temporary file was replaced: {}",
+            visible_path(&self.path)
+        );
+        Ok(file)
+    }
+
+    pub(crate) fn persist(
+        mut self,
+        permissions: fs::Permissions,
+        directory: &File,
+        target: &Path,
+        verify: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        let source = open_output_parent(&self.path)?;
+        let mut file = open_restore_stage(&source, &self.path)?
+            .with_context(|| format!("Prepared file missing: {}", visible_path(&self.path)))?;
+        ensure!(
+            operand_binding(&source, &file)? == self.binding,
+            "Temporary file was replaced: {}",
+            visible_path(&self.path)
+        );
+        verify(&mut file)?;
+        file.set_permissions(permissions)?;
+        publish_file_in(&source, directory, &file, &self.path, target, true)
+            .with_context(|| format!("Failed to persist temp file to {}", visible_path(target)))?;
+        self.cleanup = false;
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<()> {
+        let directory = open_output_parent(&self.path)?;
+        let Some(file) = open_restore_stage(&directory, &self.path)? else {
+            return Ok(());
+        };
+        if operand_binding(&directory, &file)? == self.binding {
+            remove_file_in(&directory, &file, &self.path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScratchPath {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = self.remove();
+        }
+    }
+}
+
+pub(crate) fn open_private_lock_in(directory: &File, path: &Path) -> Result<File> {
+    if let Some(file) = open_existing_output_in(directory, path)? {
+        return Ok(file);
+    }
+    let name = literal_file_name(path).context("Expected a lock file name")?;
+    match open_relative(directory, name, Access::Write, Some(0o600)) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            open_in(directory, path, Access::Write)
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+pub(crate) fn entry_metadata_in(directory: &File, path: &Path) -> Result<Option<Metadata>> {
+    let name = literal_file_name(path).context("Expected an entry name")?;
+    match open_relative(directory, name, Access::Inspect, None) {
+        Ok(file) => Ok(Some(file.metadata()?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn directory_in(parent: &File, path: &Path) -> Result<Option<File>> {
+    let name = literal_file_name(path).context("Expected a directory name")?;
+    match open_relative(parent, name, Access::Directory, None) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        result => checked_directory(result, path).map(Some),
+    }
+}
+
+pub(crate) fn retire_directory_in(
+    parent: &File,
+    archive: &File,
+    path: &Path,
+    retired: &Path,
+) -> Result<()> {
+    let name = literal_file_name(path).context("Expected an archive directory name")?;
+    #[cfg(unix)]
+    let access = Access::Directory;
+    #[cfg(windows)]
+    let access = Access::DeleteDirectory;
+    let current = checked_directory(open_relative(parent, name, access, None), path)?;
+    ensure!(
+        FileIdentity::of(archive)? == FileIdentity::of(&current)?,
+        "Backup archive changed: {}",
+        visible_path(path)
+    );
+    publish_file_in(parent, parent, &current, path, retired, false)
+}
+
+pub(crate) fn remove_directory_tree_in(
+    parent: &File,
+    path: &Path,
+    expected: Option<FileIdentity>,
+) -> Result<()> {
+    let name = literal_file_name(path).context("Expected a directory name")?;
+    #[cfg(unix)]
+    let access = Access::Directory;
+    #[cfg(windows)]
+    let access = Access::DeleteDirectory;
+    let directory = checked_directory(open_relative(parent, name, access, None), path)?;
+    let opened = FileIdentity::of(&directory)?;
+    ensure!(
+        expected.is_none_or(|expected| expected == opened),
+        "Backup directory changed before cleanup: {}",
+        visible_path(path)
+    );
+    for child in directory_names(&directory)? {
+        let child_path = path.join(&child);
+        let entry = open_relative(&directory, &child, Access::Inspect, None)?;
+        let metadata = entry.metadata()?;
+        ensure!(
+            !is_link(&metadata),
+            "Unexpected link in backup store: {}",
+            visible_path(&child_path)
+        );
+        let expected = FileIdentity::of(&entry)?;
+        drop(entry);
+        if metadata.is_dir() {
+            remove_directory_tree_in(&directory, &child_path, Some(expected))?;
+        } else {
+            clean_owned_stage(&directory, &child_path, expected)?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let current =
+            checked_directory(open_relative(parent, name, Access::Directory, None), path)?;
+        ensure!(
+            FileIdentity::of(&directory)? == FileIdentity::of(&current)?,
+            "Backup directory changed during cleanup: {}",
+            visible_path(path)
+        );
+        unlink_child(parent, name, libc::AT_REMOVEDIR)?;
+    }
+    #[cfg(windows)]
+    delete_windows_file(&directory)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn directory_names(directory: &File) -> Result<Vec<std::ffi::OsString>> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    use std::os::unix::ffi::OsStrExt;
+
+    let readable = openat(
+        directory,
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut names = Vec::new();
+    for entry in Dir::new(readable)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(OsStr::from_bytes(name).to_owned());
+        }
+    }
+    Ok(names)
+}
+
+#[cfg(windows)]
+pub(crate) fn directory_names(_directory: &File) -> Result<Vec<std::ffi::OsString>> {
+    // Backup stores require ownership and access checks, currently Unix-only.
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+}
+
+pub(crate) fn create_private_directory_in(parent: &File, path: &Path) -> Result<File> {
+    let name = literal_file_name(path).context("Expected a directory name")?;
+    #[cfg(unix)]
+    let file = {
+        make_child_directory(parent, name)?;
+        open_relative(parent, name, Access::Directory, None)
+    };
+    #[cfg(windows)]
+    let file = open_relative(parent, name, Access::DeleteDirectory, Some(0));
+    checked_directory(file, path)
+}
+
+pub(crate) fn clean_owned_stage(
+    directory: &File,
+    path: &Path,
+    expected: FileIdentity,
+) -> Result<()> {
+    if let Some(file) = open_restore_stage(directory, path)?
+        && FileIdentity::of(&file)? == expected
+    {
+        remove_file_in(directory, &file, path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clean_restore_stage(directory: &File, path: &Path) -> Result<()> {
+    let Some(file) = open_restore_stage(directory, path)? else {
+        return Ok(());
+    };
+    remove_file_in(directory, &file, path)
+}
+
+fn remove_file_in(directory: &File, file: &File, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let name = literal_file_name(path).context("Expected a file name")?;
+        let _ = file;
+        unlink_child(directory, name, 0)?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = (directory, path);
+        delete_windows_file(file)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_windows_file(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // The borrowed file handle has DELETE access and the input is valid.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub(crate) fn open_restore_stage(directory: &File, path: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let access = Access::Read;
+    #[cfg(windows)]
+    let access = Access::Delete;
+    optional_file_in(directory, path, access)
+}
+
+pub(crate) fn publish_restore_file(
+    directory: &File,
+    file: &File,
+    stage: &Path,
+    target: &Path,
+    replace: bool,
+) -> Result<()> {
+    publish_file_in(directory, directory, file, stage, target, replace)
+}
+
+pub(crate) fn open_edit_target_in(directory: &File, path: &Path) -> Result<File> {
+    open_in(directory, path, Access::Edit)
+}
+
+#[cfg(unix)]
+fn publish_file_in(
+    source: &File,
+    directory: &File,
+    _file: &File,
+    stage: &Path,
+    target: &Path,
+    replace: bool,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = |path| -> Result<_> {
+        Ok(CString::new(
+            literal_file_name(path)
+                .context("Expected a file name")?
+                .as_bytes(),
+        )?)
+    };
+    let stage = name(stage)?;
+    let target = name(target)?;
+    let source = source.as_raw_fd();
+    let fd = directory.as_raw_fd();
+    // Both directory descriptors and single-component names stay valid for each call.
+    let result = if replace {
+        unsafe { libc::renameat(source, stage.as_ptr(), fd, target.as_ptr()) }
+    } else {
+        #[cfg(target_os = "linux")]
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                source,
+                stage.as_ptr(),
+                fd,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) as libc::c_int
+        };
+        #[cfg(target_os = "macos")]
+        let result = unsafe {
+            libc::renameatx_np(
+                source,
+                stage.as_ptr(),
+                fd,
+                target.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = unsafe {
+            if libc::linkat(source, stage.as_ptr(), fd, target.as_ptr(), 0) == 0 {
+                libc::unlinkat(source, stage.as_ptr(), 0)
+            } else {
+                -1
+            }
+        };
+        result
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_file_in(
+    _source: &File,
+    directory: &File,
+    file: &File,
+    _stage: &Path,
+    target: &Path,
+    replace: bool,
+) -> Result<()> {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle,
+    };
+
+    let name: Vec<_> = literal_file_name(target)
+        .context("Expected a file name")?
+        .encode_wide()
+        .collect();
+    ensure!(
+        name.iter()
+            .copied()
+            .all(|unit| unit != 0 && unit != u16::from(b':')),
+        "Invalid restore file name"
+    );
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_bytes = std::mem::size_of_val(name.as_slice());
+    let size = (offset + name_bytes).max(size_of::<FILE_RENAME_INFO>());
+    // Allocate an aligned buffer for the header and variable-length name.
+    let mut buffer =
+        vec![FILE_RENAME_INFO::default(); size.div_ceil(size_of::<FILE_RENAME_INFO>())];
+    buffer[0].Anonymous = FILE_RENAME_INFO_0 {
+        Flags: u32::from(replace),
+    };
+    buffer[0].RootDirectory = directory.as_raw_handle();
+    buffer[0].FileNameLength = u32::try_from(name_bytes)?;
+    // The aligned allocation has room for the header and the full UTF-16 name.
+    unsafe {
+        buffer
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(offset)
+            .cast::<u16>()
+            .copy_from_nonoverlapping(name.as_ptr(), name.len());
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            buffer.as_ptr().cast(),
+            u32::try_from(size)?,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn open_untruncated_output_in(directory: &File, path: &Path) -> Result<File> {
+    open_operand_in(
+        directory,
+        path,
+        Access::Write,
+        Some(0o666),
+        "File not found",
+    )
+}
+
+pub(crate) fn probe_output_parent(directory: &File, path: &Path) -> Result<()> {
+    let name = format!(".sedx-output-probe-{}", uuid::Uuid::new_v4());
+    let name = OsStr::new(&name);
+    let file = open_relative(directory, name, Access::Probe, Some(0o600))
+        .with_context(|| format!("Cannot create script output: {}", visible_path(path)))?;
+    #[cfg(unix)]
+    clean_owned_stage(
+        directory,
+        &path.with_file_name(name),
+        FileIdentity::of(&file)?,
+    )
+    .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))?;
+    drop(file);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlink_child(directory: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(name.as_bytes())?;
+    // The fd is borrowed and the NUL-terminated name is a single component.
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
 }
 
 pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
-    literal_file_name(path)
-        .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
-    let parent = output_parent(path);
-    // Script paths can traverse an existing directory with "..". Check each
-    // component in order, as for other operands, before opening the directory.
-    walk_directory(parent, false)?;
+    if literal_file_name(path).is_none() {
+        #[cfg(unix)]
+        if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR).into());
+        }
+        // A terminal "." or ".." can only name a directory. Resolve its
+        // directory components securely to retain a missing-component error.
+        open_directory(path, false)?;
+        anyhow::bail!(
+            "Expected a regular file without symlinks: {}",
+            visible_path(path)
+        );
+    }
+    open_directory(output_parent(path), false)
+}
+
+fn open_directory_anchor(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -573,25 +1385,13 @@ pub(crate) fn open_output_parent(path: &Path) -> Result<File> {
             .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let directory = options.open(parent).with_context(|| {
-        format!(
-            "Cannot open script output directory: {}",
-            visible_path(parent)
-        )
-    })?;
-    let metadata = directory.metadata()?;
-    ensure!(
-        metadata.is_dir() && !is_link(&metadata),
-        "Expected a directory without symlinks: {}",
-        visible_path(parent)
-    );
-    Ok(directory)
+    checked_directory(options.open(path), path)
 }
 
 pub(crate) fn create_output_in(directory: &File, path: &Path) -> Result<File> {
     let name = literal_file_name(path)
         .with_context(|| format!("Expected a file name: {}", visible_path(path)))?;
-    create_output_relative(directory, name)
+    open_relative(directory, name, Access::Write, Some(0o666))
         .with_context(|| format!("Cannot create script output: {}", visible_path(path)))
 }
 
@@ -606,15 +1406,51 @@ fn literal_file_name(path: &Path) -> Option<&OsStr> {
 }
 
 #[cfg(unix)]
-fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<File> {
+fn open_relative(
+    directory: &File,
+    name: &OsStr,
+    access: Access,
+    create: Option<u32>,
+) -> std::io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_os = "linux")]
+    let (directory_access, inspect_access) = (libc::O_PATH, libc::O_PATH);
+    #[cfg(target_vendor = "apple")]
+    let (directory_access, inspect_access) = (libc::O_SEARCH, libc::O_EVTONLY);
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let (directory_access, inspect_access) = (libc::O_RDONLY, libc::O_RDONLY);
+
     let name = CString::new(name.as_bytes())?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // The fd is borrowed, the name is a single NUL-terminated component, and
-    // the mode is supplied as required by O_CREAT. The OS applies the umask.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o666) };
+    let flags = match access {
+        Access::Directory => directory_access | libc::O_DIRECTORY,
+        Access::Inspect => inspect_access,
+        Access::Read => libc::O_RDONLY,
+        Access::Write | Access::Probe => libc::O_WRONLY,
+        Access::Append => libc::O_WRONLY | libc::O_APPEND,
+        Access::Edit => libc::O_RDWR,
+    };
+    let flags = flags
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
+        | if create.is_some() {
+            libc::O_CREAT | libc::O_EXCL
+        } else {
+            0
+        };
+    // The fd is borrowed and the NUL-terminated name is a single component.
+    // The OS applies the umask to the supplied mode when creating a file.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags,
+            create.unwrap_or(0) as libc::c_uint,
+        )
+    };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -622,8 +1458,40 @@ fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<Fil
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
+fn create_child_directory(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    match make_child_directory(directory, name) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn make_child_directory(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(name.as_bytes())?;
+    // The borrowed fd and NUL-terminated name are valid during mkdirat.
+    if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
+}
+
 #[cfg(windows)]
-fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<File> {
+fn create_child_directory(directory: &File, name: &OsStr) -> std::io::Result<()> {
+    open_relative(directory, name, Access::Directory, Some(0)).map(drop)
+}
+
+#[cfg(windows)]
+fn open_relative(
+    directory: &File,
+    name: &OsStr,
+    access: Access,
+    create: Option<u32>,
+) -> std::io::Result<File> {
     use std::os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle},
@@ -633,7 +1501,9 @@ fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<Fil
         Wdk::{
             Foundation::OBJECT_ATTRIBUTES,
             Storage::FileSystem::{
-                FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+                FILE_CREATE, FILE_DELETE_ON_CLOSE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE,
+                FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+                NtCreateFile,
             },
         },
         Win32::{
@@ -642,8 +1512,9 @@ fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<Fil
                 UNICODE_STRING,
             },
             Storage::FileSystem::{
-                FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-                FILE_SHARE_WRITE,
+                DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+                FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
             },
             System::IO::IO_STATUS_BLOCK,
         },
@@ -673,6 +1544,28 @@ fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<Fil
         Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         ..Default::default()
     };
+    let desired_access = match access {
+        Access::Directory => FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+        Access::DeleteDirectory => FILE_READ_ATTRIBUTES | FILE_TRAVERSE | DELETE,
+        Access::Inspect => FILE_READ_ATTRIBUTES,
+        Access::Read => FILE_GENERIC_READ,
+        Access::Write => FILE_GENERIC_WRITE,
+        Access::Append => FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+        Access::Probe => FILE_GENERIC_WRITE | DELETE,
+        Access::Edit => FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        Access::Delete => FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES | DELETE,
+    };
+    let disposition = match (access, create) {
+        (_, None) => FILE_OPEN,
+        (Access::Directory, Some(_)) => FILE_OPEN_IF,
+        (_, Some(_)) => FILE_CREATE,
+    };
+    let options = match access {
+        Access::Directory | Access::DeleteDirectory => FILE_DIRECTORY_FILE,
+        Access::Inspect => 0,
+        Access::Probe => FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
+        _ => FILE_NON_DIRECTORY_FILE,
+    };
     let mut handle: HANDLE = null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
     // The directory, name buffer and attribute structure outlive the call.
@@ -680,14 +1573,14 @@ fn create_output_relative(directory: &File, name: &OsStr) -> std::io::Result<Fil
     let status = unsafe {
         NtCreateFile(
             &mut handle,
-            FILE_GENERIC_WRITE,
+            desired_access | SYNCHRONIZE,
             &attributes,
             &mut status_block,
             null(),
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            disposition,
+            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
             0,
         )
@@ -714,7 +1607,7 @@ pub(crate) fn truncate_output(file: &File, path: &Path) -> Result<()> {
         .with_context(|| format!("Cannot truncate {}", visible_path(path)))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileIdentity(u64, u64);
 
 #[cfg(unix)]
@@ -767,31 +1660,7 @@ fn file_handle_info(
     Ok(info)
 }
 
-fn open_checked(path: &Path, options: &mut OpenOptions) -> Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("Cannot open regular file: {}", visible_path(path)))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && !is_link(&metadata),
-        "Expected a regular file without symlinks: {}",
-        visible_path(path)
-    );
-    Ok(file)
-}
-
-fn is_link(metadata: &Metadata) -> bool {
+pub(crate) fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -800,4 +1669,106 @@ fn is_link(metadata: &Metadata) -> bool {
     }
     #[cfg(not(windows))]
     metadata.file_type().is_symlink()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn opened_parent_supports_read_and_write_after_rename() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("active");
+        let archive = root.join("archive");
+        fs::create_dir(&parent)?;
+        let path = parent.join("record");
+        fs::write(&path, b"record\n")?;
+        let directory = open_output_parent(&path)?;
+        fs::rename(parent, &archive)?;
+
+        let mut contents = Vec::new();
+        open_in(&directory, &path, Access::Read)?.read_to_end(&mut contents)?;
+        assert_eq!(contents, b"record\n");
+        let output = path.with_file_name("new-record");
+        create_output_in(&directory, &output)?.write_all(&contents)?;
+        assert_eq!(fs::read(archive.join("new-record"))?, contents);
+        assert!(create_output_in(&directory, &output).is_err());
+        Ok(())
+    }
+    #[test]
+    fn restore_publication_keeps_the_open_parent_and_exclusive_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("active");
+        let archive = root.join("archive");
+        fs::create_dir(&parent)?;
+        let stage = parent.join("stage");
+        let target = parent.join("record");
+        let directory = open_output_parent(&target)?;
+        let mut file = create_restore_file_in(&directory, &stage)?;
+        file.write_all(b"restored\n")?;
+        fs::write(&target, b"existing\n")?;
+        fs::rename(parent, &archive)?;
+
+        assert!(publish_restore_file(&directory, &file, &stage, &target, false).is_err());
+        assert_eq!(fs::read(archive.join("record"))?, b"existing\n");
+        publish_restore_file(&directory, &file, &stage, &target, true)?;
+        assert_eq!(fs::read(archive.join("record"))?, b"restored\n");
+        assert!(!archive.join("stage").exists());
+        Ok(())
+    }
+    #[test]
+    fn resolved_input_keeps_the_identity_of_its_ancestor() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let outer = root.join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner)?;
+        let input = inner.join("input");
+        fs::write(&input, b"record\n")?;
+        let (resolved, binding, _) = resolve_operand(&outer.join("inner/../inner/input"), true)?
+            .context("Missing fixture")?;
+        assert_eq!(resolved, input);
+        assert!(open_bound_input(&resolved, Some(binding)).is_ok());
+
+        let moved = root.join("moved");
+        fs::rename(&outer, &moved)?;
+        std::os::unix::fs::symlink(&moved, &outer)?;
+        assert!(open_bound_input(&resolved, Some(binding)).is_err());
+
+        fs::remove_file(outer.as_path())?;
+        fs::create_dir_all(&inner)?;
+        fs::hard_link(moved.join("inner/input"), &input)?;
+        assert!(open_bound_input(&resolved, Some(binding)).is_err());
+        Ok(())
+    }
+    #[test]
+    fn script_io_rejects_a_changed_parent_after_validation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let parent = root.join("active");
+        let archive = root.join("archive");
+        fs::create_dir(&parent)?;
+        let input = parent.join("record");
+        let output = parent.join("output");
+        fs::write(&input, b"record\n")?;
+        let input_name = input.to_str().context("fixture path must be UTF-8")?;
+        let output_name = output.to_str().context("fixture path must be UTF-8")?;
+        let mut parents = ScriptParents::default();
+        parents.capture_file(input_name)?;
+        parents.capture_file(output_name)?;
+        fs::rename(&parent, &archive)?;
+        fs::create_dir(&parent)?;
+        fs::write(&input, b"other\n")?;
+
+        assert!(parents.read(input_name, false).is_err());
+        assert!(parents.read(input_name, true).is_err());
+        assert!(parents.directory(output_name).is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read(archive.join("record"))?, b"record\n");
+        assert_eq!(fs::read(input)?, b"other\n");
+        Ok(())
+    }
 }

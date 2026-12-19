@@ -41,8 +41,13 @@ impl OutputSnapshot {
 }
 
 enum DestinationSnapshot {
-    Existing(OutputSnapshot),
-    Missing { parent: FileIdentity },
+    Existing {
+        file: OutputSnapshot,
+        parent: FileIdentity,
+    },
+    Missing {
+        parent: FileIdentity,
+    },
 }
 
 pub(super) struct StagedOutputs {
@@ -73,20 +78,23 @@ impl StagedOutputs {
     pub(super) fn open(
         &mut self,
         path: &Path,
+        directory: &File,
         existing: Option<(&File, FileIdentity)>,
     ) -> Result<(File, usize)> {
         let (key, snapshot) = if let Some((file, identity)) = existing {
             (
                 OutputKey::Existing(identity),
-                DestinationSnapshot::Existing(OutputSnapshot::capture(file, identity)?),
+                DestinationSnapshot::Existing {
+                    file: OutputSnapshot::capture(file, identity)?,
+                    parent: FileIdentity::of(directory)?,
+                },
             )
         } else {
-            let directory = path_policy::open_output_parent(path)?;
-            path_policy::probe_output_parent(path)?;
+            path_policy::probe_output_parent(directory, path)?;
             (
-                OutputKey::New(path_policy::file_location(path)?.context("Missing output parent")?),
+                OutputKey::New(path_policy::verified_output_location(directory, path)?),
                 DestinationSnapshot::Missing {
-                    parent: FileIdentity::of(&directory)?,
+                    parent: FileIdentity::of(directory)?,
                 },
             )
         };
@@ -134,17 +142,17 @@ impl StagedOutputs {
 
     fn verify_destination(path: &Path, snapshot: &DestinationSnapshot) -> Result<()> {
         match snapshot {
-            DestinationSnapshot::Existing(snapshot) => {
-                Self::reopen_target(path, snapshot)?;
+            DestinationSnapshot::Existing { file, parent } => {
+                Self::reopen_target(path, file, *parent)?;
             }
             DestinationSnapshot::Missing { parent } => {
-                Self::reopen_parent(path, *parent)?;
+                let directory = Self::reopen_parent(path, *parent)?;
                 ensure!(
-                    path_policy::validate_operand(path)?.is_none(),
+                    path_policy::inspect_output_in(&directory, path)?.is_none(),
                     "Script output appeared after preparation: {}",
                     visible_path(path)
                 );
-                path_policy::probe_output_parent(path)?;
+                path_policy::probe_output_parent(&directory, path)?;
             }
         }
         Ok(())
@@ -165,8 +173,15 @@ impl StagedOutputs {
         Ok(directory)
     }
 
-    fn reopen_target(path: &Path, snapshot: &OutputSnapshot) -> Result<File> {
-        let destination = path_policy::open_untruncated_output(path, false)?;
+    fn reopen_target(path: &Path, snapshot: &OutputSnapshot, parent: FileIdentity) -> Result<File> {
+        let directory = Self::reopen_parent(path, parent)?;
+        let destination =
+            path_policy::open_existing_output_in(&directory, path)?.with_context(|| {
+                format!(
+                    "Script output disappeared after preparation: {}",
+                    visible_path(path)
+                )
+            })?;
         let identity = FileIdentity::of(&destination)?;
         ensure!(
             OutputSnapshot::capture(&destination, identity)? == *snapshot,
@@ -195,8 +210,8 @@ impl StagedOutputs {
             let result = (|| -> Result<()> {
                 let mut source = self.files[*index].reopen()?;
                 let mut destination = match snapshot {
-                    DestinationSnapshot::Existing(snapshot) => {
-                        let file = Self::reopen_target(path, snapshot)?;
+                    DestinationSnapshot::Existing { file, parent } => {
+                        let file = Self::reopen_target(path, file, *parent)?;
                         path_policy::truncate_output(&file, path)?;
                         file
                     }
@@ -273,7 +288,8 @@ mod tests {
         let tail = root.join("tail");
         let mut staged = StagedOutputs::new(ScratchBudget::default());
         for path in [&first, &problem, &tail] {
-            let (mut output, index) = staged.open(path, None)?;
+            let directory = path_policy::open_output_parent(path)?;
+            let (mut output, index) = staged.open(path, &directory, None)?;
             staged.reserve_through(index, 2)?;
             output.write_all(b"y\n")?;
         }
@@ -295,6 +311,49 @@ mod tests {
         assert!(!problem.exists());
         assert!(!root.join("original/second").exists());
         assert!(!tail.exists());
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn existing_output_stays_intact_when_an_ancestor_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let outer = root.join("outer");
+        let parent = outer.join("inner");
+        fs::create_dir_all(&parent)?;
+        let path = parent.join("record");
+        fs::write(&path, b"before\n")?;
+        let directory = path_policy::open_output_parent(&path)?;
+        let file =
+            path_policy::open_existing_output_in(&directory, &path)?.context("missing output")?;
+        let mut staged = StagedOutputs::new(ScratchBudget::default());
+        let (mut output, index) =
+            staged.open(&path, &directory, Some((&file, FileIdentity::of(&file)?)))?;
+        staged.reserve_through(index, 6)?;
+        output.write_all(b"after\n")?;
+        staged.verify()?;
+        let original = root.join("original");
+        fs::rename(&outer, &original)?;
+        std::os::unix::fs::symlink(&original, &outer)?;
+
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(original.join("inner/record"))?, b"before\n");
+        Ok(())
+    }
+
+    #[test]
+    fn newly_created_destination_is_preserved_when_prepared_output_is_published() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?.join("record");
+        let directory = path_policy::open_output_parent(&path)?;
+        let mut staged = StagedOutputs::new(ScratchBudget::default());
+        let (mut output, index) = staged.open(&path, &directory, None)?;
+        staged.reserve_through(index, 6)?;
+        output.write_all(b"after\n")?;
+        fs::write(&path, b"keep\n")?;
+
+        assert!(staged.publish().is_err());
+        assert_eq!(fs::read(path)?, b"keep\n");
         Ok(())
     }
 }

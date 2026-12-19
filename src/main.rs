@@ -199,11 +199,14 @@ fn execute_stdin(
         .parse(expression)
         .context("Failed to parse expression")?;
 
-    path_policy::validate_script(&commands)?;
+    let parents = path_policy::validate_script(&commands)?;
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
 
     let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
+    let mut outputs = WriteOutputs::default();
+    outputs.set_script_parents(parents);
+    processor.set_write_outputs(outputs);
     processor.set_no_default_output(quiet);
     processor.set_dry_run(dry_run);
 
@@ -240,13 +243,16 @@ fn execute_command(
         Err(error) => return report_startup_error(error, expression, json, jobs.is_some()),
     };
 
-    if let Err(error) = path_policy::validate_script(&commands) {
-        if !dry_run && jobs.is_none() && error.is::<path_policy::ScriptOutputContext>() {
-            eprintln!("{}", visible_lines(&format!("{error:#}")));
-            return report_empty_failure(expression, json);
+    let parents = match path_policy::validate_script(&commands) {
+        Ok(parents) => parents,
+        Err(error) => {
+            if !dry_run && jobs.is_none() && error.is::<path_policy::ScriptOutputContext>() {
+                eprintln!("{}", visible_lines(&format!("{error:#}")));
+                return report_empty_failure(expression, json);
+            }
+            return report_startup_error(error, expression, json, jobs.is_some());
         }
-        return report_startup_error(error, expression, json, jobs.is_some());
-    }
+    };
     let mut independent = jobs.is_some()
         && commands.iter().all(|command| {
             matches!(command, Command::Substitution { pattern, flags, range: None, .. }
@@ -274,22 +280,21 @@ fn execute_command(
     let mut seen = HashSet::new();
     let mut file_paths = Vec::new();
     let mut identities = HashSet::new();
+    let mut bindings = Vec::new();
     let mut sizes = Vec::new();
     let mut input_error = None;
     for f in files {
         let operand = PathBuf::from(f);
-        let (path, metadata) = if jobs.is_some() {
-            match path_policy::resolve_readable_operand(&operand) {
-                Ok((path, metadata)) => (path, Some(metadata)),
-                Err(error) => {
-                    // Finish the earlier operands before reporting a later invalid path.
-                    input_error = Some((operand, error));
-                    break;
-                }
+        let (path, binding, metadata) = match path_policy::resolve_operand(&operand, jobs.is_some())
+        {
+            Ok(Some((path, binding, metadata))) => (path, Some(binding), Some(metadata)),
+            Ok(None) => (operand, None, None),
+            Err(error) if jobs.is_some() => {
+                // Finish earlier operands before reporting a later invalid path.
+                input_error = Some((operand, error));
+                break;
             }
-        } else {
-            path_policy::validate_operand(&operand)?;
-            (fs::canonicalize(&operand).unwrap_or(operand), None)
+            Err(error) => return Err(error),
         };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
@@ -304,14 +309,11 @@ fn execute_command(
                     json,
                 );
             }
-            if independent && let Some(metadata) = metadata {
-                let identity = path_policy::operand_identity(&path, &metadata);
-                match identity {
-                    Ok(identity) => independent = identities.insert(identity),
-                    Err(error) => return report_processing_error(&path, &error, expression, json),
-                }
+            if independent && let (Some(binding), Some(metadata)) = (binding, metadata) {
+                independent = identities.insert(binding.file);
                 sizes.push(metadata.len());
             }
+            bindings.push(binding);
             file_paths.push(path);
         }
     }
@@ -324,6 +326,11 @@ fn execute_command(
 
     drop(seen);
     drop(identities);
+    let bindings: HashMap<_, _> = file_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .zip(bindings)
+        .collect();
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
     let temp_dir = std::env::temp_dir();
@@ -363,6 +370,7 @@ fn execute_command(
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }
     };
+    write_outputs.set_script_parents(parents);
     if (interactive || jobs.is_some())
         && !dry_run
         && file_processor::common::contains_external_write(&commands)
@@ -383,6 +391,7 @@ fn execute_command(
         preview_selection,
         scratch: &scratch,
         temp_dir: &temp_dir,
+        bindings: &bindings,
     };
     let mut append_report = |index: usize,
                              preview: Result<FilePreview>,
@@ -465,7 +474,9 @@ fn execute_command(
                 {
                     return estimate;
                 }
-                let estimate = growth.working_set(&file_paths[index], sizes[index], max_mem_bytes);
+                let path = file_paths[index].as_path();
+                let estimate =
+                    growth.working_set(path, bindings[path], sizes[index], max_mem_bytes);
                 last_estimate = Some((index, estimate));
                 estimate
             },
@@ -474,7 +485,7 @@ fn execute_command(
                     path,
                     use_streaming(size),
                     &PreviousRegex::default(),
-                    &WriteOutputs::default(),
+                    &write_outputs,
                     &mut None,
                 )
             },
@@ -485,7 +496,10 @@ fn execute_command(
         }
     } else {
         for (index, file_path) in file_paths.iter().enumerate() {
-            let metadata = match fs::metadata(file_path) {
+            let metadata = match bindings[file_path.as_path()]
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+                .and_then(|_| fs::metadata(file_path))
+            {
                 Ok(metadata) => metadata,
                 Err(err) if jobs.is_some() => {
                     return report_processing_error(file_path, &err.into(), expression, json);
@@ -579,7 +593,7 @@ fn execute_command(
     }
 
     // Paths can change while the user is reviewing the preview.
-    if let Err(error) = path_policy::validate_script(&commands) {
+    if let Err(error) = write_outputs.verify_script_parents(&commands) {
         return report_apply_error(error, expression, json, jobs.is_some(), interactive);
     }
     if let Err(error) = write_outputs.verify_staged() {
@@ -687,6 +701,7 @@ struct Preparation<'a> {
     preview_selection: bool,
     scratch: &'a ScratchBudget,
     temp_dir: &'a Path,
+    bindings: &'a HashMap<&'a Path, Option<path_policy::OperandBinding>>,
 }
 
 impl Preparation<'_> {
@@ -714,6 +729,7 @@ impl Preparation<'_> {
             temp_dir,
             ..
         } = *self;
+        let binding = self.bindings[file_path];
         if !report_changes {
             (|| {
                 if !json && has_quit && output_spool.is_none() {
@@ -736,7 +752,7 @@ impl Preparation<'_> {
                     .with_escape_preview_prints(preview_header)
                     .without_changes()
                     .process_reader_to_writer(
-                        BufReader::new(path_policy::open_input(file_path)?),
+                        BufReader::new(path_policy::open_bound_input(file_path, binding)?),
                         &mut writer,
                         &file_path.to_string_lossy(),
                     )?
@@ -745,6 +761,7 @@ impl Preparation<'_> {
                         commands.to_vec(),
                         regex_flavor,
                     );
+                    fp.set_input_binding(binding);
                     fp.set_previous_regex(previous_regex.clone());
                     fp.set_write_outputs(write_outputs.clone());
                     fp.set_no_default_output(quiet);
@@ -767,6 +784,7 @@ impl Preparation<'_> {
                     .with_escape_preview_prints(preview_header)
                     .with_no_default_output(quiet)
                     .with_write_outputs(write_outputs.clone())
+                    .with_input_binding(binding)
                     .with_dry_run(dry_run);
             if can_rewrite {
                 (|| {
@@ -818,6 +836,7 @@ impl Preparation<'_> {
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.to_vec(), regex_flavor);
+            fp.set_input_binding(binding);
             fp.set_previous_regex(previous_regex.clone());
             fp.set_write_outputs(write_outputs.clone());
             fp.set_no_default_output(quiet);

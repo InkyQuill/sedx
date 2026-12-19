@@ -1,5 +1,5 @@
-use crate::{path_policy::open_regular_file, terminal_text::visible_path};
-use anyhow::{Context, Result};
+use crate::terminal_text::visible_path;
+use anyhow::Result;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -25,11 +25,6 @@ pub(crate) fn check_bytes(path: &Path, size: u64, limit: u64) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-pub(crate) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    read_open_file(&open_regular_file(path)?, path, limit)
-        .with_context(|| format!("Cannot read {}", visible_path(path)))
 }
 
 pub(crate) fn read_open_file(file: &File, path: &Path, limit: u64) -> Result<Vec<u8>> {

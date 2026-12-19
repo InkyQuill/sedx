@@ -20,7 +20,6 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
-use tempfile::NamedTempFile;
 
 enum RewriteDestination {
     InPlace,
@@ -31,7 +30,7 @@ enum RewriteDestination {
 pub struct PreparedRewrite {
     original: ClosedScratch,
     rewritten: ClosedScratch,
-    input_identity: path_policy::FileIdentity,
+    input_binding: path_policy::OperandBinding,
     destination: RewriteDestination,
     // Keep the private directory alive until both paths have been removed.
     _directory: std::sync::Arc<RewriteDirectory>,
@@ -40,32 +39,27 @@ pub struct PreparedRewrite {
 impl PreparedRewrite {
     #[allow(dead_code, reason = "library entry point")]
     pub fn from_bytes(path: &Path, before: &[u8], after: &[u8]) -> Result<Self> {
-        let input = path_policy::open_input(path)?;
-        Self::from_snapshot(
-            path,
-            before,
-            after,
-            path_policy::FileIdentity::of(&input)?,
-            &ScratchBudget::default(),
-        )
+        let (_, binding) = path_policy::open_input_snapshot(path, None)?;
+        Self::from_snapshot(path, before, after, binding, &ScratchBudget::default())
     }
 
     pub(crate) fn from_snapshot(
         path: &Path,
         before: &[u8],
         after: &[u8],
-        input_identity: path_policy::FileIdentity,
+        input_binding: path_policy::OperandBinding,
         budget: &ScratchBudget,
     ) -> Result<Self> {
-        let directory = budget.rewrite_directory(rewrite_parent(path))?;
-        let mut original = ScratchFile::new(directory.path(), budget)?;
+        let directory =
+            budget.rewrite_directory(rewrite_parent(path), Some(input_binding.parent))?;
+        let mut original = directory.scratch_file(budget)?;
         original.write_all(before)?;
-        let mut rewritten = ScratchFile::new(directory.path(), budget)?;
+        let mut rewritten = directory.scratch_file(budget)?;
         rewritten.write_all(after)?;
         Ok(Self {
             original: original.seal()?,
             rewritten: rewritten.seal()?,
-            input_identity,
+            input_binding,
             destination: RewriteDestination::InPlace,
             _directory: directory,
         })
@@ -75,13 +69,14 @@ impl PreparedRewrite {
         self.original.open()
     }
 
-    fn verified_target(&self, path: &Path) -> Result<File> {
+    fn verified_target(&self, directory: &File, path: &Path) -> Result<File> {
         let mut original = BufReader::new(self.original.open()?);
-        let target = path_policy::open_edit_target(path)
+        let target = path_policy::open_edit_target_in(directory, path)
             .with_context(|| format!("Cannot recheck {} after preview", visible_path(path)))?;
         let mut current = BufReader::new(target);
         anyhow::ensure!(
-            path_policy::FileIdentity::of(current.get_ref())? == self.input_identity
+            path_policy::FileIdentity::of(directory)? == self.input_binding.parent
+                && path_policy::FileIdentity::of(current.get_ref())? == self.input_binding.file
                 && same_bytes(&mut original, &mut current)?,
             "{} changed after preview. Run sedx again.",
             visible_path(path)
@@ -92,7 +87,8 @@ impl PreparedRewrite {
     }
 
     pub fn verify(&self, path: &Path) -> Result<()> {
-        self.verified_target(path)?;
+        let directory = path_policy::open_output_parent(path)?;
+        self.verified_target(&directory, path)?;
         self.rewritten.open()?;
         Ok(())
     }
@@ -111,14 +107,15 @@ impl PreparedRewrite {
     }
 
     pub fn apply(self, path: &Path) -> Result<()> {
-        let mut target = self.verified_target(path)?;
+        let directory = path_policy::open_output_parent(path)?;
+        let mut target = self.verified_target(&directory, path)?;
         match self.destination {
             RewriteDestination::Replace => {
                 let permissions = target.metadata()?.permissions();
                 // MoveFileEx cannot replace an open destination.
                 #[cfg(windows)]
                 drop(target);
-                self.rewritten.persist(permissions, path)
+                self.rewritten.persist(permissions, &directory, path)
             }
             RewriteDestination::InPlace => {
                 let mut rewritten = self.rewritten.open()?;
@@ -153,12 +150,22 @@ fn same_bytes(left: &mut impl BufRead, right: &mut impl BufRead) -> io::Result<b
     }
 }
 
-fn persist_rewrite(file: NamedTempFile, path: &Path) -> Result<()> {
-    let metadata = path_policy::open_edit_target(path)?.metadata()?;
-    file.as_file().set_permissions(metadata.permissions())?;
-    file.persist(path)
-        .with_context(|| format!("Failed to persist temp file to {}", visible_path(path)))?;
-    Ok(())
+fn persist_rewrite(
+    stage: path_policy::ScratchPath,
+    path: &Path,
+    input_binding: path_policy::OperandBinding,
+) -> Result<()> {
+    let directory = path_policy::open_output_parent(path)?;
+    let target = path_policy::open_edit_target_in(&directory, path)?;
+    anyhow::ensure!(
+        path_policy::FileIdentity::of(&directory)? == input_binding.parent
+            && path_policy::FileIdentity::of(&target)? == input_binding.file,
+        "{} changed while processing. Run sedx again.",
+        visible_path(path)
+    );
+    let permissions = target.metadata()?.permissions();
+    drop(target);
+    stage.persist(permissions, &directory, path, |_| Ok(()))
 }
 
 // Keep output positions independent of the input addresses used by commands.
@@ -307,6 +314,7 @@ fn record_selected_pattern(
 }
 
 pub struct StreamProcessor {
+    input_binding: Option<path_policy::OperandBinding>,
     commands: Vec<Command>,
     hold_space: String,
     hold_terminated: bool,
@@ -341,6 +349,7 @@ pub struct StreamProcessor {
 impl StreamProcessor {
     pub fn new(commands: Vec<Command>) -> Self {
         Self {
+            input_binding: None,
             commands,
             hold_space: String::new(),
             hold_terminated: true,
@@ -512,18 +521,20 @@ impl StreamProcessor {
         path: &Path,
         mut on_change: impl FnMut(LineChange) -> Result<()>,
     ) -> Result<(FileDiff, Option<PreparedRewrite>)> {
-        let mut input = path_policy::open_input(path)?;
-        let input_identity = path_policy::FileIdentity::of(&input)?;
-        let directory = self.scratch.rewrite_directory(rewrite_parent(path))?;
-        let mut original = ScratchFile::new(directory.path(), &self.scratch)?;
+        let (mut input, input_binding) =
+            path_policy::open_input_snapshot(path, self.input_binding)?;
+        let directory = self
+            .scratch
+            .rewrite_directory(rewrite_parent(path), Some(input_binding.parent))?;
+        let mut original = directory.scratch_file(&self.scratch)?;
         io::copy(&mut input, &mut original)?;
         drop(input);
         original.rewind()?;
-        let mut rewritten = ScratchFile::new(directory.path(), &self.scratch)?;
+        let mut rewritten = directory.scratch_file(&self.scratch)?;
         let (diff, changed) = self.compare_file_rewrite(
             path,
             &mut original,
-            input_identity,
+            input_binding.file,
             &mut rewritten,
             &mut on_change,
         )?;
@@ -531,7 +542,7 @@ impl StreamProcessor {
             Some(PreparedRewrite {
                 original: original.seal()?,
                 rewritten: rewritten.seal()?,
-                input_identity,
+                input_binding,
                 destination: RewriteDestination::Replace,
                 _directory: directory,
             })
@@ -539,6 +550,15 @@ impl StreamProcessor {
             None
         };
         Ok((diff, prepared))
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn with_input_binding(
+        mut self,
+        binding: Option<path_policy::OperandBinding>,
+    ) -> Self {
+        self.input_binding = binding;
+        self
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]
@@ -641,11 +661,13 @@ impl StreamProcessor {
         file_path: &Path,
         on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
-        let input_file = path_policy::open_input(file_path)?;
-        let input_identity = path_policy::FileIdentity::of(&input_file)?;
+        let (input_file, input_binding) =
+            path_policy::open_input_snapshot(file_path, self.input_binding)?;
+        let input_identity = input_binding.file;
         let parent_dir = file_path.parent().unwrap_or(Path::new("."));
         if let Some(on_change) = on_change {
-            let mut scratch = ScratchFile::new(parent_dir, &self.scratch)?;
+            let mut scratch =
+                ScratchFile::new_bound(parent_dir, &self.scratch, Some(input_binding.parent))?;
             return self.compare_file_rewrite(
                 file_path,
                 input_file,
@@ -654,11 +676,12 @@ impl StreamProcessor {
                 on_change,
             );
         }
-        let temp_file = NamedTempFile::new_in(parent_dir).with_context(|| {
-            format!("Failed to create temp file in {}", visible_path(parent_dir))
-        })?;
+        let (temp_file, stage) =
+            path_policy::ScratchPath::create(parent_dir, Some(input_binding.parent)).with_context(
+                || format!("Failed to create temp file in {}", visible_path(parent_dir)),
+            )?;
         let mut reader = BufReader::new(input_file);
-        let writer = BufWriter::new(temp_file.as_file());
+        let writer = BufWriter::new(&temp_file);
         let source_name = file_path.to_string_lossy();
         let mut diff = self.process_stream(
             &mut reader,
@@ -682,7 +705,7 @@ impl StreamProcessor {
                 reader.rewind()?;
                 compare_rewrite_lines(
                     &mut reader,
-                    BufReader::new(temp_file.reopen()?),
+                    BufReader::new(stage.reopen(false)?),
                     std::iter::empty(),
                     Some(&mut |change| {
                         diff.changes.push(change);
@@ -697,15 +720,16 @@ impl StreamProcessor {
         }
         let quit_flush = self.effects.quit_added_lf && !self.no_default_output;
         if (quit_flush || !self.dry_run)
-            && !(self.preserve_filename_only_input && temp_file.as_file().metadata()?.len() == 0)
+            && !(self.preserve_filename_only_input && temp_file.metadata()?.len() == 0)
         {
             reader.rewind()?;
-            if self.rewrite_matches_input(&mut reader, &mut BufReader::new(temp_file.reopen()?))? {
+            if self.rewrite_matches_input(&mut reader, &mut BufReader::new(stage.reopen(false)?))? {
                 if quit_flush {
                     diff.changes.clear();
                 }
             } else if !self.dry_run {
-                persist_rewrite(temp_file, file_path)?;
+                drop(temp_file);
+                persist_rewrite(stage, file_path, input_binding)?;
             }
         }
 
@@ -759,7 +783,8 @@ impl StreamProcessor {
         collect_changes: bool,
         input_identity: Option<path_policy::FileIdentity>,
     ) -> Result<FileDiff> {
-        path_policy::validate_script(&self.commands)?;
+        let mut write_outputs = self.write_outputs.clone().unwrap_or_default();
+        write_outputs.bind_script_if_needed(&self.commands)?;
         self.sub_engine.validate_patterns(&self.commands)?;
         self.effects = FileEffects::default();
         self.raw_append_written = false;
@@ -785,9 +810,6 @@ impl StreamProcessor {
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
         let mut range_states = vec![RangeState::default(); entries.len()];
-        let outputs = self.write_outputs.clone();
-        let local_outputs = WriteOutputs::default();
-        let write_outputs = outputs.as_ref().unwrap_or(&local_outputs);
         let mut input_outputs = HashSet::new();
         if !self.dry_run {
             for (command, _) in &entries {
@@ -1294,7 +1316,9 @@ impl StreamProcessor {
             .inner
             .flush()
             .with_context(|| "Failed to flush writer")?;
-        local_outputs.flush()?;
+        if self.write_outputs.is_none() {
+            write_outputs.flush()?;
+        }
         self.preserve_filename_only_input = self.no_default_output
             && reported_filename
             && unchanged_cycles

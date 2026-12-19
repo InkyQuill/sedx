@@ -1,4 +1,5 @@
-use crate::path_policy::{self, FileIdentity};
+use crate::path_policy;
+use crate::path_policy::FileIdentity;
 use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
@@ -6,14 +7,17 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use tempfile::{NamedTempFile, TempDir, TempPath};
 
 /// The scratch reservation is shared by active work and completed results.
 #[derive(Clone, Default)]
 pub(crate) struct ScratchBudget(Arc<Mutex<HashMap<PathBuf, Volume>>>);
 
 impl ScratchBudget {
-    pub(crate) fn rewrite_directory(&self, parent: &Path) -> Result<Arc<RewriteDirectory>> {
+    pub(crate) fn rewrite_directory(
+        &self,
+        parent: &Path,
+        expected: Option<FileIdentity>,
+    ) -> Result<Arc<RewriteDirectory>> {
         // A temporary replacement must inherit the destination parent's group
         // and creation policy, even when other parents share its filesystem.
         let parent = parent.canonicalize()?;
@@ -21,18 +25,16 @@ impl ScratchBudget {
         let mut volumes = self.0.lock().expect("scratch budget lock");
         let volume = volume(&mut volumes, key.clone(), &parent)?;
         if let Some(directory) = volume.rewrites.get(&parent).and_then(Weak::upgrade) {
+            ensure!(
+                expected.is_none_or(|expected| expected == directory.directory.parent_identity()),
+                "Temporary rewrite parent changed: {}",
+                visible_path(&parent)
+            );
             return Ok(directory);
         }
         let block = volume.block;
         volume.reserve(block, &parent)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".sedx-rewrite-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let directory = match builder.tempdir_in(&parent) {
+        let directory = match path_policy::ScratchDirectory::create(&parent, expected) {
             Ok(directory) => directory,
             Err(error) => {
                 volume.used -= block;
@@ -59,13 +61,16 @@ impl ScratchBudget {
 }
 
 pub(crate) struct RewriteDirectory {
-    directory: TempDir,
+    directory: path_policy::ScratchDirectory,
     _reservation: Reservation,
 }
 
 impl RewriteDirectory {
     pub(crate) fn path(&self) -> &Path {
         self.directory.path()
+    }
+    pub(crate) fn scratch_file(&self, budget: &ScratchBudget) -> Result<ScratchFile> {
+        ScratchFile::new_bound(self.path(), budget, Some(self.directory.identity()))
     }
 }
 
@@ -250,7 +255,8 @@ impl Drop for Reservation {
 }
 
 pub(crate) struct ScratchFile {
-    file: NamedTempFile,
+    file: File,
+    path: path_policy::ScratchPath,
     reservation: Reservation,
     block: u64,
     length: u64,
@@ -258,6 +264,14 @@ pub(crate) struct ScratchFile {
 
 impl ScratchFile {
     pub(crate) fn new(parent: &Path, budget: &ScratchBudget) -> Result<Self> {
+        Self::new_bound(parent, budget, None)
+    }
+
+    pub(crate) fn new_bound(
+        parent: &Path,
+        budget: &ScratchBudget,
+        expected: Option<FileIdentity>,
+    ) -> Result<Self> {
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -275,10 +289,11 @@ impl ScratchFile {
             bytes: 0,
         };
         reservation.grow(block)?;
+        let (file, path) = path_policy::ScratchPath::create(parent, expected)
+            .with_context(|| format!("Cannot create temporary file in {}", visible_path(parent)))?;
         Ok(Self {
-            file: NamedTempFile::new_in(parent).with_context(|| {
-                format!("Cannot create temporary file in {}", visible_path(parent))
-            })?,
+            file,
+            path,
             reservation,
             block,
             length: 0,
@@ -303,7 +318,7 @@ impl ScratchFile {
         let old = self.allocation(self.length);
         let new = self.allocation(length);
         self.reservation.grow(new.saturating_sub(old))?;
-        if let Err(error) = self.file.as_file().set_len(length) {
+        if let Err(error) = self.file.set_len(length) {
             self.reservation.release(new.saturating_sub(old));
             return Err(error);
         }
@@ -313,11 +328,9 @@ impl ScratchFile {
     }
 
     pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
-        let identity = FileIdentity::of(self.file.as_file())?;
-        let hash = hash_file(self.file.as_file_mut())?;
+        let hash = hash_file(&mut self.file)?;
         Ok(ClosedScratch {
-            path: self.file.into_temp_path(),
-            identity,
+            path: self.path,
             hash,
             _reservation: self.reservation,
             length: self.length,
@@ -325,7 +338,7 @@ impl ScratchFile {
     }
 
     pub(crate) fn reopen(&self) -> io::Result<File> {
-        self.file.reopen()
+        self.path.reopen(true).map_err(io::Error::other)
     }
 }
 
@@ -374,8 +387,7 @@ impl Write for ScratchFile {
 }
 
 pub(crate) struct ClosedScratch {
-    path: TempPath,
-    identity: FileIdentity,
+    path: path_policy::ScratchPath,
     hash: blake3::Hash,
     _reservation: Reservation,
     length: u64,
@@ -383,16 +395,8 @@ pub(crate) struct ClosedScratch {
 
 impl ClosedScratch {
     pub(crate) fn open(&self) -> Result<File> {
-        self.open_verified(path_policy::open_input)
-    }
-
-    fn open_verified(&self, open: fn(&Path) -> Result<File>) -> Result<File> {
         let verify = || -> Result<File> {
-            let mut file = open(&self.path)?;
-            ensure!(
-                FileIdentity::of(&file)? == self.identity,
-                "Temporary file was replaced"
-            );
+            let mut file = self.path.reopen(false)?;
             ensure!(
                 hash_file(&mut file)? == self.hash,
                 "Temporary file content changed"
@@ -403,7 +407,7 @@ impl ClosedScratch {
         verify().with_context(|| {
             format!(
                 "Cannot reopen prepared data at {}",
-                visible_path(&self.path)
+                visible_path(self.path.as_ref())
             )
         })
     }
@@ -412,13 +416,19 @@ impl ClosedScratch {
         self.length
     }
 
-    pub(crate) fn persist(self, permissions: std::fs::Permissions, path: &Path) -> Result<()> {
-        self.open_verified(path_policy::open_for_setting_permissions)?
-            .set_permissions(permissions)
-            .with_context(|| format!("Cannot set permissions on {}", visible_path(&self.path)))?;
-        self.path
-            .persist(path)
-            .with_context(|| format!("Failed to persist temp file to {}", visible_path(path)))
+    pub(crate) fn persist(
+        self,
+        permissions: std::fs::Permissions,
+        directory: &File,
+        path: &Path,
+    ) -> Result<()> {
+        self.path.persist(permissions, directory, path, |file| {
+            ensure!(
+                hash_file(file)? == self.hash,
+                "Temporary file content changed"
+            );
+            Ok(())
+        })
     }
 }
 
@@ -440,7 +450,7 @@ mod tests {
         let other_parent = root.path().join("other");
         fs::create_dir(&other_parent).unwrap();
         let budget = ScratchBudget::default();
-        let first = budget.rewrite_directory(root.path()).unwrap();
+        let first = budget.rewrite_directory(root.path(), None).unwrap();
         let key = volume_key(root.path()).unwrap();
         {
             let mut volumes = budget.0.lock().unwrap();
@@ -449,9 +459,9 @@ mod tests {
             volume.limit = volume.block;
         }
 
-        let same = budget.rewrite_directory(root.path()).unwrap();
+        let same = budget.rewrite_directory(root.path(), None).unwrap();
         assert!(Arc::ptr_eq(&first, &same));
-        let error = budget.rewrite_directory(&other_parent).err().unwrap();
+        let error = budget.rewrite_directory(&other_parent, None).err().unwrap();
         assert!(error.to_string().contains("0 bytes available"));
         let first_path = first.path().to_owned();
         drop(first);
@@ -459,7 +469,7 @@ mod tests {
         drop(same);
         assert!(!first_path.exists());
 
-        let other = budget.rewrite_directory(&other_parent).unwrap();
+        let other = budget.rewrite_directory(&other_parent, None).unwrap();
         assert_eq!(
             other.path().parent().unwrap(),
             other_parent.canonicalize().unwrap()
@@ -512,7 +522,10 @@ mod tests {
         let destination = dir.path().join("destination");
         fs::write(&destination, b"original").unwrap();
         let permissions = fs::metadata(&destination).unwrap().permissions();
-        let error = replaced.persist(permissions, &destination).unwrap_err();
+        let parent = path_policy::open_output_parent(&destination).unwrap();
+        let error = replaced
+            .persist(permissions, &parent, &destination)
+            .unwrap_err();
         assert!(format!("{error:#}").contains("was replaced"));
         assert_eq!(fs::read(destination).unwrap(), b"original");
     }
@@ -525,8 +538,9 @@ mod tests {
         let mut scratch = ScratchFile::new(dir.path(), &budget).unwrap();
         scratch.write_all(b"rewritten").unwrap();
         let scratch = scratch.seal().unwrap();
-        let file = scratch
-            .open_verified(path_policy::open_for_setting_permissions)
+        let parent = path_policy::open_output_parent(scratch.path.as_ref()).unwrap();
+        let file = path_policy::open_restore_stage(&parent, scratch.path.as_ref())
+            .unwrap()
             .unwrap();
         let original_permissions = file.metadata().unwrap().permissions();
         let mut permissions = original_permissions.clone();

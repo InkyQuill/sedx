@@ -360,6 +360,7 @@ fn diff_around_pattern_edits(
 }
 
 pub struct FileProcessor {
+    input_binding: Option<path_policy::OperandBinding>,
     commands: Vec<Command>,
     printed_lines: Vec<String>,
     listing_wraps: Vec<usize>,
@@ -419,6 +420,7 @@ fn render_records(records: &[Emission]) -> Result<String> {
 
 #[derive(Clone, Default)]
 pub(crate) struct WriteOutputs {
+    parents: Option<Arc<path_policy::ScriptParents>>,
     outputs: Arc<Mutex<HashMap<String, WriteOutput>>>,
     read_sources: Arc<Mutex<HashMap<String, Option<File>>>>,
     inputs: Arc<HashSet<path_policy::FileIdentity>>,
@@ -427,6 +429,28 @@ pub(crate) struct WriteOutputs {
 }
 
 impl WriteOutputs {
+    pub(crate) fn set_script_parents(&mut self, parents: path_policy::ScriptParents) {
+        self.parents = Some(Arc::new(parents));
+    }
+
+    pub(super) fn bind_script_if_needed(&mut self, commands: &[Command]) -> Result<()> {
+        if self.parents.is_none() {
+            self.set_script_parents(path_policy::validate_script(commands)?);
+        }
+        Ok(())
+    }
+
+    fn script_parents(&self) -> &path_policy::ScriptParents {
+        self.parents
+            .as_deref()
+            .expect("script parents verified before processing")
+    }
+
+    #[allow(dead_code, reason = "used by CLI after preview")]
+    pub(crate) fn verify_script_parents(&self, commands: &[Command]) -> Result<()> {
+        self.script_parents().verify(commands)
+    }
+
     #[allow(dead_code, reason = "used by the CLI build of this module")]
     pub(crate) fn for_files<'a>(
         commands: &[Command],
@@ -528,18 +552,16 @@ impl WriteOutputs {
             }
             Entry::Vacant(entry) => {
                 let deferred = self.staged.as_ref();
+                let directory = self
+                    .script_parents()
+                    .directory(filename)
+                    .with_context(output_context)?;
                 let file = if deferred.is_some() {
-                    (|| -> Result<Option<File>> {
-                        if path_policy::validate_operand(path)?.is_some() {
-                            Ok(Some(path_policy::open_untruncated_output(path, false)?))
-                        } else {
-                            Ok(None)
-                        }
-                    })()
-                    .with_context(output_context)?
+                    path_policy::open_existing_output_in(&directory, path)
+                        .with_context(output_context)?
                 } else {
                     Some(
-                        path_policy::open_untruncated_output(path, true)
+                        path_policy::open_untruncated_output_in(&directory, path)
                             .with_context(output_context)?,
                     )
                 };
@@ -555,7 +577,7 @@ impl WriteOutputs {
                     let (file, index) = staged
                         .lock()
                         .expect("staged outputs lock")
-                        .open(path, file.as_ref().zip(identity))
+                        .open(path, &directory, file.as_ref().zip(identity))
                         .with_context(output_context)?;
                     (file, Some((index, 0)))
                 } else {
@@ -712,7 +734,7 @@ fn output_line_count(text: &str, kind: CycleOutput) -> usize {
     }
 }
 
-pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::FileIdentity);
+pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::OperandBinding);
 
 impl FileProcessor {
     pub fn with_regex_flavor(
@@ -721,6 +743,7 @@ impl FileProcessor {
     ) -> Self {
         store_literals(&mut commands, regex_flavor);
         Self {
+            input_binding: None,
             commands,
             printed_lines: Vec::new(),
             listing_wraps: Vec::new(),
@@ -791,13 +814,18 @@ impl FileProcessor {
         })
     }
 
+    #[allow(dead_code, reason = "used by CLI file previews")]
+    pub(crate) fn set_input_binding(&mut self, binding: Option<path_policy::OperandBinding>) {
+        self.input_binding = binding;
+    }
+
     pub(crate) fn preview_file_rewrite(
         &mut self,
         file_path: &Path,
         read_only_output: Option<&mut dyn Write>,
         preview_selection: bool,
     ) -> Result<(FileDiff, Option<RewriteBytes>)> {
-        let input = path_policy::open_input(file_path)?;
+        let (input, binding) = path_policy::open_input_snapshot(file_path, self.input_binding)?;
         let content = self
             .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
@@ -852,7 +880,7 @@ impl FileProcessor {
             Some((
                 self.output_bytes(content),
                 self.output_bytes(new_text),
-                path_policy::FileIdentity::of(&input)?,
+                binding,
             ))
         } else {
             None
@@ -862,7 +890,7 @@ impl FileProcessor {
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
-        let input = path_policy::open_input(file_path)?;
+        let (input, binding) = path_policy::open_input_snapshot(file_path, None)?;
         let content = self
             .read_input(&input)
             .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
@@ -879,7 +907,17 @@ impl FileProcessor {
             && !effects.preserves_input(self.no_default_output, &self.commands)
             && content != new_content
         {
-            path_policy::open_output(file_path, false)?
+            let directory = path_policy::open_output_parent(file_path)?;
+            let mut target = path_policy::open_existing_output_in(&directory, file_path)?
+                .with_context(|| format!("File not found: {}", visible_path(file_path)))?;
+            anyhow::ensure!(
+                path_policy::FileIdentity::of(&directory)? == binding.parent
+                    && path_policy::FileIdentity::of(&target)? == binding.file,
+                "{} changed while processing. Run sedx again.",
+                visible_path(file_path)
+            );
+            path_policy::truncate_output(&target, file_path)?;
+            target
                 .write_all(&self.output_bytes(new_content))
                 .with_context(|| format!("Failed to write file: {}", visible_path(file_path)))?;
         }
@@ -946,7 +984,7 @@ impl FileProcessor {
         input: Option<(&Path, &File)>,
         mut edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
-        path_policy::validate_script(&self.commands)?;
+        self.write_outputs.bind_script_if_needed(&self.commands)?;
         self.sub_engine.reset_search();
         self.sub_engine.validate_patterns(&self.commands)?;
         let commands = self.commands.clone();
@@ -993,7 +1031,8 @@ impl FileProcessor {
                         Entry::Occupied(source) => source.into_mut(),
                         Entry::Vacant(source) => {
                             let path = Path::new(filename);
-                            let mut file = path_policy::open_read_line_source(path)?;
+                            let mut file =
+                                self.write_outputs.script_parents().read(filename, true)?;
                             if file.is_none()
                                 && self.write_outputs.staged.is_some()
                                 && matches!(path_policy::validate_operand(path), Ok(None))
@@ -1610,8 +1649,7 @@ impl FileProcessor {
 
     fn read_side_file(&self, filename: &str) -> Result<Option<String>> {
         let path = Path::new(filename);
-        let present = path_policy::validate_operand(path)?.is_some();
-        let original = present.then(|| path_policy::open_input(path)).transpose()?;
+        let original = self.write_outputs.script_parents().read(filename, false)?;
         let Some(file) = self.write_outputs.staged_reader(path)?.or(original) else {
             return Ok(None);
         };
