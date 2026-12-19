@@ -1,5 +1,6 @@
 use crate::path_policy::{
-    create_directory, open_regular_file, reject_parent_traversal, validate_directory, validate_file,
+    create_directory, create_private_directory, open_private_output, open_regular_file,
+    private_file_options, reject_parent_traversal, validate_directory, validate_file,
 };
 use crate::terminal_text::{visible, visible_lines, visible_path};
 use anyhow::{Context, Result, ensure};
@@ -14,7 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write, copy as io_copy};
 use std::path::{Component, Path, PathBuf, absolute};
 use std::sync::LazyLock;
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const GZ_EXT: &str = ".gz";
@@ -125,7 +126,7 @@ fn zstd_copy(
     binding: &[u8],
     remaining: u64,
 ) -> Result<PayloadIntegrity> {
-    let dest = fs::File::create_new(dst)?;
+    let dest = private_file_options().create_new(true).open(dst)?;
     let mut encoder = zstd::stream::write::Encoder::new(
         LimitedOutput {
             inner: BufWriter::new(dest),
@@ -838,7 +839,15 @@ impl BackupManager {
         let backup_dir = store.join(&id);
         // The dot puts staging directories outside the backup ID namespace,
         // including when a killed process leaves one behind.
-        let staging = TempDir::with_prefix_in(".backup-", store)
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".backup-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let staging = builder
+            .tempdir_in(store)
             .context("Failed to create backup staging directory")?;
         let retry = "Check available space or raise [backup].max_size_gb / keep_operations. To skip the backup explicitly, retry with --no-backup --force.";
         Self::write_archive(
@@ -879,7 +888,7 @@ impl BackupManager {
         open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         mut remaining: u64,
     ) -> Result<()> {
-        fs::create_dir(backup_dir.join(PAYLOADS_DIR))?;
+        create_private_directory(&backup_dir.join(PAYLOADS_DIR))?;
         let mut files = Vec::with_capacity(original_paths.len());
         for (index, (original_path, source_path)) in original_paths.into_iter().enumerate() {
             let source = open_source(source_path).with_context(|| {
@@ -933,9 +942,7 @@ impl BackupManager {
     }
 
     fn acquire_lock(&self) -> Result<fs::File> {
-        validate_directory(&self.backups_dir)?;
-        let lock =
-            crate::path_policy::open_untruncated_output(&self.backups_dir.join(".lock"), true)?;
+        let lock = open_private_output(&self.backups_dir.join(".lock"))?;
         FileExt::lock_exclusive(&lock).context("Failed to lock the backup store")?;
         Ok(lock)
     }
@@ -2088,8 +2095,14 @@ mod tests {
         // Verify content restored
         assert_eq!(fs::read_to_string(&test_file).unwrap(), "content");
 
-        // Note: File permissions after restore will depend on the system's umask
-        // The key is that the file is restored and readable
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&test_file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
     }
 
     // ============================================================================

@@ -317,3 +317,162 @@ fn streaming_library_preview_leaves_side_file_absent() {
     assert_eq!(read_file(&input), "you\n");
     assert!(!side.exists());
 }
+
+#[test]
+fn interactive_writes_publish_only_on_approval() {
+    // Side-file expectations from GNU sed 4.10 under LC_ALL=C.
+    for mode in ["--streaming", "--no-streaming"] {
+        for jobs in [None, Some("--jobs=1"), Some("--jobs=2")] {
+            for (script, edited, written, can_stream) in [
+                ("N;w side", "a\nx\n", "a\nx\n", false),
+                ("N;W side", "a\nx\n", "a\n", false),
+                ("s/a/b/w side", "b\nx\n", "b\n", true),
+                ("s/z/b/w side", "a\nx\n", "", true),
+            ] {
+                for original in [None, Some("keep\n")] {
+                    for (answer, approved) in [
+                        ("n\n", false),
+                        ("\n", false),
+                        ("", false),
+                        ("y\n", true),
+                        ("Y\n", true),
+                    ] {
+                        let dir = TempDir::new().unwrap();
+                        let input = write_file(dir.path(), "input", "a\nx\n");
+                        let side = dir.path().join("side");
+                        if let Some(original) = original {
+                            std::fs::write(&side, original).unwrap();
+                        }
+                        let backups = dir.path().join("backups");
+                        let prompt = if edited == "a\nx\n" {
+                            "Write script output files? [y/N]"
+                        } else {
+                            "Apply changes to 1 file(s)? [y/N]"
+                        };
+                        let result = sedx_isolated(dir.path())
+                            .current_dir(dir.path())
+                            .env("LC_ALL", "C")
+                            .args(jobs)
+                            .args([mode, "-B", "--interactive", "--json", "--backup-dir"])
+                            .arg(&backups)
+                            .args(["-e", script])
+                            .arg(&input)
+                            .timeout(std::time::Duration::from_secs(5))
+                            .write_stdin(answer)
+                            .assert()
+                            .success();
+                        let output = result.get_output();
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        assert_eq!(
+                            report["files"][0]["is_streaming"],
+                            can_stream && mode == "--streaming"
+                        );
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        assert_eq!(stderr.matches("[y/N]").count(), 1, "{script}: {stderr}");
+                        assert!(stderr.contains(prompt), "{script}: {stderr}");
+                        assert_eq!(stderr.contains("Operation cancelled."), !approved);
+                        assert_eq!(read_file(&input), if approved { edited } else { "a\nx\n" });
+                        let expected = if approved { Some(written) } else { original };
+                        if let Some(expected) = expected {
+                            assert_eq!(read_file(&side), expected, "{script}, {mode}, {jobs:?}");
+                        } else {
+                            assert!(!side.exists(), "{script}, {mode}, {jobs:?}");
+                        }
+                        assert_eq!(backups.exists(), approved && edited != "a\nx\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interactive_writes_are_discarded_on_preview_or_failed_preparation() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for jobs in [None, Some("--jobs=1"), Some("--jobs=2")] {
+            for script in ["w side", "W side", "s/a/b/w side"] {
+                for dry_run in [false, true] {
+                    let dir = TempDir::new().unwrap();
+                    let first = write_file(dir.path(), "first", "a\n");
+                    let second = dir.path().join("second");
+                    let side = write_file(dir.path(), "side", "keep\n");
+                    let backups = dir.path().join("backups");
+                    // Modern mode rejects malformed UTF-8. BRE/ERE preserve these bytes.
+                    let second_bytes: &[u8] = if dry_run { b"a\n" } else { b"\xff\n" };
+                    std::fs::write(&second, second_bytes).unwrap();
+                    let mut cmd = sedx_isolated(dir.path());
+                    cmd.current_dir(dir.path())
+                        .env("LC_ALL", "C")
+                        .args(jobs)
+                        .args([mode, "--interactive", "--json", "--backup-dir"])
+                        .arg(&backups)
+                        .args(["-e", script])
+                        .args([&first, &second])
+                        .timeout(std::time::Duration::from_secs(5))
+                        .write_stdin("y\n");
+                    if dry_run {
+                        cmd.arg("--dry-run");
+                    }
+                    let result = cmd.assert().code(i32::from(!dry_run));
+                    let output = result.get_output();
+                    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(!stderr.contains("[y/N]"), "{stderr}");
+                    if dry_run {
+                        assert_eq!(report["files"].as_array().unwrap().len(), 2);
+                    } else {
+                        assert_eq!(report["files"].as_array().unwrap().len(), 0);
+                        assert!(stderr.contains("second"), "{stderr}");
+                    }
+                    assert_eq!(read_file(&first), "a\n");
+                    assert_eq!(std::fs::read(&second).unwrap(), second_bytes);
+                    assert_eq!(read_file(&side), "keep\n");
+                    assert!(!backups.exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interactive_writes_keep_record_and_operand_order() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for jobs in [None, Some("--jobs=1"), Some("--jobs=2")] {
+            let dir = TempDir::new().unwrap();
+            let first = write_file(dir.path(), "first", "a\nx\n");
+            let second = write_file(dir.path(), "second", "a\n");
+            let side = write_file(dir.path(), "side", "keep\n");
+            sedx_isolated(dir.path())
+                .current_dir(dir.path())
+                .args(jobs)
+                .args([mode, "-E", "--interactive", "-e"])
+                .arg("s/a/b/w side\ns/b/c/w side")
+                .args([&first, &second])
+                .timeout(std::time::Duration::from_secs(5))
+                .write_stdin("y\n")
+                .assert()
+                .success();
+            assert_eq!(read_file(&side), "b\nc\nb\nc\n");
+            assert_eq!(read_file(&first), "c\nx\n");
+            assert_eq!(read_file(&second), "c\n");
+        }
+    }
+}
+
+#[test]
+fn ordinary_unmatched_write_still_truncates_its_destination() {
+    for mode in ["--streaming", "--no-streaming"] {
+        let dir = TempDir::new().unwrap();
+        let input = write_file(dir.path(), "input", "a\n");
+        let side = write_file(dir.path(), "side", "keep\n");
+        sedx_isolated(dir.path())
+            .current_dir(dir.path())
+            .env("LC_ALL", "C")
+            .args([mode, "-B", "-e", "s/z/b/w side"])
+            .arg(&input)
+            .assert()
+            .success();
+        assert_eq!(read_file(&input), "a\n");
+        assert_eq!(read_file(&side), "");
+    }
+}

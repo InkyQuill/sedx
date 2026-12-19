@@ -22,6 +22,320 @@ fn newest_backup_id(home: &std::path::Path) -> String {
         .expect("at least one backup")
 }
 
+#[cfg(unix)]
+fn assert_mode(path: &std::path::Path, expected: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, expected, "{}", path.display());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_backup_objects_are_private_and_restore_preserves_target_modes() {
+    use std::fs;
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    use std::process::Command;
+
+    for mask in [0o022, 0o000] {
+        for processor in ["--streaming", "--no-streaming"] {
+            for location in ["default", "flag", "config"] {
+                for existing in [false, true] {
+                    let temp = TempDir::new().unwrap();
+                    let parent = temp.path().canonicalize().unwrap().join("parent");
+                    fs::create_dir(&parent).unwrap();
+                    let set_mode = |path: &std::path::Path, mode| {
+                        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+                    };
+                    set_mode(parent.as_path(), 0o755);
+                    let home = parent.join("state/home");
+                    let settings = home.join(".sedx");
+                    let store = if location == "default" {
+                        backups_dir(&home)
+                    } else {
+                        parent.join("custom/nested/backups")
+                    };
+                    if location == "config" || existing {
+                        fs::create_dir_all(&settings).unwrap();
+                        for directory in [parent.join("state"), home.clone(), settings.clone()] {
+                            set_mode(&directory, 0o755);
+                        }
+                    }
+                    let config = settings.join("config.toml");
+                    if location == "config" {
+                        fs::write(&config, format!("[backup]\nbackup_dir = {:?}\n", store))
+                            .unwrap();
+                        set_mode(&config, 0o640);
+                    }
+                    if existing {
+                        fs::create_dir_all(&store).unwrap();
+                        for ancestor in store.ancestors().take_while(|path| *path != parent) {
+                            set_mode(ancestor, 0o755);
+                        }
+                    }
+                    let first = write_file(&parent, "private", "foo A\n");
+                    let second = write_file(&parent, "changed-mode", "foo B\r\n");
+                    let third = write_file(&parent, "missing", "foo C");
+                    set_mode(&first, 0o600);
+                    set_mode(&second, 0o644);
+                    set_mode(&third, 0o644);
+
+                    let command = |args: &[&str], paths: &[&std::path::Path]| {
+                        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                        cmd.env("SEDX_HOME", &home).env("LC_ALL", "C");
+                        if location == "flag" {
+                            cmd.arg("--backup-dir").arg(&store);
+                        }
+                        cmd.args(args).args(paths);
+                        // SAFETY: umask is async-signal-safe and changes only the child.
+                        unsafe {
+                            cmd.pre_exec(move || {
+                                libc::umask(mask);
+                                Ok(())
+                            });
+                        }
+                        let output = cmd.output().unwrap();
+                        assert!(output.status.success(), "{args:?}: {output:?}");
+                        output
+                    };
+                    let edited = command(
+                        &[processor, "-B", "--json", "s/foo/bar/"],
+                        &[&first, &second, &third],
+                    );
+                    let report: Value = serde_json::from_slice(&edited.stdout).unwrap();
+                    let files = report["files"].as_array().unwrap();
+                    assert_eq!(files.len(), 3);
+                    for file in files {
+                        assert_eq!(file["is_streaming"], processor == "--streaming");
+                    }
+                    assert_eq!(fs::read(&first).unwrap(), b"bar A\n");
+                    assert_eq!(fs::read(&second).unwrap(), b"bar B\r\n");
+                    assert_eq!(fs::read(&third).unwrap(), b"bar C");
+                    assert_mode(&parent, 0o755);
+                    for directory in [parent.join("state"), home.clone(), settings] {
+                        assert_mode(
+                            &directory,
+                            if existing || location == "config" {
+                                0o755
+                            } else {
+                                0o700
+                            },
+                        );
+                    }
+                    assert_mode(&config, if location == "config" { 0o640 } else { 0o600 });
+                    for directory in
+                        store
+                            .ancestors()
+                            .take(if location == "default" { 1 } else { 3 })
+                    {
+                        assert_mode(directory, if existing { 0o755 } else { 0o700 });
+                    }
+                    assert_mode(&store.join(".lock"), 0o600);
+                    let mut archives = fs::read_dir(&store)
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .filter(|entry| entry.file_name() != ".lock");
+                    let archive = archives.next().unwrap();
+                    assert!(archives.next().is_none());
+                    let id = archive.file_name().into_string().unwrap();
+                    let listed = command(&["backup", "list"], &[]);
+                    assert!(String::from_utf8_lossy(&listed.stdout).contains(&id));
+                    assert_mode(&archive.path(), 0o700);
+                    assert_mode(&archive.path().join("operation.json"), 0o600);
+                    let payloads = archive.path().join("payloads");
+                    assert_mode(&payloads, 0o700);
+                    for index in 0..3 {
+                        assert_mode(&payloads.join(format!("file-{index}.zst")), 0o600);
+                    }
+
+                    set_mode(&second, 0o640);
+                    fs::remove_file(&third).unwrap();
+                    if existing {
+                        command(&["rollback"], &[]);
+                    } else {
+                        command(&["backup", "restore", &id], &[]);
+                    }
+                    assert_eq!(fs::read(&first).unwrap(), b"foo A\n");
+                    assert_eq!(fs::read(&second).unwrap(), b"foo B\r\n");
+                    assert_eq!(fs::read(&third).unwrap(), b"foo C");
+                    assert_mode(&first, 0o600);
+                    assert_mode(&second, 0o640);
+                    assert_mode(&third, 0o600);
+                }
+            }
+        }
+    }
+}
+
+// The longer ID sorts first so a first-prefix match would select it over
+// the shorter exact ID. Fixed legacy IDs also avoid a calendar boundary.
+const LONG_BACKUP_ID: &str = "202612-abcd";
+const SHORT_BACKUP_ID: &str = "202612-a";
+
+fn backup_selection_fixture() -> TempDir {
+    let home = TempDir::new().unwrap();
+    let input = write_file(home.path(), "input.txt", "edited\n");
+    for (id, timestamp) in [
+        (LONG_BACKUP_ID, "2026-12-17T12:00:00Z"),
+        (SHORT_BACKUP_ID, "2026-12-17T13:00:00Z"),
+    ] {
+        let archive = backups_dir(home.path()).join(id);
+        std::fs::create_dir_all(&archive).unwrap();
+        let payload = write_file(&archive, "input.txt", id);
+        let metadata = serde_json::json!({
+            "id": id,
+            "timestamp": timestamp,
+            "expression": "",
+            "files": [{"original_path": input, "backup_path": payload}],
+        });
+        write_file(&archive, "operation.json", &metadata.to_string());
+    }
+    home
+}
+
+fn backup_selection_state(home: &std::path::Path) -> Vec<Vec<u8>> {
+    [LONG_BACKUP_ID, SHORT_BACKUP_ID]
+        .into_iter()
+        .flat_map(|id| {
+            let archive = backups_dir(home).join(id);
+            ["operation.json", "input.txt"].map(|name| std::fs::read(archive.join(name)).unwrap())
+        })
+        .chain([std::fs::read(home.join("input.txt")).unwrap()])
+        .collect()
+}
+
+#[test]
+fn backup_show_and_remove_reject_unresolved_ids() {
+    let home = backup_selection_fixture();
+    let before = backup_selection_state(home.path());
+    for (id, diagnostic) in [
+        ("202612", "Ambiguous backup ID prefix \"202612\""),
+        ("missing", "Backup not found: \"missing\""),
+        ("", "Backup ID cannot be empty"),
+    ] {
+        for action in [
+            &["show"][..],
+            &["remove"],
+            &["remove", "--force"],
+            &["remove", "-f"],
+        ] {
+            let result = sedx_isolated(home.path())
+                .arg("backup")
+                .args(action)
+                .arg(id)
+                .write_stdin("y\n")
+                .assert()
+                .failure()
+                .stdout("")
+                .stderr(predicate::str::contains(diagnostic));
+            if id == "202612" {
+                result.stderr(predicate::str::contains("sedx backup list"));
+            }
+            assert_eq!(backup_selection_state(home.path()), before);
+            sedx_isolated(home.path())
+                .args(["backup", "list"])
+                .assert()
+                .success()
+                .stdout(format!("{LONG_BACKUP_ID}\n{SHORT_BACKUP_ID}\n"));
+        }
+    }
+}
+
+#[test]
+fn backup_show_and_remove_select_unique_prefix_or_exact_id() {
+    for (id, selected, remaining) in [
+        ("202612-ab", LONG_BACKUP_ID, SHORT_BACKUP_ID),
+        (LONG_BACKUP_ID, LONG_BACKUP_ID, SHORT_BACKUP_ID),
+        (SHORT_BACKUP_ID, SHORT_BACKUP_ID, LONG_BACKUP_ID),
+    ] {
+        for force in [false, true] {
+            let home = backup_selection_fixture();
+            sedx_isolated(home.path())
+                .args(["backup", "show", id])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(format!("id: \"{selected}\"")));
+
+            let prompt = format!("Remove backup {selected}? [y/N] ");
+            let mut remove = sedx_isolated(home.path());
+            remove.args(["backup", "remove", id]);
+            if force {
+                remove
+                    .arg("--force")
+                    .assert()
+                    .success()
+                    .stdout("Backup removed.\n");
+            } else {
+                remove
+                    .write_stdin("y\n")
+                    .assert()
+                    .success()
+                    .stdout(format!("{prompt}Backup removed.\n"));
+            }
+            assert!(!backups_dir(home.path()).join(selected).exists());
+            sedx_isolated(home.path())
+                .args(["backup", "list"])
+                .assert()
+                .success()
+                .stdout(format!("{remaining}\n"));
+            assert_eq!(read_file(&home.path().join("input.txt")), "edited\n");
+        }
+    }
+}
+
+#[test]
+fn backup_remove_preserves_archives_when_confirmation_is_declined() {
+    let home = backup_selection_fixture();
+    let before = backup_selection_state(home.path());
+    for id in ["202612-ab", SHORT_BACKUP_ID] {
+        let selected = if id == SHORT_BACKUP_ID {
+            SHORT_BACKUP_ID
+        } else {
+            LONG_BACKUP_ID
+        };
+        for answer in ["n\n", "\n", ""] {
+            sedx_isolated(home.path())
+                .args(["backup", "remove", id])
+                .write_stdin(answer)
+                .assert()
+                .success()
+                .stdout(format!("Remove backup {selected}? [y/N] "));
+            assert_eq!(backup_selection_state(home.path()), before);
+        }
+    }
+}
+
+#[test]
+fn restore_and_rollback_require_exact_backup_ids() {
+    for action in [&["backup", "restore"][..], &["rollback"]] {
+        let home = TempDir::new().unwrap();
+        let input = write_file(home.path(), "input.txt", "before\n");
+        sedx_isolated(home.path())
+            .args(["-B", "s/before/after/"])
+            .arg(&input)
+            .assert()
+            .success();
+        let id = newest_backup_id(home.path());
+        sedx_isolated(home.path())
+            .args(action)
+            .arg(&id[..6])
+            .assert()
+            .failure();
+        assert_eq!(read_file(&input), "after\n");
+        assert!(backups_dir(home.path()).join(&id).exists());
+        sedx_isolated(home.path())
+            .args(action)
+            .arg(&id)
+            .assert()
+            .success();
+        assert_eq!(read_file(&input), "before\n");
+        assert!(!backups_dir(home.path()).join(id).exists());
+    }
+}
+
 #[test]
 fn edit_creates_backup_with_metadata() {
     let home = TempDir::new().unwrap();
@@ -249,7 +563,7 @@ fn failed_or_interrupted_backup_leaves_previous_operation_available() {
     use std::process::Command;
 
     for interrupt in [false, true] {
-        // Keep the absolute paths short enough for the gzip binding to fit
+        // Keep the absolute paths short enough for the compressed payload to fit
         // below the limit, so the failure occurs during the metadata write.
         let home = tempfile::Builder::new()
             .prefix("sx-")
@@ -271,6 +585,7 @@ fn failed_or_interrupted_backup_leaves_previous_operation_available() {
         // SAFETY: The child hook only invokes async-signal-safe operations.
         unsafe {
             edit.pre_exec(move || {
+                libc::umask(0o000);
                 let disposition = if interrupt {
                     libc::SIG_DFL
                 } else {
@@ -305,7 +620,20 @@ fn failed_or_interrupted_backup_leaves_previous_operation_available() {
             .collect();
         if interrupt {
             assert_eq!(entries.len(), 2);
-            assert!(entries.iter().any(|name| name.starts_with(".backup-")));
+            let staging = entries
+                .iter()
+                .find(|name| name.starts_with(".backup-"))
+                .unwrap();
+            let staging = backups_dir(home.path()).join(staging);
+            assert_mode(&staging, 0o700);
+            assert_mode(&staging.join("payloads"), 0o700);
+            assert_mode(&staging.join("payloads/file-0.zst"), 0o600);
+            let metadata = fs::read_dir(&staging)
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_type().unwrap().is_file())
+                .unwrap();
+            assert_mode(&metadata.path(), 0o600);
             assert!(entries.contains(&id));
         } else {
             assert_eq!(entries.as_slice(), std::slice::from_ref(&id));
@@ -1501,6 +1829,7 @@ fn interrupted_journal_writes_are_cleaned_without_losing_the_snapshot() {
                         // SAFETY: the child performs only async-signal-safe libc calls before exec.
                         unsafe {
                             command.pre_exec(move || {
+                                libc::umask(0o000);
                                 libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
                                 let limit = libc::rlimit {
                                     rlim_cur: limit,
@@ -1517,6 +1846,20 @@ fn interrupted_journal_writes_are_cleaned_without_losing_the_snapshot() {
                             Some(libc::SIGXFSZ)
                         );
                         assert_eq!(leftovers(), 1);
+                        let journal = std::fs::read_dir(&store)
+                            .unwrap()
+                            .map(Result::unwrap)
+                            .find(|file| {
+                                file.file_name().to_str().is_some_and(|name| {
+                                    name.starts_with(".restore-journal-")
+                                        && !name.ends_with("not-owned")
+                                })
+                            })
+                            .unwrap();
+                        assert_mode(&journal.path(), 0o600);
+                        if initial_journal_written {
+                            assert_mode(&store.join(".restore"), 0o600);
+                        }
                         assert_eq!(store.join(".restore").exists(), initial_journal_written);
                         assert!(!store.join(".restore-ready").exists());
                         assert!(store.join(&id).exists());

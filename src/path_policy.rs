@@ -2,7 +2,7 @@ use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -53,6 +53,33 @@ pub(crate) fn create_directory(path: &Path) -> Result<()> {
     walk_directory(path, true)
 }
 
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+pub(crate) fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+pub(crate) fn open_private_output(path: &Path) -> Result<File> {
+    validate_file(path)?;
+    open_checked(path, private_file_options().create(true))
+}
+
 fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -63,7 +90,7 @@ fn walk_directory(path: &Path, create_missing: bool) -> Result<()> {
         }
         let metadata = match fs::symlink_metadata(&current) {
             Err(error) if create_missing && error.kind() == ErrorKind::NotFound => {
-                match fs::create_dir(&current) {
+                match create_private_directory(&current) {
                     Ok(()) => {}
                     Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                     Err(error) => {
