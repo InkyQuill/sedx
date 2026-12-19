@@ -1150,26 +1150,19 @@ fn config_show() -> Result<()> {
 }
 
 fn config_edit() -> Result<()> {
-    config::ensure_complete_config()?;
-    let path = config_file_path()?;
-
     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "nano".to_string());
-
-    println!("Opening config file with {}...", visible(&editor));
-
-    let status = ProcessCommand::new(&editor)
-        .arg(&path)
-        .status()
-        .context(format!("Failed to open editor: {}", visible(&editor)))?;
-
-    if status.success() {
-        // Validate after editing
-        let config = load_config()?;
-        config::validate_config(&config)?;
-        println!("✅ Configuration validated successfully.");
-    } else {
-        anyhow::bail!("Editor exited with failure status");
-    }
-
+    config::edit_config_at(&backup_manager::sedx_home()?, |draft| {
+        println!("Opening config file with {}...", visible(&editor));
+        let status = ProcessCommand::new(&editor)
+            .arg(draft)
+            .status()
+            .with_context(|| format!("Failed to open editor: {}", visible(&editor)))?;
+        anyhow::ensure!(
+            status.success(),
+            "Editor exited with failure status: {status}"
+        );
+        Ok(())
+    })?;
+    println!("✅ Configuration validated successfully.");
     Ok(())
 }

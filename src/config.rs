@@ -2,10 +2,14 @@
 //!
 //! SedX stores configuration in ~/.sedx/config.toml
 
+use crate::path_policy::{self, FileIdentity};
 use crate::terminal_text::{visible, visible_path};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::{File, Permissions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 const CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -42,7 +46,7 @@ pub struct BackupConfig {
     #[serde(default = "default_max_size_gb")]
     pub max_size_gb: Option<f64>,
 
-    /// Maximum percentage of free space to use
+    /// Legacy setting accepted for existing configurations. Backup staging uses actual available bytes.
     #[serde(default = "default_max_disk_usage_percent")]
     pub max_disk_usage_percent: Option<f64>,
 
@@ -163,30 +167,309 @@ pub fn config_file_path() -> Result<PathBuf> {
     Ok(config_directory_at(&crate::backup_manager::sedx_home()?)?.join("config.toml"))
 }
 
-fn config_directory_at(state_dir: &std::path::Path) -> Result<PathBuf> {
-    use crate::path_policy::create_directory;
-
-    if !state_dir.try_exists()? {
-        create_directory(state_dir)?;
-    }
-    let directory = state_dir.canonicalize()?.join(".sedx");
-    create_directory(&directory).with_context(|| {
+fn config_directory_at(state_dir: &Path) -> Result<PathBuf> {
+    let directory =
+        path_policy::resolve_system_directory_alias(&std::path::absolute(state_dir)?.join(".sedx"));
+    #[cfg(unix)]
+    path_policy::trusted_store_path(&directory, true).with_context(|| {
         format!(
-            "Failed to create config directory: {}",
+            "Cannot use configuration directory {}",
             visible_path(&directory)
         )
     })?;
+    #[cfg(not(unix))]
+    path_policy::create_directory(&directory)?;
     Ok(directory)
 }
 
-fn write_config_file(path: &std::path::Path, content: &str) -> Result<()> {
-    use std::io::Write;
-
+fn stage_config(path: &Path, content: &str) -> Result<NamedTempFile> {
     crate::metadata_limits::check_bytes(path, content.len() as u64, CONFIG_BYTES)?;
-    let mut file = crate::path_policy::open_private_output(path)?;
-    file.set_len(0)?;
-    file.write_all(content.as_bytes())?;
+    let mut staged = NamedTempFile::new_in(path.parent().context("Config path has no parent")?)?;
+    // Drop inherited entries before setting the final mode, which can unmask them.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        linux_acl::replace(staged.as_file(), None)
+            .context("Cannot clear inherited configuration ACL")?;
+        // A default ACL can also remove the owner's access at creation.
+        staged
+            .as_file()
+            .set_permissions(Permissions::from_mode(0o600))?;
+    }
+    staged.write_all(content.as_bytes())?;
+    Ok(staged)
+}
+
+fn create_default_if_missing(path: &Path) -> Result<()> {
+    if path_policy::validate_file(path)?.is_none() {
+        let staged = stage_config(path, get_default_config_content())?;
+        staged.as_file().sync_all()?;
+        if let Err(error) = staged.persist_noclobber(path)
+            && error.error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+    }
     Ok(())
+}
+
+#[derive(PartialEq)]
+struct ConfigSnapshot {
+    text: String,
+    identity: FileIdentity,
+    permissions: Permissions,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(target_os = "linux")]
+    acl: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+    fn acl_unavailable(error: &io::Error) -> bool {
+        matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+    }
+
+    pub(super) fn clear_default(directory: &Path) -> io::Result<()> {
+        let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
+        // SAFETY: both strings are NUL-terminated. Do not follow a final symlink.
+        if unsafe { libc::lremovexattr(path.as_ptr(), c"system.posix_acl_default".as_ptr()) } < 0 {
+            let error = io::Error::last_os_error();
+            if !acl_unavailable(&error) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(file: &File) -> io::Result<Option<Vec<u8>>> {
+        let fd = file.as_raw_fd();
+        // SAFETY: the descriptor and name are valid. A null buffer asks for the size.
+        let size = unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let error = io::Error::last_os_error();
+            return if acl_unavailable(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+
+        let mut acl = vec![0_u8; size as usize];
+        // SAFETY: the buffer is writable for its full length and the descriptor is live.
+        let read =
+            unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), acl.as_mut_ptr().cast(), acl.len()) };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        acl.truncate(read as usize);
+        Ok(Some(acl))
+    }
+
+    pub(super) fn replace(file: &File, acl: Option<&[u8]>) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        if let Some(acl) = acl {
+            // SAFETY: the descriptor, name and input buffer are valid for the call.
+            if unsafe {
+                libc::fsetxattr(fd, ACCESS_ACL.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        // SAFETY: the descriptor and attribute name are valid.
+        } else if unsafe { libc::fremovexattr(fd, ACCESS_ACL.as_ptr()) } < 0 {
+            let error = io::Error::last_os_error();
+            if !acl_unavailable(&error) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_snapshot(path: &Path) -> Result<Option<ConfigSnapshot>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(_) = path_policy::validate_file(path)? else {
+        return Ok(None);
+    };
+    let file = path_policy::open_regular_file(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    path_policy::validate_config_access(path, &metadata)?;
+    let bytes = crate::metadata_limits::read_open_file(&file, path, CONFIG_BYTES)
+        .with_context(|| format!("Cannot read configuration {}", visible_path(path)))?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in configuration {}", visible_path(path)))?;
+    Ok(Some(ConfigSnapshot {
+        text,
+        identity: FileIdentity::of(&file)?,
+        permissions: metadata.permissions(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        group: metadata.gid(),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        #[cfg(target_os = "linux")]
+        acl: linux_acl::read(&file)
+            .with_context(|| format!("Cannot read configuration ACL at {}", visible_path(path)))?,
+    }))
+}
+
+impl ConfigSnapshot {
+    fn apply_access(&self, file: &File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+
+            if file.metadata()?.gid() != self.group {
+                // SAFETY: the descriptor is live. The uid sentinel keeps the owner.
+                let result =
+                    unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, self.group) };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("Cannot preserve configuration group");
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        // Install named entries before exposing the original mode's group class.
+        linux_acl::replace(file, self.acl.as_deref())
+            .context("Cannot preserve configuration ACL")?;
+        file.set_permissions(self.permissions.clone())
+            .context("Cannot preserve configuration mode")?;
+        ensure!(
+            file.metadata()?.permissions() == self.permissions,
+            "Cannot preserve configuration mode"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            linux_acl::read(file).context("Cannot verify staged configuration ACL")? == self.acl,
+            "Cannot preserve configuration ACL"
+        );
+        Ok(())
+    }
+}
+
+fn parse_config(path: &Path, text: &str) -> Result<Config> {
+    toml::from_str(text)
+        .with_context(|| format!("Cannot read configuration {}", visible_path(path)))
+}
+
+fn validate_config_text(path: &Path, text: &str) -> Result<()> {
+    let config = parse_config(path, text)?;
+    validate_config(&config)
+        .with_context(|| format!("Invalid configuration {}", visible_path(path)))
+}
+
+fn save_config_text(path: &Path, original: Option<&ConfigSnapshot>, text: &str) -> Result<()> {
+    let parent = path.parent().context("Config path has no parent")?;
+    #[cfg(unix)]
+    ensure!(
+        path_policy::trusted_store_path(parent, false)?,
+        "Config directory disappeared during editing"
+    );
+    if original.is_some_and(|snapshot| snapshot.text == text) {
+        return ensure_current_config(path, original);
+    }
+
+    // Use a stable lock path because successful saves replace the config inode.
+    let lock_path = parent.join(".config.lock");
+    #[cfg(target_os = "linux")]
+    if path_policy::validate_file(&lock_path)?.is_none() {
+        // Publish the lock only after restoring owner access so other editors
+        // can open it as soon as it appears.
+        let staged = stage_config(&lock_path, "")?;
+        if let Err(error) = staged.persist_noclobber(&lock_path)
+            && error.error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+    }
+    let lock = path_policy::open_private_output(&lock_path)?;
+    fs2::FileExt::lock_exclusive(&lock).context("Failed to lock the configuration")?;
+    ensure_current_config(path, original)?;
+
+    let staged = stage_config(path, text)?;
+    if let Some(snapshot) = original {
+        snapshot.apply_access(staged.as_file())?;
+    }
+    staged.as_file().sync_all()?;
+    // Check again after staging to detect edits from programs outside SedX.
+    ensure_current_config(path, original)?;
+    if original.is_some() {
+        staged.persist(path)?;
+    } else {
+        staged.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+fn ensure_current_config(path: &Path, original: Option<&ConfigSnapshot>) -> Result<()> {
+    ensure!(
+        read_snapshot(path)?.as_ref() == original,
+        "Configuration changed during editing: {}",
+        visible_path(path)
+    );
+    Ok(())
+}
+
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn edit_config_at(
+    state_dir: &Path,
+    edit: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let directory = config_directory_at(state_dir)?;
+    let path = directory.join("config.toml");
+    let original = read_snapshot(&path)?;
+    let initial_text = original
+        .as_ref()
+        .map(|snapshot| snapshot.text.as_str())
+        .unwrap_or(get_default_config_content());
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".config-edit-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(Permissions::from_mode(0o700));
+    }
+    let workspace = builder.tempdir_in(&directory)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Restore owner traversal and prevent the draft and the editor's
+        // replacement files from inheriting the configuration directory's ACL.
+        std::fs::set_permissions(workspace.path(), Permissions::from_mode(0o700))
+            .context("Cannot set configuration draft directory permissions")?;
+        linux_acl::clear_default(workspace.path())
+            .context("Cannot clear inherited configuration draft directory ACL")?;
+    }
+    let draft = workspace.path().join("config.toml");
+    path_policy::open_private_output(&draft)?.write_all(initial_text.as_bytes())?;
+
+    edit(&draft).with_context(|| format!("Cannot edit configuration {}", visible_path(&path)))?;
+    let edited = read_snapshot(&draft)?
+        .with_context(|| format!("Editor removed the draft for {}", visible_path(&path)))?;
+    validate_config_text(&path, &edited.text)?;
+    workspace.close()?;
+
+    save_config_text(&path, original.as_ref(), &edited.text)
+        .with_context(|| format!("Cannot save configuration {}", visible_path(&path)))
 }
 
 /// Get the default configuration file content with comments
@@ -240,16 +523,12 @@ debug = false
 }
 
 /// Save the default commented configuration file
+#[allow(dead_code, reason = "public library API")]
 pub fn save_default_config() -> Result<()> {
     let config_path = config_file_path()?;
 
-    write_config_file(&config_path, get_default_config_content()).with_context(|| {
-        format!(
-            "Failed to write default config file: {}",
-            visible_path(&config_path)
-        )
-    })?;
-
+    create_default_if_missing(&config_path)?;
+    read_config_file(&config_path)?;
     Ok(())
 }
 
@@ -261,23 +540,9 @@ pub fn load_config() -> Result<Config> {
     load_config_at(&crate::backup_manager::sedx_home()?)
 }
 
-pub fn load_config_at(state_dir: &std::path::Path) -> Result<Config> {
-    use crate::path_policy::validate_file;
-    use std::io::Write;
-
-    let directory = config_directory_at(state_dir)?;
-    let path = directory.join("config.toml");
-
-    if validate_file(&path)?.is_none() {
-        let mut template = tempfile::NamedTempFile::new_in(&directory)?;
-        template.write_all(get_default_config_content().as_bytes())?;
-        if let Err(error) = template.persist_noclobber(&path)
-            && error.error.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
-        }
-    }
-
+pub fn load_config_at(state_dir: &Path) -> Result<Config> {
+    let path = config_directory_at(state_dir)?.join("config.toml");
+    create_default_if_missing(&path)?;
     read_config_file(&path)
 }
 
@@ -322,57 +587,33 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
     }
 }
 
-pub(crate) fn read_config_text(path: &std::path::Path) -> Result<String> {
-    let bytes = crate::metadata_limits::read_bytes(path, CONFIG_BYTES)?;
-    String::from_utf8(bytes)
-        .with_context(|| format!("Invalid UTF-8 in configuration {}", visible_path(path)))
+#[allow(dead_code, reason = "used by the CLI build of this module")]
+pub(crate) fn read_config_text(path: &Path) -> Result<String> {
+    let snapshot = read_snapshot(path)?
+        .with_context(|| format!("Configuration file missing: {}", visible_path(path)))?;
+    Ok(snapshot.text)
 }
 
-fn read_config_file(path: &std::path::Path) -> Result<Config> {
-    toml::from_str(&read_config_text(path)?)
-        .with_context(|| format!("Cannot read configuration {}", visible_path(path)))
+fn read_config_file(path: &Path) -> Result<Config> {
+    parse_config(path, &read_config_text(path)?)
 }
 
-/// Ensure all config fields exist in the file
-///
-/// If config doesn't exist, creates default commented template with all fields.
-/// If config exists, validates it and recreates if malformed.
+/// Ensure a configuration exists and can be parsed, without rewriting it.
+#[allow(dead_code, reason = "public library API")]
 pub fn ensure_complete_config() -> Result<()> {
-    let config_path = config_file_path()?;
-
-    if !config_path.exists() {
-        // Create new config with default commented template
-        save_default_config()?;
-        return Ok(());
-    }
-
-    // Config exists - validate it
-    let config_str = read_config_text(&config_path)?;
-
-    // Try to parse the existing config
-    if toml::from_str::<Config>(&config_str).is_err() {
-        // Config is malformed, replace with default
-        save_default_config()?;
-    }
-
+    load_config()?;
     Ok(())
 }
 
 /// Save configuration to file
-#[allow(dead_code)] // Part of the public config API — lets library consumers persist modified Config values to disk.
+#[allow(dead_code, reason = "public library API")]
 pub fn save_config(config: &Config) -> Result<()> {
-    let config_path = config_file_path()?;
-
-    let config_str = toml::to_string_pretty(config).context("Failed to serialize config")?;
-
-    write_config_file(&config_path, &config_str).with_context(|| {
-        format!(
-            "Failed to write config file: {}",
-            visible_path(&config_path)
-        )
-    })?;
-
-    Ok(())
+    let path = config_file_path()?;
+    validate_config(config)?;
+    let original = read_snapshot(&path)?;
+    let text = toml::to_string_pretty(config).context("Failed to serialize config")?;
+    save_config_text(&path, original.as_ref(), &text)
+        .with_context(|| format!("Cannot save configuration {}", visible_path(&path)))
 }
 
 /// Validate configuration values
@@ -750,82 +991,68 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // =========================================================================
-    // ensure_complete_config() tests
-    // =========================================================================
-
     #[test]
-    fn test_ensure_complete_config_creates_new_file() {
-        let temp_dir = setup_temp_config_dir();
+    fn edit_config_repairs_original_and_loads_custom_backup_settings() -> Result<()> {
+        let home = setup_temp_config_dir();
+        let directory = config_directory_at(home.path())?;
+        let path = directory.join("config.toml");
+        let repaired = "# retained\n[backup]\nbackup_dir = '/custom/backups'\nkeep_days = 3\n";
+        let broken = format!("{repaired}broken = [");
+        fs::write(&path, &broken)?;
 
-        // Override config_file_path to use temp directory
-        // We'll manually test by creating a file in temp dir
-        let config_path = temp_dir.path().join("config.toml");
-        assert!(!config_path.exists(), "Config file should not exist yet");
+        let error = edit_config_at(home.path(), |draft| {
+            assert_eq!(fs::read_to_string(draft)?, broken);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("TOML parse error"));
+        assert_eq!(fs::read_to_string(&path)?, broken);
 
-        // Create the config directory
-        fs::create_dir_all(temp_dir.path()).unwrap();
-
-        // Write a minimal config to test ensure_complete_config
-        let minimal_config = r#"
-            [backup]
-            max_size_gb = 5.0
-        "#;
-        fs::write(&config_path, minimal_config).unwrap();
-
-        // Read it back to verify it was created
-        let content = fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("max_size_gb = 5.0"));
+        edit_config_at(home.path(), |draft| {
+            assert_eq!(fs::read_to_string(draft)?, broken);
+            fs::write(draft, repaired)?;
+            Ok(())
+        })?;
+        assert_eq!(fs::read_to_string(&path)?, repaired);
+        let config = load_config_at(home.path())?;
+        assert_eq!(config.backup.keep_days, 3);
+        assert_eq!(config.backup.backup_dir.as_deref(), Some("/custom/backups"));
+        assert_eq!(fs::read_dir(directory)?.count(), 2);
+        Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_ensure_complete_config_preserves_valid_values() {
-        let temp_dir = setup_temp_config_dir();
-        let config_path = temp_dir.path().join("config.toml");
+    fn failed_staging_preserves_original_and_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
 
-        // Write a valid config with custom values
-        let valid_config = r#"
-            [backup]
-            max_size_gb = 15.0
-            max_disk_usage_percent = 75.0
+        // SAFETY: geteuid reads process credentials and takes no arguments.
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        let home = setup_temp_config_dir();
+        let directory = config_directory_at(home.path())?;
+        let path = directory.join("config.toml");
+        fs::write(&path, "[backup]\nkeep_days = 3\n")?;
+        fs::set_permissions(&path, Permissions::from_mode(0o640))?;
+        path_policy::open_private_output(&directory.join(".config.lock"))?;
+        let original = read_snapshot(&path)?.unwrap();
 
-            [compatibility]
-            mode = "ere"
-            show_warnings = false
+        fs::set_permissions(&directory, Permissions::from_mode(0o500))?;
+        let result = save_config_text(&path, Some(&original), "[backup]\nkeep_days = 4\n");
+        fs::set_permissions(&directory, Permissions::from_mode(0o700))?;
 
-            [processing]
-            context_lines = 4
-            max_memory_mb = 250
-            streaming = false
-        "#;
-        fs::write(&config_path, valid_config).unwrap();
-
-        // Parse and verify
-        let parsed: Config = toml::from_str(valid_config).unwrap();
-        assert_eq!(parsed.backup.max_size_gb, Some(15.0));
-        assert_eq!(parsed.backup.max_disk_usage_percent, Some(75.0));
-        assert_eq!(parsed.compatibility.mode, Some("ere".to_string()));
-        assert_eq!(parsed.compatibility.show_warnings, Some(false));
-        assert_eq!(parsed.processing.context_lines, Some(4));
-        assert_eq!(parsed.processing.max_memory_mb, Some(250));
-        assert_eq!(parsed.processing.streaming, Some(false));
-    }
-
-    #[test]
-    fn test_ensure_complete_config_handles_malformed_toml() {
-        let temp_dir = setup_temp_config_dir();
-        let config_path = temp_dir.path().join("config.toml");
-
-        // Write malformed TOML
-        let malformed = r#"
-            [backup
-            max_size_gb = broken
-        "#;
-        fs::write(&config_path, malformed).unwrap();
-
-        // Try to parse - should fail
-        let result: Result<Config, _> = toml::from_str(malformed);
-        assert!(result.is_err(), "Malformed TOML should fail to parse");
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(read_snapshot(&path)?.as_ref() == Some(&original));
+        assert_eq!(fs::read_dir(directory)?.count(), 2);
+        Ok(())
     }
 
     #[test]

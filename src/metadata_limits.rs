@@ -28,11 +28,11 @@ pub(crate) fn check_bytes(path: &Path, size: u64, limit: u64) -> Result<()> {
 }
 
 pub(crate) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    read_open_file(open_regular_file(path)?, path, limit)
+    read_open_file(&open_regular_file(path)?, path, limit)
         .with_context(|| format!("Cannot read {}", visible_path(path)))
 }
 
-fn read_open_file(file: File, path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_open_file(file: &File, path: &Path, limit: u64) -> Result<Vec<u8>> {
     check_bytes(path, file.metadata()?.len(), limit)?;
     read_bounded(file, path, limit)
 }

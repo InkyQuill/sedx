@@ -235,13 +235,13 @@ The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and b
 
 ## Configuration
 
-`sedx config` opens `~/.sedx/config.toml` in an editor. `sedx config --show` displays the effective configuration. `sedx config --log-path` prints the selected debug log path without creating or changing any files or directories.
+`sedx config` opens a temporary copy of `~/.sedx/config.toml` in an editor, using a commented template if the file is absent. It saves the text atomically after the editor exits successfully and the TOML and settings pass validation. If the editor or validation fails, SedX discards the temporary copy and preserves the original file. `sedx config --show` displays the effective configuration. `sedx config --log-path` prints the selected debug log path without creating or changing any files or directories.
 
 The path occupies one line. Paths with control characters, non-UTF-8 bytes, or a leading double quote use double quotes and backslash escapes. For example, a newline in a directory name is printed as `\n` inside the quotes. Unquoted paths are printed verbatim.
 
 On Unix, SedX prefers `/var/log/sedx.log` when the directory is writable and the log can be safely created or appended to, including when `SEDX_HOME` is set. Otherwise it selects `<SEDX_HOME>/.sedx/sedx.log` or `~/.sedx/sedx.log` when `SEDX_HOME` is unset or empty. With debug logging enabled, SedX appends to the selected log or creates it if needed. If opening it fails, SedX warns on stderr and continues without debug logging.
 
-Configuration commands that read or open the configuration report files exceeding 1 MiB and preserve the original bytes. To repair an oversized configuration, save a copy and reduce the working file to the allowed size.
+Configuration reads and edits are limited to 1 MiB, including the edited copy. SedX reports oversized files and preserves the original bytes. If the original exceeds the limit, save a copy and reduce the working file to the allowed size.
 
 | TOML field | Default | Purpose |
 | --- | --- | --- |
