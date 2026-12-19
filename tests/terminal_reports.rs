@@ -364,6 +364,12 @@ fn public_file_formatter_preserves_listing_wraps_and_escapes_user_line_breaks() 
             text,
             format!("{path}\n{}\n{listed}\n{path}\n", r"abcd\\nefgh$")
         );
+        let legacy = DiffFormatter::format_diff_with_context(file_report.diff(), 0, script);
+        let escaped_listing = listed.replace('\n', r"\n");
+        assert_eq!(
+            legacy,
+            format!("{path}\n{}\n{escaped_listing}\n{path}\n", r"abcd\\nefgh$")
+        );
     }
 }
 

@@ -704,6 +704,10 @@ pub struct FileDiff {
 }
 
 /// A file diff with the provenance needed to format explicit prints for a terminal.
+///
+/// Obtain it with [`FileProcessor::process_file_report`](crate::file_processor::FileProcessor::process_file_report)
+/// or [`StreamProcessor::process_streaming_report`](crate::file_processor::StreamProcessor::process_streaming_report).
+/// Render it with [`DiffFormatter::format_file_report`](crate::diff_formatter::DiffFormatter::format_file_report).
 #[derive(Debug)]
 pub struct FileReport {
     pub(crate) diff: FileDiff,
