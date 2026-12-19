@@ -63,10 +63,16 @@ pub enum Command {
     Print { range: (Address, Address) },
 
     /// Quit processing (sed: 10q)
-    Quit { address: Option<Address> },
+    Quit {
+        address: Option<Address>,
+        status: u8,
+    },
 
     /// Quit without printing (sed: 10Q) - Phase 4
-    QuitWithoutPrint { address: Option<Address> },
+    QuitWithoutPrint {
+        address: Option<Address>,
+        status: u8,
+    },
 
     /// Insert text before line (sed: 5i\text)
     Insert { text: CommandText, address: Address },
@@ -249,7 +255,7 @@ impl Command {
             | Self::EmptyInsertion { address } => {
                 return CommandAddress::from_field(address);
             }
-            Self::Quit { address } | Self::QuitWithoutPrint { address } => {
+            Self::Quit { address, .. } | Self::QuitWithoutPrint { address, .. } => {
                 return address.as_ref().map_or(Any, Single);
             }
             Self::ReadFile { range, .. }

@@ -479,13 +479,13 @@ fn parse_commands<'a>(
             };
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
-            let ch_is_list = ch == 'l';
+            let allows_inline_comment = matches!(ch, 'l' | 'q' | 'Q');
             let separator = find_unescaped(trailing, |ch| {
                 match ch {
                     '{' if has_literal_braces => argument_depth += 1,
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
-                    '#' if ch_is_list => return true,
+                    '#' if allows_inline_comment => return true,
                     ';' => return argument_depth == 0,
                     '\n' => return true,
                     _ => {}
@@ -551,7 +551,7 @@ fn parse_command_at(
     parser: Option<&Parser>,
 ) -> Result<Command> {
     let sed = uses_sed_regex(parser);
-    if "dpqQhHgGxnNPD=Fz".contains(char_at_pos)
+    if "dphHgGxnNPD=Fz".contains(char_at_pos)
         && !cmd[pos + 1..]
             .trim_matches(|ch: char| {
                 if sed {
@@ -565,7 +565,7 @@ fn parse_command_at(
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
     // Whitespace can be a substitution delimiter or part of a write filename.
-    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W') {
+    let cmd = if matches!(char_at_pos, 's' | 'l' | 'q' | 'Q' | 'w' | 'W') {
         cmd
     } else {
         cmd.trim_end()

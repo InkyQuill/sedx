@@ -37,35 +37,56 @@ pub(super) fn parse_print_at(cmd: &str, pos: usize, sed: bool) -> Result<Command
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_quit(cmd: &str) -> Result<Command> {
-    let (pos, _) = find_command_char(cmd).ok_or_else(|| anyhow!("Quit command missing 'q'"))?;
-    parse_quit_at(cmd, pos, false)
+    parse_quit_command(cmd, 'q')
 }
 
 pub(super) fn parse_quit_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
-    let addr_part = &cmd[..pos];
-    let address = if addr_part.trim().is_empty() {
-        None
-    } else {
-        Some(parse_address_for(addr_part, sed)?)
-    };
-    Ok(Command::Quit { address })
+    let (address, status) = parse_quit_arguments(cmd, pos, sed, 'q')?;
+    Ok(Command::Quit { address, status })
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_quit_without_print(cmd: &str) -> Result<Command> {
-    let (pos, _) =
-        find_command_char(cmd).ok_or_else(|| anyhow!("Quit without print command missing 'Q'"))?;
-    parse_quit_without_print_at(cmd, pos, false)
+    parse_quit_command(cmd, 'Q')
 }
 
 pub(super) fn parse_quit_without_print_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
-    let addr_part = &cmd[..pos];
-    let address = if addr_part.trim().is_empty() {
+    let (address, status) = parse_quit_arguments(cmd, pos, sed, 'Q')?;
+    Ok(Command::QuitWithoutPrint { address, status })
+}
+
+fn parse_quit_command(cmd: &str, expected: char) -> Result<Command> {
+    match super::parse_single_command(cmd)? {
+        command @ Command::Quit { .. } if expected == 'q' => Ok(command),
+        command @ Command::QuitWithoutPrint { .. } if expected == 'Q' => Ok(command),
+        _ => Err(anyhow!("expected command '{expected}'")),
+    }
+}
+
+fn parse_quit_arguments(
+    cmd: &str,
+    pos: usize,
+    sed: bool,
+    command: char,
+) -> Result<(Option<Address>, u8)> {
+    let (address, arguments) = super::split_at_command(cmd, pos, command)?;
+    let address = if address.trim().is_empty() {
         None
     } else {
-        Some(parse_address_for(addr_part, sed)?)
+        Some(parse_address_for(address, sed)?)
     };
-    Ok(Command::QuitWithoutPrint { address })
+    let mut status = 0i32;
+    // GNU sed saturates the decimal operand at INT_MAX. The process status
+    // observed by the caller is the low eight bits.
+    for digit in arguments.trim_matches([' ', '\t']).bytes() {
+        if !digit.is_ascii_digit() {
+            return Err(anyhow!("invalid exit status after '{command}' command"));
+        }
+        status = status
+            .saturating_mul(10)
+            .saturating_add(i32::from(digit - b'0'));
+    }
+    Ok((address, status as u8))
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]

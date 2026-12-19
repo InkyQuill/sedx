@@ -41,7 +41,10 @@ use std::thread;
 use terminal_text::{visible, visible_lines, visible_path, write_visible_records};
 
 fn main() -> ExitCode {
-    match run() {
+    match run().and_then(|status| {
+        io::stdout().flush()?;
+        Ok(status)
+    }) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("Error: {}", visible_lines(&format!("{error:?}")));
@@ -103,7 +106,7 @@ fn run() -> Result<ExitCode> {
                 .with_list_width(list_width)
                 .with_script_sources(&expression, script_boundaries, script_file_ranges);
             if files.is_empty() {
-                execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
+                return execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run);
             } else {
                 let config = match config {
                     Ok(config) => config,
@@ -194,7 +197,7 @@ fn execute_stdin(
     regex_flavor: RegexFlavor,
     quiet: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let commands = parser
         .parse(expression)
         .context("Failed to parse expression")?;
@@ -210,10 +213,9 @@ fn execute_stdin(
     processor.set_no_default_output(quiet);
     processor.set_dry_run(dry_run);
 
-    io::stdout()
-        .lock()
-        .write_all(&processor.apply_stdin_bytes(&input)?)?;
-    Ok(())
+    let (output, quit_status) = processor.apply_stdin_with_status(&input)?;
+    io::stdout().lock().write_all(&output)?;
+    Ok(ExitCode::from(quit_status.unwrap_or_default()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,8 +291,8 @@ fn execute_command(
         {
             Ok(Some((path, binding, metadata))) => (path, Some(binding), Some(metadata)),
             Ok(None) => (operand, None, None),
-            Err(error) if jobs.is_some() => {
-                // Finish earlier operands before reporting a later invalid path.
+            Err(error) if jobs.is_some() || has_quit => {
+                // An earlier quit can stop execution before this operand.
                 input_error = Some((operand, error));
                 break;
             }
@@ -362,6 +364,7 @@ fn execute_command(
 
     let previous_regex = PreviousRegex::default();
     let mut input_status = ExitCode::SUCCESS;
+    let mut quit_status = None;
     let mut write_outputs = if dry_run {
         WriteOutputs::default()
     } else {
@@ -396,7 +399,7 @@ fn execute_command(
     let mut append_report = |index: usize,
                              preview: Result<FilePreview>,
                              output_spool: &mut Option<ScratchFile>|
-     -> Result<()> {
+     -> Result<Option<u8>> {
         let file_path = &file_paths[index];
         let (diff, changed, mut json_changes, prepared) = preview?;
         if let Some(prepared) = prepared {
@@ -447,7 +450,7 @@ fn execute_command(
             }
         }
         report_count += 1;
-        Ok(())
+        Ok(diff.quit_status)
     };
     let use_streaming = |size| {
         supports_streaming
@@ -489,7 +492,7 @@ fn execute_command(
                     &mut None,
                 )
             },
-            |index, preview| append_report(index, Ok(preview), &mut None),
+            |index, preview| append_report(index, Ok(preview), &mut None).map(|_| ()),
         );
         if let Err((path, error)) = result {
             return report_processing_error(path, &error, expression, json);
@@ -522,8 +525,12 @@ fn execute_command(
                 &write_outputs,
                 &mut output_spool,
             );
-            if let Err(error) = append_report(index, preview, &mut output_spool) {
-                return report_processing_error(file_path, &error, expression, json);
+            quit_status = match append_report(index, preview, &mut output_spool) {
+                Ok(status) => status,
+                Err(error) => return report_processing_error(file_path, &error, expression, json),
+            };
+            if quit_status.is_some() {
+                break;
             }
         }
     }
@@ -535,9 +542,19 @@ fn execute_command(
         eprintln!("{}", visible_lines(&format!("{error:#}")));
         return report_empty_failure(expression, json);
     }
-    if let Some((path, error)) = input_error {
+    if quit_status.is_none()
+        && let Some((path, error)) = input_error
+    {
+        if jobs.is_none() {
+            return Err(error);
+        }
         return report_processing_error(&path, &error, expression, json);
     }
+    let status = if input_status == ExitCode::SUCCESS {
+        ExitCode::from(quit_status.unwrap_or_default())
+    } else {
+        input_status
+    };
     drop(output_spool);
     let has_changes = !files_to_apply.is_empty();
     let has_pending_work = has_changes || write_outputs.has_staged_outputs();
@@ -560,9 +577,9 @@ fn execute_command(
 
     if dry_run || !has_pending_work {
         if !has_changes && !dry_run && !json {
-            println!("\nNo changes to apply.");
+            writeln!(io::stdout().lock(), "\nNo changes to apply.")?;
         }
-        return Ok(input_status);
+        return Ok(status);
     }
 
     if interactive {
@@ -588,7 +605,7 @@ fn execute_command(
         io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
             writeln!(prompt_output, "Operation cancelled.")?;
-            return Ok(input_status);
+            return Ok(status);
         }
     }
 
@@ -678,11 +695,12 @@ fn execute_command(
     if let Some(id) = backup_id
         && !json
     {
-        println!("\nBackup ID: {}", id);
-        println!("Rollback with: sedx rollback {}", id);
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "\nBackup ID: {id}")?;
+        writeln!(stdout, "Rollback with: sedx rollback {id}")?;
     }
 
-    Ok(input_status)
+    Ok(status)
 }
 
 type FilePreview = (FileDiff, bool, Option<JsonChanges>, Option<PreparedRewrite>);

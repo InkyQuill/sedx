@@ -96,9 +96,8 @@ pub enum CycleResult {
     /// Contains the target program counter (command index)
     Branch(usize),
 
-    /// Quit processing immediately (q/Q commands)
-    /// Returns exit code (0 for q, N for Q)
-    Quit(i32),
+    /// Stop the input loop, with a process status only for q or Q.
+    Quit(Option<u8>),
 }
 
 /// State for a single sed cycle
@@ -843,6 +842,7 @@ impl FileProcessor {
             all_lines: Vec::new(),
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
+            quit_status: effects.quit_status,
         };
         let mut new_text = render_records(&output)?;
         if let Some(writer) = read_only_output {
@@ -950,10 +950,17 @@ impl FileProcessor {
     }
 
     pub fn apply_stdin_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        self.apply_stdin_with_status(input)
+            .map(|(output, _)| output)
+    }
+
+    /// Apply a script to stdin bytes and return any requested process status.
+    pub fn apply_stdin_with_status(&mut self, input: &[u8]) -> Result<(Vec<u8>, Option<u8>)> {
         let content = self.read_input(input)?;
-        let result = render_records(&self.apply_source(&content, None, None)?.0)?;
+        let (output, effects) = self.apply_source(&content, None, None)?;
+        let result = render_records(&output)?;
         self.write_outputs.flush()?;
-        Ok(self.output_bytes(result))
+        Ok((self.output_bytes(result), effects.quit_status))
     }
 
     fn apply_source(
@@ -1183,7 +1190,8 @@ impl FileProcessor {
                     CycleResult::RestartCycle => {
                         pc = 0;
                     }
-                    CycleResult::Quit(_code) => {
+                    CycleResult::Quit(status) => {
+                        ranges.effects.quit_status = status;
                         quit = true;
                         break;
                     }
@@ -1569,18 +1577,16 @@ impl FileProcessor {
                 std::mem::swap(&mut state.pattern_terminated, &mut state.hold_terminated);
                 Ok(CycleResult::Continue)
             }
-            Command::Quit { .. } => {
-                ranges.effects.quit = true;
+            Command::Quit { status, .. } => {
                 ranges.flush_on_quit = true;
-                Ok(CycleResult::Quit(0))
+                Ok(CycleResult::Quit(Some(*status)))
             }
-            Command::QuitWithoutPrint { .. } => {
-                ranges.effects.quit = true;
+            Command::QuitWithoutPrint { status, .. } => {
                 ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
                 state.deleted = true;
                 ranges.discards_pattern = true;
                 state.appended_after.clear();
-                Ok(CycleResult::Quit(0))
+                Ok(CycleResult::Quit(Some(*status)))
             }
             Command::EmptyInsertion { .. }
             | Command::Label { .. }
@@ -1716,7 +1722,7 @@ impl FileProcessor {
             Ok(CycleResult::Continue)
         } else {
             state.deleted = true;
-            Ok(CycleResult::Quit(0))
+            Ok(CycleResult::Quit(None))
         }
     }
 
@@ -1749,7 +1755,7 @@ impl FileProcessor {
                 state.emit_pattern(false);
             }
             state.deleted = true;
-            Ok(CycleResult::Quit(0))
+            Ok(CycleResult::Quit(None))
         }
     }
 

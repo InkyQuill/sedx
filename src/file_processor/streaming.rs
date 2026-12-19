@@ -683,7 +683,9 @@ impl StreamProcessor {
                 output,
                 edit_records,
                 Some(on_change),
-                self.no_default_output && self.effects.quit && self.raw_append_written,
+                self.no_default_output
+                    && self.effects.quit_status.is_some()
+                    && self.raw_append_written,
             )?;
         }
         Ok((diff, !preserve_input && !self.preview_selection))
@@ -881,7 +883,6 @@ impl StreamProcessor {
             }
             let mut skip_line = false;
             let mut appended_after = Vec::new();
-            let mut should_quit_after_line = false;
             let mut flush_on_quit = false;
             let mut terminate_after_line = false;
             let mut suppress_default_output = false;
@@ -997,13 +998,13 @@ impl StreamProcessor {
                         skip_line = true;
                         break;
                     }
-                    Command::Quit { .. } => {
-                        should_quit_after_line = true;
+                    Command::Quit { status, .. } => {
+                        self.effects.quit_status = Some(*status);
                         flush_on_quit = true;
                         break;
                     }
-                    Command::QuitWithoutPrint { .. } => {
-                        should_quit_after_line = true;
+                    Command::QuitWithoutPrint { status, .. } => {
+                        self.effects.quit_status = Some(*status);
                         skip_line = true;
                         appended_after.clear();
                         break;
@@ -1185,7 +1186,7 @@ impl StreamProcessor {
                 }
             }
 
-            self.effects.quit |= should_quit_after_line;
+            let should_quit_after_line = self.effects.quit_status.is_some();
             self.effects.edited |= (skip_line && !should_quit_after_line)
                 || processed_line != current_original_line
                 || original_bytes.ends_with('\n') != pattern_terminated;
@@ -1363,6 +1364,7 @@ impl StreamProcessor {
             all_lines: Vec::new(),
             printed_lines,
             is_streaming: true,
+            quit_status: self.effects.quit_status,
         })
     }
 
