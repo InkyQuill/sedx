@@ -5,8 +5,9 @@
 use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
+
+const CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// SedX configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +182,7 @@ fn config_directory_at(state_dir: &std::path::Path) -> Result<PathBuf> {
 fn write_config_file(path: &std::path::Path, content: &str) -> Result<()> {
     use std::io::Write;
 
+    crate::metadata_limits::check_bytes(path, content.len() as u64, CONFIG_BYTES)?;
     let mut file = crate::path_policy::open_private_output(path)?;
     file.set_len(0)?;
     file.write_all(content.as_bytes())?;
@@ -320,13 +322,15 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
     }
 }
 
-fn read_config_file(path: &std::path::Path) -> Result<Config> {
-    use std::io::Read;
+pub(crate) fn read_config_text(path: &std::path::Path) -> Result<String> {
+    let bytes = crate::metadata_limits::read_bytes(path, CONFIG_BYTES)?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("Invalid UTF-8 in configuration {}", visible_path(path)))
+}
 
-    let mut content = String::new();
-    crate::path_policy::open_regular_file(path)?.read_to_string(&mut content)?;
-    toml::from_str(&content)
-        .with_context(|| format!("Cannot read configuration {}", visible_path(&path)))
+fn read_config_file(path: &std::path::Path) -> Result<Config> {
+    toml::from_str(&read_config_text(path)?)
+        .with_context(|| format!("Cannot read configuration {}", visible_path(path)))
 }
 
 /// Ensure all config fields exist in the file
@@ -343,7 +347,7 @@ pub fn ensure_complete_config() -> Result<()> {
     }
 
     // Config exists - validate it
-    let config_str = fs::read_to_string(&config_path)?;
+    let config_str = read_config_text(&config_path)?;
 
     // Try to parse the existing config
     if toml::from_str::<Config>(&config_str).is_err() {

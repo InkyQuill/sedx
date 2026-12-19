@@ -1,3 +1,4 @@
+use crate::metadata_limits::{MetadataLimit, check_bytes, read_bytes};
 use crate::path_policy::{
     create_private_directory, open_private_output, open_regular_file, private_file_options,
     reject_parent_traversal, validate_directory, validate_file,
@@ -39,6 +40,73 @@ const BOUND_FORMAT: u32 = 1;
 const ZSTD_FORMAT: u32 = 2;
 const PAYLOADS_DIR: &str = "payloads";
 const BINDING_PREFIX: &[u8] = b"sedx-backup-v1:";
+
+const ARCHIVE_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+const RESTORE_JOURNAL_BYTES: u64 = 64 * 1024;
+const READY_RESTORE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_METADATA_ENTRIES: usize = 32_768;
+const ENTRY_LIMIT_MESSAGE: &str = "Metadata entry limit exceeded";
+
+fn read_json_record<T: de::DeserializeOwned>(path: &Path, limit: u64, kind: &str) -> Result<T> {
+    let bytes = read_bytes(path, limit)?;
+    let json = std::str::from_utf8(&bytes)
+        .with_context(|| format!("Invalid UTF-8 in {}", visible_path(path)))?;
+    serde_json::from_str(json)
+        .map_err(|error| {
+            if error.to_string().starts_with(ENTRY_LIMIT_MESSAGE) {
+                MetadataLimit(format!(
+                    "{} exceeds its limit of {MAX_METADATA_ENTRIES} entries. Preserve the record for manual recovery.",
+                    visible_path(path)
+                ))
+                .into()
+            } else {
+                anyhow::Error::from(error)
+            }
+        })
+        .with_context(|| format!("Failed to parse {kind} at {}", visible_path(path)))
+}
+
+fn deserialize_metadata_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Entries<T>(std::marker::PhantomData<T>);
+    struct RejectExtra;
+
+    impl<'de> de::DeserializeSeed<'de> for RejectExtra {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+            Err(de::Error::custom(ENTRY_LIMIT_MESSAGE))
+        }
+    }
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Entries<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "an array with at most {MAX_METADATA_ENTRIES} entries"
+            )
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while entries.len() < MAX_METADATA_ENTRIES {
+                let Some(entry) = seq.next_element()? else {
+                    return Ok(entries);
+                };
+                entries.push(entry);
+            }
+            seq.next_element_seed(RejectExtra)?;
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_seq(Entries(std::marker::PhantomData))
+}
 
 fn entry_name(index: usize, version: u32) -> PathBuf {
     let extension = if version == ZSTD_FORMAT { "zst" } else { "gz" };
@@ -513,6 +581,7 @@ struct RestoreTarget {
 #[derive(Serialize, Deserialize)]
 struct ReadyRestore {
     token: Uuid,
+    #[serde(deserialize_with = "deserialize_metadata_entries")]
     targets: Vec<RestoreTarget>,
 }
 
@@ -596,6 +665,7 @@ pub struct BackupMetadata {
     #[serde(deserialize_with = "deserialize_backup_timestamp")]
     pub timestamp: Timestamp,
     pub expression: String,
+    #[serde(deserialize_with = "deserialize_metadata_entries")]
     pub files: Vec<FileBackup>,
 }
 
@@ -647,10 +717,53 @@ pub struct FileBackup {
     pub(crate) integrity: Option<PayloadIntegrity>,
 }
 
-struct StoreInventory {
+pub(crate) struct StoreInventory {
     snapshots: Vec<(BackupMetadata, u64)>,
     reserved_slots: usize,
     reserved_bytes: u64,
+    limit_error: Option<anyhow::Error>,
+}
+
+fn warn_cleanup(error: &anyhow::Error) {
+    eprintln!(
+        "Backup cleanup failed after publishing the snapshot: {}",
+        visible_lines(&format!("{error:#}"))
+    );
+}
+
+fn reject_incomplete(error: Option<anyhow::Error>) -> Result<()> {
+    match error {
+        Some(error) => Err(error).context("Backup inventory is incomplete"),
+        None => Ok(()),
+    }
+}
+
+fn inventory_summary(
+    snapshots: Vec<(BackupMetadata, u64)>,
+    reserved_slots: usize,
+    reserved_bytes: u64,
+) -> (Vec<BackupMetadata>, usize, u64) {
+    let count = snapshots.len() + reserved_slots;
+    let bytes = snapshots.iter().fold(reserved_bytes, |total, (_, size)| {
+        total.saturating_add(*size)
+    });
+    (
+        snapshots
+            .into_iter()
+            .map(|(metadata, _)| metadata)
+            .collect(),
+        count,
+        bytes,
+    )
+}
+
+impl StoreInventory {
+    #[allow(dead_code, reason = "used by the CLI")]
+    pub(crate) fn summarize(self) -> (Vec<BackupMetadata>, usize, u64, Option<anyhow::Error>) {
+        let (metadata, count, bytes) =
+            inventory_summary(self.snapshots, self.reserved_slots, self.reserved_bytes);
+        (metadata, count, bytes, self.limit_error)
+    }
 }
 
 pub struct BackupManager {
@@ -783,7 +896,12 @@ impl BackupManager {
                 Ok(())
             },
         )?;
-        self.cleanup_old_backups()?;
+        match self.cleanup_old_backups() {
+            Err(error) if error.is::<MetadataLimit>() => warn_cleanup(&error),
+            result => {
+                result?;
+            }
+        }
         Ok(id)
     }
 
@@ -818,10 +936,7 @@ impl BackupManager {
         )?;
         apply_prepared(paths, rewrites, Some(&id))?;
         if let Err(error) = self.cleanup_old_backups() {
-            eprintln!(
-                "Backup cleanup failed after editing: {}",
-                visible_lines(&format!("{error:#}"))
-            );
+            warn_cleanup(&error);
         }
         Ok(id)
     }
@@ -839,11 +954,27 @@ impl BackupManager {
         for path in sources {
             let original = path.canonicalize()?;
             if seen.insert(original.clone()) {
+                ensure!(
+                    originals.len() < MAX_METADATA_ENTRIES,
+                    "A backup supports at most {MAX_METADATA_ENTRIES} files. Split the batch."
+                );
                 validate_destination(&original, store)?.with_context(|| {
                     format!("Source file disappeared: {}", visible_path(&original))
                 })?;
                 originals.push((original, path));
             }
+        }
+
+        // A ready journal stores each destination once, plus two file states.
+        // Each state contains a fixed-size digest and bounded-width integers.
+        // Reserve 1 KiB per target for both states, keys, and delimiters.
+        let mut ready_budget = LimitedOutput {
+            inner: std::io::sink(),
+            remaining: READY_RESTORE_BYTES - 1024 * (originals.len() as u64 + 1),
+        };
+        for (original, _) in &originals {
+            serde_json::to_writer(&mut ready_budget, original)
+                .context("Destination paths exceed the restore journal budget. Split the batch.")?;
         }
 
         // Generate unique backup ID with millisecond precision for deterministic sorting
@@ -879,8 +1010,21 @@ impl BackupManager {
         let StoreInventory {
             reserved_slots,
             reserved_bytes,
-            ..
+            snapshots,
+            limit_error,
         } = self.inventory()?;
+        if let Some(error) = limit_error {
+            let total_bytes = snapshots.iter().fold(reserved_bytes, |total, (_, bytes)| {
+                total.saturating_add(*bytes)
+            });
+            if total_bytes.saturating_add(bytes) > self.policy.max_bytes()
+                || snapshots.len().saturating_add(reserved_slots) >= self.policy.keep_operations
+            {
+                return Err(error).context(
+                    "The snapshot cannot fit without pruning the incomplete backup inventory",
+                );
+            }
+        }
         ensure!(
             bytes.saturating_add(reserved_bytes) <= self.policy.max_bytes()
                 && reserved_slots < self.policy.keep_operations,
@@ -943,14 +1087,18 @@ impl BackupManager {
         };
         let disk_limit = fs2::available_space(backup_dir)?;
         let mut file = NamedTempFile::new_in(backup_dir)?;
-        serde_json::to_writer_pretty(
-            LimitedOutput {
-                inner: &mut file,
-                remaining: remaining.min(disk_limit),
-            },
-            &metadata,
-        )
-        .context("Failed to serialize metadata")?;
+        let mut output = LimitedOutput {
+            inner: BufWriter::new(&mut file),
+            remaining: remaining.min(disk_limit).min(ARCHIVE_METADATA_BYTES),
+        };
+        serde_json::to_writer_pretty(&mut output, &metadata).with_context(|| {
+            format!(
+                "Failed to serialize metadata for {} within its {ARCHIVE_METADATA_BYTES}-byte limit and available storage budget. Reduce the script size or split the batch.",
+                visible_path(&backup_dir.join("operation.json"))
+            )
+        })?;
+        output.flush().context("Failed to serialize metadata")?;
+        drop(output);
         file.as_file().sync_all()?;
         file.persist_noclobber(backup_dir.join("operation.json"))
             .context("Failed to publish backup metadata")?;
@@ -1031,11 +1179,34 @@ impl BackupManager {
 
     fn recover_restore(&self, legacy_id: Option<&str>) -> Result<Option<String>> {
         let path = self.backups_dir.join(".restore");
+        let ready_path = self.backups_dir.join(".restore-ready");
+        let has_ready = validate_file(&ready_path)?.is_some();
         if validate_file(&path)?.is_none() {
+            ensure!(
+                !has_ready,
+                "Rollback journal has no matching {}. Preserve the journal and recover it manually.",
+                visible_path(&path)
+            );
             return Ok(None);
         }
-        let journal: RestoreJournal = serde_json::from_reader(open_regular_file(&path)?)?;
+        let recover_hint =
+            "Cannot verify interrupted rollback state; current files and snapshot retained";
+        let journal: RestoreJournal =
+            read_json_record(&path, RESTORE_JOURNAL_BYTES, "restore journal")
+                .context(recover_hint)?;
         validate_backup_id(&journal.id)?;
+        let ready: Option<ReadyRestore> = if has_ready {
+            let ready: ReadyRestore =
+                read_json_record(&ready_path, READY_RESTORE_BYTES, "ready restore journal")
+                    .context(recover_hint)?;
+            ensure!(
+                ready.token == journal.token,
+                "Rollback journal token mismatch"
+            );
+            Some(ready)
+        } else {
+            None
+        };
         let consumed = self.backups_dir.join(".restored");
         if consumed.try_exists()? {
             validate_directory(&consumed)?;
@@ -1048,11 +1219,7 @@ impl BackupManager {
         }
 
         let entries = self.restore_entries(&journal.id, legacy_id == Some(journal.id.as_str()))?;
-        let ready = self.backups_dir.join(".restore-ready");
-        if validate_file(&ready)?.is_some() {
-            let ready: ReadyRestore = serde_json::from_reader(open_regular_file(&ready)?).context(
-                "Cannot verify interrupted rollback state; current files and snapshot retained",
-            )?;
+        if let Some(ready) = ready {
             self.apply_restore(&journal, &entries, &ready, true)?;
             Ok(Some(journal.id))
         } else {
@@ -1165,13 +1332,27 @@ impl BackupManager {
         self.validate_restore_entries(&backup_dir, store, metadata)
     }
 
-    fn write_restore_record(&self, name: &str, record: &impl Serialize) -> Result<()> {
+    fn write_restore_record(&self, name: &str, limit: u64, record: &impl Serialize) -> Result<()> {
         let mut temp = tempfile::Builder::new()
             .prefix(RESTORE_JOURNAL_TEMP_PREFIX)
             .tempfile_in(&self.backups_dir)?;
-        serde_json::to_writer(&mut temp, record)?;
+        let path = self.backups_dir.join(name);
+        let mut output = LimitedOutput {
+            inner: BufWriter::new(&mut temp),
+            remaining: limit,
+        };
+        serde_json::to_writer(&mut output, record).with_context(|| {
+            format!(
+                "Cannot write rollback journal {} within its {limit}-byte limit",
+                visible_path(&path)
+            )
+        })?;
+        output
+            .flush()
+            .with_context(|| format!("Cannot flush rollback journal {}", visible_path(&path)))?;
+        drop(output);
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(self.backups_dir.join(name))?;
+        temp.persist_noclobber(path)?;
         sync_directory(&self.backups_dir)
     }
 
@@ -1180,7 +1361,7 @@ impl BackupManager {
             id: id.into(),
             token: Uuid::new_v4(),
         };
-        self.write_restore_record(".restore", &journal)?;
+        self.write_restore_record(".restore", RESTORE_JOURNAL_BYTES, &journal)?;
         let targets = entries
             .iter()
             .enumerate()
@@ -1207,7 +1388,16 @@ impl BackupManager {
             token: journal.token,
             targets,
         };
-        self.write_restore_record(".restore-ready", &ready)?;
+        if let Err(error) = self.write_restore_record(".restore-ready", READY_RESTORE_BYTES, &ready)
+        {
+            // If publication succeeded but sync failed, leave the record and
+            // stages available for the next recovery attempt.
+            if !self.backups_dir.join(".restore-ready").try_exists()? {
+                self.clean_restore_stages(&journal, entries)?;
+                self.clear_restore_journal()?;
+            }
+            return Err(error);
+        }
         self.apply_restore(&journal, entries, &ready, false)
     }
 
@@ -1448,9 +1638,11 @@ impl BackupManager {
     }
 
     fn read_archive_metadata(dir: &Path, id: &str) -> Result<BackupMetadata> {
-        let mut json = String::new();
-        open_regular_file(&dir.join("operation.json"))?.read_to_string(&mut json)?;
-        let metadata = Self::parse_backup_metadata(&json)?;
+        let metadata: BackupMetadata = read_json_record(
+            &dir.join("operation.json"),
+            ARCHIVE_METADATA_BYTES,
+            "backup metadata",
+        )?;
         ensure!(
             metadata.id == id,
             "Backup metadata ID does not match {}",
@@ -1459,20 +1651,44 @@ impl BackupManager {
         Ok(metadata)
     }
 
+    #[allow(dead_code, reason = "used by the CLI")]
+    pub(crate) fn metadata_by_id(&self, id: &str) -> Result<Option<BackupMetadata>> {
+        if validate_backup_id(id).is_err() || !self.verify_store_trust()? {
+            return Ok(None);
+        }
+        let dir = self.backups_dir.join(id);
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        validate_directory(&dir)?;
+        Self::read_archive_metadata(&dir, id).map(Some)
+    }
+
     pub fn get_last_backup_id(&self) -> Result<Option<String>> {
-        let mut backups = self.read_backups(true)?;
+        let (mut backups, _) = self.read_backups(true)?;
         Ok(backups.pop().map(|backup| backup.id))
     }
 
     pub fn list_backups(&self) -> Result<Vec<BackupMetadata>> {
+        let (backups, limit_error) = self.read_backups(false)?;
+        reject_incomplete(limit_error)?;
+        Ok(backups)
+    }
+
+    #[allow(dead_code, reason = "used by the CLI")]
+    pub(crate) fn backup_listing(&self) -> Result<(Vec<BackupMetadata>, Option<anyhow::Error>)> {
         self.read_backups(false)
     }
 
-    fn read_backups(&self, for_rollback: bool) -> Result<Vec<BackupMetadata>> {
+    fn read_backups(
+        &self,
+        for_rollback: bool,
+    ) -> Result<(Vec<BackupMetadata>, Option<anyhow::Error>)> {
         if !self.verify_store_trust()? {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let mut backups = Vec::new();
+        let mut limit_error = None;
 
         for entry in fs::read_dir(&self.backups_dir).with_context(|| {
             format!(
@@ -1504,6 +1720,9 @@ impl BackupManager {
                         "Cannot select the latest backup because {id} is unreadable. Use rollback with an explicit backup ID."
                     ));
                 }
+                Err(error) if error.is::<MetadataLimit>() => {
+                    limit_error.get_or_insert(error);
+                }
                 Err(_) => {}
             }
         }
@@ -1511,7 +1730,7 @@ impl BackupManager {
         // Sort by timestamp to ensure chronological order
         // When timestamps are equal (rare), use ID as tiebreaker for consistency
         backups.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-        Ok(backups)
+        Ok((backups, limit_error))
     }
 
     pub fn prune_policy(&self) -> Result<usize> {
@@ -1540,6 +1759,7 @@ impl BackupManager {
         result
     }
 
+    #[allow(dead_code, reason = "public library entry point")]
     pub fn store_status(
         &self,
     ) -> Result<(
@@ -1548,21 +1768,21 @@ impl BackupManager {
         u64,
         &crate::config::BackupConfig,
     )> {
-        let StoreInventory {
-            snapshots,
-            reserved_slots,
-            reserved_bytes,
-        } = self.inventory()?;
-        let bytes = snapshots
-            .iter()
-            .map(|(_, size)| size)
-            .fold(reserved_bytes, |total, size| total.saturating_add(*size));
-        let count = snapshots.len() + reserved_slots;
-        let metadata = snapshots
-            .into_iter()
-            .map(|(metadata, _)| metadata)
-            .collect();
+        let inventory = self.inventory()?;
+        reject_incomplete(inventory.limit_error)?;
+        let (metadata, count, bytes) = inventory_summary(
+            inventory.snapshots,
+            inventory.reserved_slots,
+            inventory.reserved_bytes,
+        );
         Ok((metadata, count, bytes, &self.policy))
+    }
+
+    #[allow(dead_code, reason = "used by the CLI")]
+    pub(crate) fn status_inventory(
+        &self,
+    ) -> Result<(StoreInventory, &crate::config::BackupConfig)> {
+        Ok((self.inventory()?, &self.policy))
     }
 
     fn inventory(&self) -> Result<StoreInventory> {
@@ -1571,11 +1791,13 @@ impl BackupManager {
                 snapshots: Vec::new(),
                 reserved_slots: 0,
                 reserved_bytes: 0,
+                limit_error: None,
             });
         }
         let mut snapshots = Vec::new();
         let mut unclassified_count = 0;
         let mut unclassified_bytes = 0u64;
+        let mut limit_error = None;
         for entry in fs::read_dir(&self.backups_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1596,7 +1818,12 @@ impl BackupManager {
                 Ok(metadata) if metadata.format_version <= ZSTD_FORMAT => {
                     snapshots.push((metadata, bytes))
                 }
-                _ => {
+                unreadable => {
+                    if let Err(error) = unreadable
+                        && error.is::<MetadataLimit>()
+                    {
+                        limit_error.get_or_insert(error);
+                    }
                     // Preserve unreadable and future archives, but count the
                     // space and slots they still occupy.
                     unclassified_count += 1;
@@ -1610,6 +1837,7 @@ impl BackupManager {
             snapshots,
             reserved_slots: unclassified_count,
             reserved_bytes: unclassified_bytes,
+            limit_error,
         })
     }
 
@@ -1623,7 +1851,9 @@ impl BackupManager {
             snapshots,
             reserved_slots,
             reserved_bytes,
+            limit_error,
         } = self.inventory()?;
+        reject_incomplete(limit_error).context("Cannot prune backups")?;
         let mut retained = Vec::new();
         let mut removed = 0;
         for (backup, bytes) in snapshots {
@@ -1677,6 +1907,11 @@ impl BackupManager {
     /// Parse backup metadata from JSON string
     #[allow(dead_code)] // Part of the public BackupManager API — lets library consumers deserialize stored metadata.
     pub fn parse_backup_metadata(json: &str) -> Result<BackupMetadata> {
+        check_bytes(
+            Path::new("operation.json"),
+            json.len() as u64,
+            ARCHIVE_METADATA_BYTES,
+        )?;
         let metadata: BackupMetadata =
             serde_json::from_str(json).context("Failed to parse backup metadata")?;
         Ok(metadata)
@@ -1919,6 +2154,132 @@ mod tests {
     }
 
     /// Helper function to create a test file with content
+    #[test]
+    fn metadata_collection_limits_are_inclusive() {
+        let metadata =
+            r#"{"id":"test","timestamp":"2020-01-01T00:00:00Z","expression":"","files":["#;
+        let file = r#"{"original_path":"/a","backup_path":"a"}"#;
+        let ready = r#"{"token":"00000000-0000-0000-0000-000000000000","targets":["#;
+        let target =
+            r#"{"destination":"/a","before":null,"after":{"blake3":null,"permissions":0}}"#;
+        for count in [
+            MAX_METADATA_ENTRIES - 1,
+            MAX_METADATA_ENTRIES,
+            MAX_METADATA_ENTRIES + 1,
+        ] {
+            let make_record =
+                |prefix: &str, item: &str| format!("{prefix}{}]}}", vec![item; count].join(","));
+            let results = [
+                serde_json::from_str::<BackupMetadata>(&make_record(metadata, file))
+                    .map(|record| record.files.len()),
+                serde_json::from_str::<ReadyRestore>(&make_record(ready, target))
+                    .map(|record| record.targets.len()),
+            ];
+            for result in results {
+                if count <= MAX_METADATA_ENTRIES {
+                    assert_eq!(result.unwrap(), count);
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .starts_with(ENTRY_LIMIT_MESSAGE)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_records_enforce_byte_limits_and_reject_bad_format() {
+        fn check<T: de::DeserializeOwned>(record: &str, limit: u64) {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("record.json");
+            for size in [limit - 1, limit, limit + 1] {
+                let mut bytes = record.as_bytes().to_vec();
+                bytes.resize(size as usize, b' ');
+                fs::write(&path, bytes).unwrap();
+                let result = read_json_record::<T>(&path, limit, "test record");
+                if size <= limit {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(result.err().unwrap().is::<MetadataLimit>());
+                }
+            }
+            for bad in [b"".as_slice(), b"{", b"{bad}", b"\xff"] {
+                fs::write(&path, bad).unwrap();
+                assert!(
+                    !read_json_record::<T>(&path, limit, "test record")
+                        .err()
+                        .unwrap()
+                        .is::<MetadataLimit>()
+                );
+            }
+        }
+
+        check::<BackupMetadata>(
+            r#"{"id":"test","timestamp":"2020-01-01T00:00:00Z","expression":"","files":[]}"#,
+            ARCHIVE_METADATA_BYTES,
+        );
+        check::<RestoreJournal>(
+            r#"{"id":"test","token":"00000000-0000-0000-0000-000000000000"}"#,
+            RESTORE_JOURNAL_BYTES,
+        );
+        check::<ReadyRestore>(
+            r#"{"token":"00000000-0000-0000-0000-000000000000","targets":[]}"#,
+            READY_RESTORE_BYTES,
+        );
+    }
+
+    #[test]
+    fn journal_writer_and_reader_share_inclusive_byte_budget() {
+        let (manager, _temp) = create_test_manager();
+        for size in [
+            RESTORE_JOURNAL_BYTES - 1,
+            RESTORE_JOURNAL_BYTES,
+            RESTORE_JOURNAL_BYTES + 1,
+        ] {
+            let value = "x".repeat(size as usize - 2);
+            let name = ".restore";
+            let path = manager.backups_dir().join(name);
+            let result = manager.write_restore_record(name, RESTORE_JOURNAL_BYTES, &value);
+            if size <= RESTORE_JOURNAL_BYTES {
+                result.unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().len(), size);
+                assert_eq!(
+                    read_json_record::<String>(&path, RESTORE_JOURNAL_BYTES, "test journal")
+                        .unwrap(),
+                    value
+                );
+                fs::remove_file(path).unwrap();
+            } else {
+                assert!(result.is_err());
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_archive_write_preserves_source_and_never_publishes() {
+        let (mut manager, temp) = create_test_manager();
+        let source = create_test_file(temp.path(), "input", "original");
+        // JSON escaping doubles the expression size on disk.
+        let expression = "\"".repeat(ARCHIVE_METADATA_BYTES as usize / 2);
+        let error = manager
+            .create_backup(&expression, std::slice::from_ref(&source))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("67108864-byte limit"));
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert!(manager.list_backups().unwrap().is_empty());
+        assert!(!fs::read_dir(manager.backups_dir()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".backup-")
+        }));
+    }
+
     fn create_test_file(dir: &Path, name: &str, content: &str) -> PathBuf {
         let file_path = dir.join(name);
         let mut file = File::create(&file_path).unwrap();

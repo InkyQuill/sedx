@@ -212,6 +212,10 @@ On local Unix filesystems that enforce ownership and access permissions, the eff
 
 Version 1 bound gzip archives restore normally. Older gzip and raw legacy archives without a binding use the saved destination and require `--allow-legacy` with the full ID on `backup restore` or `rollback`. If an automatic rollback selects an unbound legacy archive, it stops without selecting an older archive. To resume an interrupted unbound restore, repeat the explicit restore with the full ID and flag. Duplicate legacy records for the same payload and destination restore once. An archive that reuses a legacy payload for different destinations is ambiguous and restore rejects it before writing. If an unreadable operation prevents SedX from choosing the newest backup, use an explicit ID.
 
+[Metadata limits](BATCH_RESOURCES.md#configuration-and-recovery-records) apply to current and older archives. When a manifest exceeds its limit, list, history and status show the available information, report the offending record on stderr and exit nonzero. Status still counts the affected snapshot and its bytes. Pruning and automatic rollback stop. A good snapshot can still be inspected or restored by full ID. If an interrupted restore journal exceeds a limit, store mutations stop and preserve the journal, snapshot and current files.
+
+For an older archive over the limit, preserve the complete snapshot for recovery outside the live store. Use a compatible reader in an isolated environment to recover its contents manually. Keep any associated journal and staged files together, and resolve the interrupted restore before resuming maintenance.
+
 The store lock serializes snapshot publication and edits with restore, removal and pruning. After a successful backed-up edit, maintenance removes expired snapshots first, then the oldest remaining operations until both the byte and count limits fit. The last snapshot can expire. Size means the bytes of the compressed files plus archive metadata. An operation that alone exceeds the budget, or cannot be staged in available space, fails before rewriting the inputs. Existing snapshots are retained on that failure.
 
 | Command | Behavior |
@@ -236,6 +240,8 @@ The global `--backup-dir DIR` overrides `backup.backup_dir` for file edits and b
 The path occupies one line. Paths with control characters, non-UTF-8 bytes, or a leading double quote use double quotes and backslash escapes. For example, a newline in a directory name is printed as `\n` inside the quotes. Unquoted paths are printed verbatim.
 
 On Unix, SedX prefers `/var/log/sedx.log` when the directory is writable and the log can be safely created or appended to, including when `SEDX_HOME` is set. Otherwise it selects `<SEDX_HOME>/.sedx/sedx.log` or `~/.sedx/sedx.log` when `SEDX_HOME` is unset or empty. With debug logging enabled, SedX appends to the selected log or creates it if needed. If opening it fails, SedX warns on stderr and continues without debug logging.
+
+Configuration commands that read or open the configuration report files exceeding 1 MiB and preserve the original bytes. To repair an oversized configuration, save a copy and reduce the working file to the allowed size.
 
 | TOML field | Default | Purpose |
 | --- | --- | --- |
