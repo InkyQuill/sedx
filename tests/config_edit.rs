@@ -212,6 +212,123 @@ printf '[backup]\nkeep_days = 9\n' > "$SEDX_HOME/.sedx/config.toml""#,
     }
 }
 
+const CHANGE_DAYS: &str = r#"printf '[backup]\nkeep_days = 4\n' > "$1""#;
+const CHANGED_DAYS: &[u8] = b"[backup]\nkeep_days = 4\n";
+
+#[test]
+fn replacement_preserves_group_and_rejects_concurrent_group_changes() {
+    let updated = Fixture::new(Some(VALID));
+    let starting_group = fs::metadata(&updated.config).unwrap().gid();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    assert!(groups.status.success(), "{groups:?}");
+    let Some(group) = String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|group| group.parse::<u32>().unwrap())
+        .find(|&group| group != starting_group)
+    else {
+        eprintln!("Skipping alternate-group test: no supplementary group available");
+        return;
+    };
+
+    let chgrp = format!(r#"chgrp {group} "$SEDX_HOME/.sedx/config.toml""#);
+    assert!(
+        std::process::Command::new("chgrp")
+            .arg(group.to_string())
+            .arg(&updated.config)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_success(updated.edit(CHANGE_DAYS));
+    assert_eq!(fs::read(&updated.config).unwrap(), CHANGED_DAYS);
+    assert_eq!(fs::metadata(&updated.config).unwrap().gid(), group);
+    updated.assert_clean();
+
+    let conflict = Fixture::new(Some(VALID));
+    conflict.assert_failed(
+        conflict.edit(&format!("{chgrp}\n{CHANGE_DAYS}")),
+        "Configuration changed during editing",
+    );
+    assert_eq!(fs::read(&conflict.config).unwrap(), VALID);
+    assert_eq!(fs::metadata(&conflict.config).unwrap().gid(), group);
+}
+
+#[test]
+fn concurrent_mode_change_is_preserved() {
+    let fixture = Fixture::new(Some(VALID));
+    fixture.assert_failed(
+        fixture.edit(&format!(
+            r#"chmod 600 "$SEDX_HOME/.sedx/config.toml"
+{CHANGE_DAYS}"#
+        )),
+        "Configuration changed during editing",
+    );
+    assert_eq!(fs::read(&fixture.config).unwrap(), VALID);
+    assert_eq!(fs::metadata(&fixture.config).unwrap().mode() & 0o777, 0o600);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacement_preserves_access_acl_without_inheriting_new_entries() {
+    use std::path::Path;
+    use std::process::Command;
+
+    if ["setfacl", "getfacl"].iter().any(|program| {
+        Command::new(program)
+            .arg("--version")
+            .output()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        eprintln!("Skipping POSIX ACL test: setfacl and getfacl are required");
+        return;
+    }
+
+    let set_acl = |path: &Path, entry: &str| {
+        let output = Command::new("setfacl")
+            .args(["-m", entry])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let read_acl = |path: &Path| {
+        let output = Command::new("getfacl")
+            .arg("-cpn")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for existing_acl in [false, true] {
+        let fixture = Fixture::new(Some(VALID));
+        if existing_acl {
+            set_acl(&fixture.config, "u:65534:r--");
+        }
+        let expected_acl = read_acl(&fixture.config);
+        set_acl(fixture.config.parent().unwrap(), "d:u:65533:r--");
+        assert_success(fixture.edit(CHANGE_DAYS));
+        assert_eq!(fs::read(&fixture.config).unwrap(), CHANGED_DAYS);
+        assert_eq!(read_acl(&fixture.config), expected_acl);
+        fixture.assert_clean();
+    }
+
+    let fixture = Fixture::new(Some(VALID));
+    set_acl(&fixture.config, "u:65534:r--");
+    fixture.assert_failed(
+        fixture.edit(&format!(
+            r#"setfacl -n -m u:65534:--- "$SEDX_HOME/.sedx/config.toml"
+{CHANGE_DAYS}"#
+        )),
+        "Configuration changed during editing",
+    );
+    assert_eq!(fs::read(&fixture.config).unwrap(), VALID);
+    assert_eq!(fs::metadata(&fixture.config).unwrap().mode() & 0o777, 0o640);
+    assert!(read_acl(&fixture.config).contains("user:65534:---"));
+}
+
 #[test]
 fn unreadable_config_is_not_rewritten() {
     // SAFETY: geteuid reads process credentials and takes no arguments.

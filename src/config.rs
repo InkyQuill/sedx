@@ -6,7 +6,7 @@ use crate::path_policy::{self, FileIdentity};
 use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::fs::Permissions;
+use std::fs::{File, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -182,6 +182,10 @@ fn config_directory_at(state_dir: &Path) -> Result<PathBuf> {
 
 fn stage_config(path: &Path, content: &str) -> Result<NamedTempFile> {
     let mut staged = NamedTempFile::new_in(path.parent().context("Config path has no parent")?)?;
+    // Drop inherited entries before setting the final mode, which can unmask them.
+    #[cfg(target_os = "linux")]
+    linux_acl::replace(staged.as_file(), None)
+        .context("Cannot clear inherited configuration ACL")?;
     staged.write_all(content.as_bytes())?;
     Ok(staged)
 }
@@ -205,9 +209,75 @@ struct ConfigSnapshot {
     identity: FileIdentity,
     permissions: Permissions,
     modified: std::time::SystemTime,
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(target_os = "linux")]
+    acl: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+
+    const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+    fn acl_unavailable(error: &io::Error) -> bool {
+        matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP))
+    }
+
+    pub(super) fn read(file: &File) -> io::Result<Option<Vec<u8>>> {
+        let fd = file.as_raw_fd();
+        // SAFETY: the descriptor and name are valid. A null buffer asks for the size.
+        let size = unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), std::ptr::null_mut(), 0) };
+        if size < 0 {
+            let error = io::Error::last_os_error();
+            return if acl_unavailable(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+
+        let mut acl = vec![0_u8; size as usize];
+        // SAFETY: the buffer is writable for its full length and the descriptor is live.
+        let read =
+            unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), acl.as_mut_ptr().cast(), acl.len()) };
+        if read < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        acl.truncate(read as usize);
+        Ok(Some(acl))
+    }
+
+    pub(super) fn replace(file: &File, acl: Option<&[u8]>) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        if let Some(acl) = acl {
+            // SAFETY: the descriptor, name and input buffer are valid for the call.
+            if unsafe {
+                libc::fsetxattr(fd, ACCESS_ACL.as_ptr(), acl.as_ptr().cast(), acl.len(), 0)
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        // SAFETY: the descriptor and attribute name are valid.
+        } else if unsafe { libc::fremovexattr(fd, ACCESS_ACL.as_ptr()) } < 0 {
+            let error = io::Error::last_os_error();
+            if !acl_unavailable(&error) {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read_snapshot(path: &Path) -> Result<Option<ConfigSnapshot>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let Some(_) = path_policy::validate_file(path)? else {
         return Ok(None);
     };
@@ -223,7 +293,50 @@ fn read_snapshot(path: &Path) -> Result<Option<ConfigSnapshot>> {
         identity: FileIdentity::of(&file)?,
         permissions: metadata.permissions(),
         modified: metadata.modified()?,
+        #[cfg(unix)]
+        group: metadata.gid(),
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+        #[cfg(target_os = "linux")]
+        acl: linux_acl::read(&file)
+            .with_context(|| format!("Cannot read configuration ACL at {}", visible_path(path)))?,
     }))
+}
+
+impl ConfigSnapshot {
+    fn apply_access(&self, file: &File) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+
+            if file.metadata()?.gid() != self.group {
+                // SAFETY: the descriptor is live. The uid sentinel keeps the owner.
+                let result =
+                    unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, self.group) };
+                if result < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("Cannot preserve configuration group");
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        // Install named entries before exposing the original mode's group class.
+        linux_acl::replace(file, self.acl.as_deref())
+            .context("Cannot preserve configuration ACL")?;
+        file.set_permissions(self.permissions.clone())
+            .context("Cannot preserve configuration mode")?;
+        ensure!(
+            file.metadata()?.permissions() == self.permissions,
+            "Cannot preserve configuration mode"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            linux_acl::read(file).context("Cannot verify staged configuration ACL")? == self.acl,
+            "Cannot preserve configuration ACL"
+        );
+        Ok(())
+    }
 }
 
 fn parse_config(path: &Path, text: &str) -> Result<Config> {
@@ -255,9 +368,7 @@ fn save_config_text(path: &Path, original: Option<&ConfigSnapshot>, text: &str) 
 
     let staged = stage_config(path, text)?;
     if let Some(snapshot) = original {
-        staged
-            .as_file()
-            .set_permissions(snapshot.permissions.clone())?;
+        snapshot.apply_access(staged.as_file())?;
     }
     staged.as_file().sync_all()?;
     // Check again after staging to detect edits from programs outside SedX.
