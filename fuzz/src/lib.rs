@@ -93,7 +93,7 @@ fn execution_allowed(commands: &[Command]) -> bool {
             }
             match command {
                 Command::Group { commands, .. } => visit(commands, count, substitutions, hold),
-                Command::Substitution { .. } => {
+                Command::Substitution { flags, .. } if flags.write_filename.is_none() => {
                     *substitutions += 1;
                     true
                 }
@@ -271,10 +271,23 @@ mod tests {
             let commands = Parser::new(RegexFlavor::BRE).parse(script).unwrap();
             assert!(!execution_allowed(&commands));
         }
-        for script in ["e true", "s/a/b/e", "s/a/b/w missing"] {
+        for script in ["e true", "s/a/b/e"] {
             assert!(check_execution(format!("B{script}\0a\n").as_bytes()).is_none());
         }
-        assert_eq!(fs::read(existing).unwrap(), b"sentinel");
-        assert!(!missing.exists());
+        for path in [&existing, &missing] {
+            let substitution = format!("s/a/b/w {}", path.display());
+            for script in [format!("1{{{{{substitution}\n}}}}"), substitution] {
+                assert!(
+                    script.len() <= 128,
+                    "script exceeds harness limit: {script:?}"
+                );
+                let commands = Parser::new(RegexFlavor::BRE).parse(&script).unwrap();
+                assert!(!execution_allowed(&commands), "allowed {script:?}");
+                assert!(check_execution(format!("B{script}\0a\n").as_bytes()).is_none());
+                assert_eq!(fs::read(&existing).unwrap(), b"sentinel");
+                assert!(!missing.try_exists().unwrap());
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
+        }
     }
 }
