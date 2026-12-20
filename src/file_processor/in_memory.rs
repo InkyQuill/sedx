@@ -359,6 +359,7 @@ fn diff_around_pattern_edits(
 }
 
 pub struct FileProcessor {
+    input_display_name: Option<String>,
     input_binding: Option<path_policy::OperandBinding>,
     commands: Vec<Command>,
     printed_lines: Vec<String>,
@@ -765,6 +766,7 @@ impl FileProcessor {
     ) -> Self {
         store_literals(&mut commands, regex_flavor);
         Self {
+            input_display_name: None,
             input_binding: None,
             commands,
             printed_lines: Vec::new(),
@@ -834,6 +836,11 @@ impl FileProcessor {
             diff,
             listing_wraps: self.listing_wraps.clone(),
         })
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn set_input_display_name(&mut self, name: &str) {
+        self.input_display_name = Some(name.to_owned());
     }
 
     #[allow(dead_code, reason = "used by CLI file previews")]
@@ -1101,13 +1108,18 @@ impl FileProcessor {
         }
         let mut states = vec![RangeState::default(); entries.len()];
         let filename = input.map(|(path, _)| path.to_string_lossy());
+        let display_name = self
+            .input_display_name
+            .as_deref()
+            .or(filename.as_deref())
+            .unwrap_or("(stdin)");
         let mut state = CycleState::new(
             self.hold_space.clone(),
             Vec::new(),
             if self.sub_engine.byte_mode() {
-                sed_regex::store(filename.as_deref().unwrap_or("(stdin)").as_bytes())
+                sed_regex::store(display_name.as_bytes())
             } else {
-                filename.as_deref().unwrap_or("(stdin)").to_owned()
+                display_name.to_owned()
             },
         );
         state.line_iter = lines;

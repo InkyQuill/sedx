@@ -1154,7 +1154,7 @@ fn explicit_prints_are_reported_in_order_and_only_selected_text_is_written() {
         .write_stdin("aa\n")
         .assert()
         .success()
-        .stdout("Xa\nXa\n1\n(stdin)\n");
+        .stdout("Xa\nXa\n1\n-\n");
     for mode in ["--streaming", "--no-streaming"] {
         for quiet in [false, true] {
             for script in ["s/a/X/p;P;=;F", "{s/a/X/p;P;=;F}"] {
@@ -1164,8 +1164,9 @@ fn explicit_prints_are_reported_in_order_and_only_selected_text_is_written() {
                     cmd.arg("-n");
                 }
                 let result = cmd
+                    .current_dir(home.path())
                     .args([mode, "--json", "--force", "--no-backup", script])
-                    .arg(&file)
+                    .arg("./input")
                     .assert()
                     .success();
                 let json: serde_json::Value =
@@ -1173,7 +1174,7 @@ fn explicit_prints_are_reported_in_order_and_only_selected_text_is_written() {
                 let report = &json["files"][0];
                 assert_eq!(
                     report["printed_lines"],
-                    serde_json::json!(["Xa", "Xa", "1", report["path"]]),
+                    serde_json::json!(["Xa", "Xa", "1", "./input"]),
                     "{mode} {script}"
                 );
                 let expected = if quiet { "Xa\nXa\n" } else { "Xa\n" };

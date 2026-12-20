@@ -5721,3 +5721,203 @@ fn inline_comments_preserve_hashes_in_filenames() {
         }
     }
 }
+
+#[test]
+fn cli_filename_print_matches_gnu_sed_on_stdin() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    // GNU sed prints the stdin operand "-" and terminates each F record.
+    for (input, quiet, script, expected) in [
+        ("a\n", false, "F", "-\na\n"),
+        ("a", false, "F", "-\na"),
+        ("a\nb\n", true, "F", "-\n-\n"),
+        ("a\nb", true, "2{F;=;p}", "-\n2\nb"),
+        ("", true, "F", ""),
+    ] {
+        let mut args = Vec::new();
+        args.extend(quiet.then_some("-n"));
+        args.extend(["-e", script]);
+        for dialect in ["-B", "-E"] {
+            if let Some(gnu) = gnu_text_output(dir, "C", dialect, &args, input.as_bytes(), None) {
+                assert_eq!(gnu.status.code(), Some(0), "{args:?}");
+                assert!(gnu.stderr.is_empty(), "{gnu:?}");
+                assert_eq!(gnu.stdout, expected.as_bytes(), "{args:?}");
+            }
+            let mut sedx_args = vec![dialect];
+            sedx_args.extend(&args);
+            let output = contract_command_with_input(dir, &sedx_args, input.as_bytes());
+            assert_eq!(output.stdout, expected.as_bytes(), "{sedx_args:?}");
+        }
+    }
+}
+
+#[test]
+fn cli_filename_print_keeps_operand_spelling_and_canonical_metadata() {
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    fs::create_dir(dir.join("sub")).unwrap();
+    let file = dir.join("f é.txt");
+    let absolute = file.to_str().unwrap();
+    let canonical = file
+        .parent()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join("f é.txt");
+
+    for dialect in ["-B", "-E"] {
+        for operand in [
+            "f é.txt",
+            "./f é.txt",
+            "sub/../f é.txt",
+            ".//f é.txt",
+            absolute,
+        ] {
+            for (script, input, edited, explicit, fallback, quiet) in [
+                ("F", "a\nb\n", "a\nb\n", 2, false, false),
+                ("F", "a", "a", 1, false, true),
+                ("F", "", "", 0, false, true),
+                ("2F", "a\nb", "a\nb", 1, false, true),
+                ("b end\n:end\nF", "a\n", "a\n", 1, true, true),
+                ("F;q", "a\n", "a\n", 1, false, false),
+                ("s/a/z/;F;q", "a\n", "z\n", 1, false, false),
+            ] {
+                let printed = vec![operand; explicit];
+                fs::write(&file, input).unwrap();
+                // Quiet GNU stdout isolates the explicit prints from the file payload.
+                if let Some(gnu) =
+                    gnu_text_output(dir, "C", dialect, &["-n", "-e", script], b"", Some(operand))
+                {
+                    assert_eq!(gnu.status.code(), Some(0), "{script:?} {operand:?}");
+                    assert!(gnu.stderr.is_empty(), "{gnu:?}");
+                    assert_eq!(
+                        gnu.stdout,
+                        format!("{operand}\n").repeat(explicit).into_bytes()
+                    );
+                }
+                for mode in ["--streaming", "--no-streaming"] {
+                    for preview in [true, false] {
+                        fs::write(&file, input).unwrap();
+                        let mut args = vec![dialect, mode, "--json"];
+                        if preview {
+                            args.push("--dry-run");
+                        } else {
+                            args.extend(["--force", "--no-backup"]);
+                        }
+                        args.extend(quiet.then_some("-n"));
+                        args.extend(["-e", script, operand]);
+                        let output: Value =
+                            serde_json::from_slice(&contract_command(dir, &args).stdout).unwrap();
+                        assert_eq!(
+                            output["files"][0]["printed_lines"],
+                            json!(printed),
+                            "{args:?}"
+                        );
+                        assert_eq!(output["files"][0]["path"], canonical.to_str().unwrap());
+                        assert_eq!(
+                            output["files"][0]["is_streaming"],
+                            mode == "--streaming" && !fallback
+                        );
+                        assert_eq!(
+                            fs::read(&file).unwrap(),
+                            if preview { input } else { edited }.as_bytes()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_filename_print_uses_first_operand_for_each_canonical_input() {
+    for dialect in ["-B", "-E"] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for (operands, names, targets) in [
+                (["./f", "g", "f", "./g", "./f"], ["./f", "g"], ["f", "g"]),
+                (["./g", "f", "g", "./f", "f"], ["./g", "f"], ["g", "f"]),
+            ] {
+                let scratch = tempdir().unwrap();
+                let dir = scratch.path();
+                for target in targets {
+                    fs::write(dir.join(target), "a\n").unwrap();
+                }
+                if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                    let program = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+                    let mut gnu = Command::new(program);
+                    gnu.args((dialect == "-E").then_some("-E"))
+                        .args(["--sandbox", "-n", "-e", "F"])
+                        .args(operands);
+                    let gnu = run(&mut gnu, dir, "C", b"").unwrap();
+                    assert_eq!(gnu.status.code(), Some(0));
+                    assert!(gnu.stderr.is_empty(), "{gnu:?}");
+                    assert_eq!(
+                        gnu.stdout,
+                        format!("{}\n", operands.join("\n")).into_bytes()
+                    );
+                }
+
+                let backups = dir.join("state/.sedx/backups");
+                let mut args = vec![dialect, mode, "--jobs", "2"];
+                args.extend(["-n", "-e", "F"]);
+                args.extend(operands);
+                let text = contract_command_with_input(dir, &args, b"");
+                let expected = targets
+                    .iter()
+                    .zip(names)
+                    .map(|(target, name)| {
+                        format!(
+                            "{}\n{name}\n",
+                            dir.join(target).canonicalize().unwrap().display()
+                        )
+                    })
+                    .collect::<String>();
+                assert_eq!(
+                    text.stdout,
+                    format!("{expected}\nNo changes to apply.\n").into_bytes()
+                );
+                assert!(!backups.exists());
+
+                for preview in [true, false] {
+                    let mut args = vec![dialect, mode, "--json", "--jobs", "2", "-e", "s/a/aa/;F"];
+                    args.extend(preview.then_some("--dry-run"));
+                    args.extend(operands);
+                    let output: Value =
+                        serde_json::from_slice(&contract_command(dir, &args).stdout).unwrap();
+                    let reports = output["files"].as_array().unwrap();
+                    assert_eq!(reports.len(), 2);
+                    for ((report, target), name) in reports.iter().zip(targets).zip(names) {
+                        let path = dir.join(target);
+                        assert_eq!(
+                            report["path"],
+                            path.canonicalize().unwrap().to_str().unwrap()
+                        );
+                        assert_eq!(report["printed_lines"], json!([name]));
+                        assert_eq!(
+                            fs::read(&path).unwrap(),
+                            if preview { b"a\n".as_slice() } else { b"aa\n" }
+                        );
+                    }
+                    if preview {
+                        assert!(!backups.exists());
+                    }
+                }
+                let operations = fs::read_dir(backups)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .filter(|entry| entry.path().is_dir())
+                    .collect::<Vec<_>>();
+                assert_eq!(operations.len(), 1);
+                let metadata: Value = serde_json::from_slice(
+                    &fs::read(operations[0].path().join("operation.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(metadata["files"].as_array().unwrap().len(), 2);
+                contract_command(dir, &["rollback", metadata["id"].as_str().unwrap()]);
+                for target in targets {
+                    assert_eq!(fs::read(dir.join(target)).unwrap(), b"a\n");
+                }
+            }
+        }
+    }
+}

@@ -210,6 +210,7 @@ fn execute_stdin(
     let mut outputs = WriteOutputs::default();
     outputs.set_script_parents(parents);
     processor.set_write_outputs(outputs);
+    processor.set_input_display_name("-");
     processor.set_no_default_output(quiet);
     processor.set_dry_run(dry_run);
 
@@ -282,11 +283,12 @@ fn execute_command(
     let mut seen = HashSet::new();
     let mut file_paths = Vec::new();
     let mut identities = HashSet::new();
-    let mut bindings = Vec::new();
+    let mut input_details = Vec::new();
     let mut sizes = Vec::new();
     let mut input_error = None;
-    let mut operands = files.iter().map(PathBuf::from);
-    for operand in operands.by_ref() {
+    let mut operands = files.iter();
+    for display_name in operands.by_ref() {
+        let operand = PathBuf::from(display_name);
         let (path, binding, metadata) =
             match path_policy::resolve_operand(&operand, jobs.is_some() && !has_quit) {
                 Ok(Some((path, binding, metadata))) => (path, Some(binding), Some(metadata)),
@@ -300,7 +302,9 @@ fn execute_command(
             };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
-            retained_paths = retained_paths.saturating_add(2048 + 16 * path.as_os_str().len());
+            retained_paths = retained_paths
+                .saturating_add(2048 + 16 * path.as_os_str().len())
+                .saturating_add(display_name.len());
             if retained_paths > 64 * 1024 * 1024 {
                 return report_processing_error(
                     &path,
@@ -315,7 +319,10 @@ fn execute_command(
                 independent = identities.insert(binding.file);
                 sizes.push(metadata.len());
             }
-            bindings.push(binding);
+            input_details.push(InputDetails {
+                binding,
+                display_name,
+            });
             file_paths.push(path);
         }
     }
@@ -328,10 +335,10 @@ fn execute_command(
 
     drop(seen);
     drop(identities);
-    let bindings: HashMap<_, _> = file_paths
+    let inputs: HashMap<_, _> = file_paths
         .iter()
         .map(PathBuf::as_path)
-        .zip(bindings)
+        .zip(input_details)
         .collect();
     let mut files_to_apply = Vec::new();
     let mut prepared_rewrites = HashMap::new();
@@ -371,7 +378,7 @@ fn execute_command(
         let later_operands = input_error
             .iter()
             .map(|(path, _)| path.clone())
-            .chain(operands);
+            .chain(operands.map(PathBuf::from));
         match WriteOutputs::for_files(&commands, &file_paths, later_operands, has_quit) {
             Ok(outputs) => outputs,
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
@@ -398,7 +405,7 @@ fn execute_command(
         preview_selection,
         scratch: &scratch,
         temp_dir: &temp_dir,
-        bindings: &bindings,
+        inputs: &inputs,
     };
     let mut append_report = |index: usize,
                              preview: Result<FilePreview>,
@@ -483,7 +490,7 @@ fn execute_command(
                 }
                 let path = file_paths[index].as_path();
                 let estimate =
-                    growth.working_set(path, bindings[path], sizes[index], max_mem_bytes);
+                    growth.working_set(path, inputs[path].binding, sizes[index], max_mem_bytes);
                 last_estimate = Some((index, estimate));
                 estimate
             },
@@ -503,7 +510,8 @@ fn execute_command(
         }
     } else {
         for (index, file_path) in file_paths.iter().enumerate() {
-            let metadata = match bindings[file_path.as_path()]
+            let metadata = match inputs[file_path.as_path()]
+                .binding
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
                 .and_then(|_| fs::metadata(file_path))
             {
@@ -709,6 +717,11 @@ fn execute_command(
 
 type FilePreview = (FileDiff, bool, Option<JsonChanges>, Option<PreparedRewrite>);
 
+struct InputDetails<'a> {
+    binding: Option<path_policy::OperandBinding>,
+    display_name: &'a str,
+}
+
 struct Preparation<'a> {
     commands: &'a [Command],
     regex_flavor: RegexFlavor,
@@ -723,7 +736,7 @@ struct Preparation<'a> {
     preview_selection: bool,
     scratch: &'a ScratchBudget,
     temp_dir: &'a Path,
-    bindings: &'a HashMap<&'a Path, Option<path_policy::OperandBinding>>,
+    inputs: &'a HashMap<&'a Path, InputDetails<'a>>,
 }
 
 impl Preparation<'_> {
@@ -751,7 +764,10 @@ impl Preparation<'_> {
             temp_dir,
             ..
         } = *self;
-        let binding = self.bindings[file_path];
+        let InputDetails {
+            binding,
+            display_name,
+        } = self.inputs[file_path];
         if !report_changes {
             (|| {
                 if !json && has_quit && output_spool.is_none() {
@@ -769,6 +785,7 @@ impl Preparation<'_> {
                     )
                     .with_scratch_budget(scratch.clone())
                     .with_previous_regex(previous_regex.clone())
+                    .with_input_display_name(display_name)
                     .with_no_default_output(quiet)
                     .with_print_line_to_stdout(false)
                     .with_escape_preview_prints(preview_header)
@@ -783,6 +800,7 @@ impl Preparation<'_> {
                         commands.to_vec(),
                         regex_flavor,
                     );
+                    fp.set_input_display_name(display_name);
                     fp.set_input_binding(binding);
                     fp.set_previous_regex(previous_regex.clone());
                     fp.set_write_outputs(write_outputs.clone());
@@ -806,6 +824,7 @@ impl Preparation<'_> {
                     .with_escape_preview_prints(preview_header)
                     .with_no_default_output(quiet)
                     .with_write_outputs(write_outputs.clone())
+                    .with_input_display_name(display_name)
                     .with_input_binding(binding)
                     .with_dry_run(dry_run);
             if can_rewrite {
@@ -858,6 +877,7 @@ impl Preparation<'_> {
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.to_vec(), regex_flavor);
+            fp.set_input_display_name(display_name);
             fp.set_input_binding(binding);
             fp.set_previous_regex(previous_regex.clone());
             fp.set_write_outputs(write_outputs.clone());
