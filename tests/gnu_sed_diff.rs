@@ -5854,3 +5854,134 @@ fn inline_comments_preserve_hashes_in_filenames() {
         }
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn read_filenames_preserve_literal_suffixes_and_script_boundaries() {
+    // All expected bytes are from GNU sed 4.10 under LC_ALL=C.
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    let input = "a\nb\nc\n";
+    let side_files = [
+        ("side", "plain\n"),
+        ("side ", "space\n"),
+        ("side;p", "semi\n"),
+        ("side\t", "tab\n"),
+        ("side\r", "cr\n"),
+        ("\u{b}side", "vertical\n"),
+        ("with space;#}", "one\ntwo\n"),
+        ("side\\", "backslash\n"),
+        ("side;w existing", "safe\n"),
+        ("side;W absent", "safe\n"),
+        ("existing", "untouched\n"),
+    ];
+    for (name, bytes) in side_files {
+        fs::write(dir.join(name), bytes).unwrap();
+    }
+    fs::write(dir.join("last.sed"), "}\n3d").unwrap();
+
+    for command in ['r', 'R'] {
+        for (address, operand, expected) in [
+            ("1", "side", "a\nplain\nb\nc\n"),
+            ("1", "side;p", "a\nsemi\nb\nc\n"),
+            ("1", "side ", "a\nspace\nb\nc\n"),
+            ("1", "side\t", "a\ntab\nb\nc\n"),
+            ("1", "side\r", "a\ncr\nb\nc\n"),
+            ("1", "\u{b}side", "a\nvertical\nb\nc\n"),
+            ("/b/", "side;w existing", "a\nb\nsafe\nc\n"),
+            ("1,2!", "side;W absent", "a\nb\nc\nsafe\n"),
+            ("", "missing", input),
+        ] {
+            let script = format!("{address}{command} \t {operand}");
+            check_read_filename(dir, &["-e", &script], input, expected);
+        }
+        let script = format!("{{{{2,3{command} with space;#}}\n}}}}");
+        let expected = if command == 'r' {
+            "a\nb\none\ntwo\nc\none\ntwo\n"
+        } else {
+            "a\nb\none\nc\ntwo\n"
+        };
+        check_read_filename(dir, &["-e", &script], input, expected);
+
+        let script = format!("{{1{command} side\\");
+        fs::write(dir.join("first.sed"), &script).unwrap();
+        for args in [
+            ["-e", script.as_str(), "-e", "}\n3d"],
+            ["-e", script.as_str(), "-f", "last.sed"],
+            ["-f", "first.sed", "-e", "}\n3d"],
+            ["-f", "first.sed", "-f", "last.sed"],
+        ] {
+            check_read_filename(dir, &args, input, "a\nbackslash\nb\n");
+        }
+        let script = format!("{script}\n}}\n3d");
+        check_read_filename(dir, &["-e", &script], input, "a\nbackslash\nb\n");
+
+        let expected = if command == 'r' {
+            "a\none\ntwo\nb\none\ntwo\nc\none\ntwo\n"
+        } else {
+            "a\none\nb\ntwo\nc\n"
+        };
+        let script = format!("{command} with space;#}}");
+        check_read_filename(dir, &["-e", &script], input, expected);
+    }
+    for (name, bytes) in side_files {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), bytes.as_bytes());
+    }
+    assert!(!dir.join("absent").exists());
+}
+
+#[cfg(unix)]
+fn check_read_filename(dir: &Path, sources: &[&str], input: &str, expected: &str) {
+    let path = dir.join("input");
+    for dialect in [None, Some("-B"), Some("-E")] {
+        let args: Vec<_> = dialect.into_iter().chain(sources.iter().copied()).collect();
+        let gnu_dialect = dialect.unwrap_or("-B");
+        if dialect.is_some() {
+            check_gnu_side_effect_script(
+                dir,
+                gnu_dialect,
+                sources,
+                input.as_bytes(),
+                expected.as_bytes(),
+            );
+            fs::write(&path, input).unwrap();
+            let gnu_args = [&["-i"][..], sources, &["input"]].concat();
+            check_gnu_side_effect_script(dir, gnu_dialect, &gnu_args, b"", b"");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                expected.as_bytes(),
+                "{gnu_args:?}"
+            );
+        }
+        assert_eq!(
+            contract_command_with_input(dir, &args, input.as_bytes()).stdout,
+            expected.as_bytes(),
+            "{args:?}",
+        );
+        for mode in ["--streaming", "--no-streaming"] {
+            fs::write(&path, input).unwrap();
+            let file_args = [
+                &args[..],
+                &[mode, "--force", "--no-backup", "--json", "input"],
+            ]
+            .concat();
+            let preview = contract_command(dir, &[&["--dry-run"][..], &file_args].concat());
+            assert_eq!(fs::read(&path).unwrap(), input.as_bytes(), "{file_args:?}");
+            let apply = contract_command(dir, &file_args);
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                expected.as_bytes(),
+                "{file_args:?}"
+            );
+            let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+            let apply: Value = serde_json::from_slice(&apply.stdout).unwrap();
+            assert_eq!(preview["files"], apply["files"], "{file_args:?}");
+            assert_eq!(apply["files"][0]["is_streaming"], false, "{file_args:?}");
+            assert_eq!(
+                apply["files"][0]["printed_lines"],
+                json!([]),
+                "{file_args:?}"
+            );
+        }
+    }
+}
