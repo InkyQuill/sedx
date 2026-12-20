@@ -418,11 +418,8 @@ impl ScriptParents {
         for command in commands {
             match command {
                 Command::Group { commands, .. } => self.capture(commands)?,
-                Command::ReadLine { filename, .. } => {
-                    read_line_source_or_absent(self.capture_file(filename, true))?;
-                }
-                Command::ReadFile { filename, .. } => {
-                    self.capture_file(filename, true)?;
+                Command::ReadLine { filename, .. } | Command::ReadFile { filename, .. } => {
+                    read_source_or_absent(self.capture_file(filename, true))?;
                 }
                 command if let Some(filename) = command.output_filename() => {
                     self.capture_file(filename, false).with_context(|| {
@@ -485,7 +482,7 @@ impl ScriptParents {
             optional_file_in(&directory, Path::new(filename), Access::Read)
         };
         if line_source {
-            read_line_source_or_absent(read())
+            read_source_or_absent(read())
         } else {
             read()
         }
@@ -697,8 +694,8 @@ fn open_in(directory: &File, path: &Path, access: Access) -> Result<File> {
     Ok(file)
 }
 
-fn read_line_source_or_absent<T>(result: Result<Option<T>>) -> Result<Option<T>> {
-    // GNU sed prepares R in script order and leaves an inaccessible source empty.
+fn read_source_or_absent<T>(result: Result<Option<T>>) -> Result<Option<T>> {
+    // GNU sed leaves inaccessible auxiliary read sources empty.
     // Path-policy violations still fail validation.
     match result {
         Err(error)

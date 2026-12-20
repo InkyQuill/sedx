@@ -314,10 +314,10 @@ pub(super) fn display_changes(changes: &mut [LineChange]) {
 }
 
 pub fn can_rewrite_files(commands: &[Command], quiet: bool) -> bool {
-    commands_can_modify_files(commands) || quiet && contains_explicit_print(commands)
+    commands_can_modify_files(commands, true) || quiet && contains_explicit_print(commands)
 }
 
-fn commands_can_modify_files(commands: &[Command]) -> bool {
+fn commands_can_modify_files(commands: &[Command], include_auxiliary_reads: bool) -> bool {
     for cmd in commands {
         match cmd {
             Command::Print { .. }
@@ -331,10 +331,13 @@ fn commands_can_modify_files(commands: &[Command]) -> bool {
             | Command::List { .. }
             | Command::PrintLineNumber { .. }
             | Command::PrintFilename { .. } => continue,
+            Command::ReadFile { .. } | Command::ReadLine { .. } if !include_auxiliary_reads => {
+                continue;
+            }
             Command::Group {
                 commands: inner, ..
             } => {
-                if commands_can_modify_files(inner) {
+                if commands_can_modify_files(inner, include_auxiliary_reads) {
                     return true;
                 }
             }
@@ -578,11 +581,18 @@ pub(super) struct FileEffects {
 
 impl FileEffects {
     pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
+        if !quiet || self.edited || self.selected || contains_quit(commands) {
+            return false;
+        }
         // A list display cannot suppress a rewrite to an empty selection.
-        quiet
-            && !(self.edited || self.selected)
-            && (self.metadata || self.listed && !can_rewrite_files(commands, quiet))
-            && !contains_quit(commands)
+        if self.metadata || self.listed && !can_rewrite_files(commands, quiet) {
+            return true;
+        }
+        // An auxiliary read that emits no bytes leaves a quiet input intact
+        // when there is no other command that can select or edit file content.
+        commands_can_modify_files(commands, true)
+            && !commands_can_modify_files(commands, false)
+            && !contains_explicit_print(commands)
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
