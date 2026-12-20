@@ -2749,12 +2749,17 @@ fn unreadable_r_source_preserves_edits_and_prior_output() {
     let side = dir.join("side");
     fs::write(&side, b"A\n").unwrap();
     fs::set_permissions(&side, fs::Permissions::from_mode(0o000)).unwrap();
-    if File::open(&side).is_ok() {
-        return; // A privileged runner can read a mode-000 file.
+    match File::open(&side) {
+        Ok(_) => {
+            eprintln!("Skipping: this runner can read mode-000 files");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
     }
 
     let input = b"1\n2\n3\n";
     let expected = b"X\n2\n3\n";
+    let expected_stdout = b"X\nX\n2\n3\n";
     let output_path = dir.join("out");
     let input_path = dir.join("input");
     let changes = json!([{
@@ -2762,15 +2767,22 @@ fn unreadable_r_source_preserves_edits_and_prior_output() {
     }]);
     for dialect in ["-B", "-E"] {
         for read in [
-            &["-e", "4R side"][..],
+            &["-e", "r side"][..],
+            &["-e", "1r side"],
+            &["-e", "0r side"],
+            &["-e", "4r side"],
+            &["-e", "4,5r side"],
+            &["-e", "4{r side\n}"],
+            &["-e", "b end", "-e", "r side", "-e", ":end"],
+            &["-e", "4R side"],
             &["-e", "4,5R side"],
             &["-e", "4{R side\n}"],
             &["-e", "b end", "-e", "R side", "-e", ":end"],
             &["-e", "1R side"],
         ] {
-            let script = [&["-e", "s/1/X/", "-e", "1w out"][..], read].concat();
+            let script = [&["-e", "s/1/X/", "-e", "1w out", "-e", "1p"][..], read].concat();
             fs::write(&output_path, b"old\n").unwrap();
-            check_gnu_side_effect_script(dir, dialect, &script, input, expected);
+            check_gnu_side_effect_script(dir, dialect, &script, input, expected_stdout);
             if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
                 assert_eq!(fs::read(&output_path).unwrap(), b"X\n");
             }
@@ -2778,7 +2790,7 @@ fn unreadable_r_source_preserves_edits_and_prior_output() {
             let args = [&[dialect][..], &script].concat();
             fs::write(&output_path, b"old\n").unwrap();
             let result = contract_command_with_input(dir, &args, input);
-            assert_eq!(result.stdout, expected, "{args:?}");
+            assert_eq!(result.stdout, expected_stdout, "{args:?}");
             assert_eq!(fs::read(&output_path).unwrap(), b"X\n", "{args:?}");
 
             for mode in ["--streaming", "--no-streaming"] {
@@ -2792,6 +2804,7 @@ fn unreadable_r_source_preserves_edits_and_prior_output() {
                     let result = contract_command(dir, &args);
                     let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
                     assert_eq!(doc["files"][0]["changes"], changes, "{args:?}");
+                    assert_eq!(doc["files"][0]["printed_lines"], json!(["X"]), "{args:?}");
                     assert_eq!(doc["files"][0]["is_streaming"], false, "{args:?}");
                     assert_eq!(
                         fs::read(&input_path).unwrap(),

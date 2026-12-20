@@ -1668,7 +1668,17 @@ impl FileProcessor {
 
     fn read_side_file(&self, filename: &str) -> Result<Option<String>> {
         let path = Path::new(filename);
-        let original = self.write_outputs.script_parents().read(filename, false)?;
+        let original = match self.write_outputs.script_parents().read(filename, false) {
+            // A staged write must not make an unreadable destination readable to r.
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                return Ok(None);
+            }
+            result => result?,
+        };
         let Some(file) = self.write_outputs.staged_reader(path)?.or(original) else {
             return Ok(None);
         };
