@@ -21,7 +21,7 @@ mod transliteration;
 use anyhow::{Context, Result, ensure};
 use backup_manager::{BackupManager, BackupMetadata};
 use batch_resources::{ScratchBudget, ScratchSpool};
-use cli::{Args, BackupAction, BatchScriptReadError, RegexFlavor, parse_args};
+use cli::{Args, BackupAction, FileJsonScriptReadError, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, JsonChanges};
@@ -56,10 +56,12 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode> {
     let args = match parse_args() {
         Ok(args) => args,
-        Err(error) if error.is::<BatchScriptReadError>() => {
-            return report_startup_error(error, "", true, true);
+        Err(error) => {
+            if let Some(context) = error.downcast_ref::<FileJsonScriptReadError>() {
+                return report_file_error(&error, &context.expression, true);
+            }
+            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     match args {
         Args::Execute {
@@ -92,12 +94,10 @@ fn run() -> Result<ExitCode> {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        return report_startup_error(
-                            error,
-                            &expression,
-                            json,
-                            jobs.is_some() && !files.is_empty(),
-                        );
+                        if !files.is_empty() {
+                            return report_startup_error(error, &expression, json, jobs.is_some());
+                        }
+                        return Err(error);
                     }
                 }
                 emit_compatibility_warnings(&expression, regex_flavor, config);
@@ -250,8 +250,7 @@ fn execute_command(
         Ok(parents) => parents,
         Err(error) => {
             if !dry_run && jobs.is_none() && error.is::<path_policy::ScriptOutputContext>() {
-                eprintln!("{}", visible_lines(&format!("{error:#}")));
-                return report_empty_failure(expression, json);
+                return report_file_error(&error, expression, json);
             }
             return report_startup_error(error, expression, json, jobs.is_some());
         }
@@ -863,7 +862,11 @@ fn report_apply_error(
     new_batch: bool,
     preview_shown: bool,
 ) -> Result<ExitCode> {
-    report_startup_error(error, expression, json, new_batch && !preview_shown)
+    if new_batch && !preview_shown {
+        report_file_error(&error, expression, json)
+    } else {
+        Err(error)
+    }
 }
 
 fn report_startup_error(
@@ -872,12 +875,16 @@ fn report_startup_error(
     json: bool,
     batch: bool,
 ) -> Result<ExitCode> {
-    if batch {
-        eprintln!("{}", visible_lines(&format!("{error:#}")));
-        report_empty_failure(expression, json)
+    if json || batch {
+        report_file_error(&error, expression, json)
     } else {
         Err(error)
     }
+}
+
+fn report_file_error(error: &anyhow::Error, expression: &str, json: bool) -> Result<ExitCode> {
+    eprintln!("{}", visible_lines(&format!("{error:#}")));
+    report_empty_failure(expression, json)
 }
 
 fn report_processing_error(

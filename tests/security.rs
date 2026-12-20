@@ -344,15 +344,23 @@ fn rejects_links_before_edits_backups_or_script_output() {
     for (name, dest) in links {
         symlink(dest, root.join(name)).unwrap();
     }
-    let reject = |args: &[&str]| {
-        sedx_isolated(&root)
+    let reject = |args: &[&str], startup_expression: Option<&str>| {
+        let result = sedx_isolated(&root)
             .current_dir(&root)
             .args(args)
             .write_stdin("safe\n")
             .assert()
             .failure()
-            .stderr(predicate::str::contains("symlink"))
-            .stdout("");
+            .stderr(predicate::str::contains("symlink"));
+        if let Some(expression) = startup_expression {
+            let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(
+                report,
+                serde_json::json!({"expression": expression, "files": []})
+            );
+        } else {
+            result.stdout("");
+        }
         assert_eq!(fs::read(&target).unwrap(), b"secret\n");
         assert_eq!(fs::read(&input).unwrap(), b"safe\n");
         for (name, dest) in links {
@@ -364,27 +372,33 @@ fn rejects_links_before_edits_backups_or_script_output() {
     };
     for path in ["link", "dir/file", "dir/../input", "dangling", "dir/new"] {
         for mode in ["--streaming", "--no-streaming"] {
-            reject(&[mode, "s/.*/changed/", "input", path]);
-            reject(&[mode, "--no-backup", "--force", "s/.*/changed/", path]);
-            reject(&[mode, "--dry-run", "--json", "s/.*/changed/", path]);
+            reject(&[mode, "s/.*/changed/", "input", path], None);
+            reject(
+                &[mode, "--no-backup", "--force", "s/.*/changed/", path],
+                None,
+            );
+            reject(&[mode, "--dry-run", "--json", "s/.*/changed/", path], None);
         }
         for command in ["r", "R", "w", "W"] {
             let expr = format!("{{ {{ {command} {path}\n}} }}");
-            reject(&[&expr, "input"]);
-            reject(&["--dry-run", "--json", &expr, "input"]);
-            reject(&[&format!("{command} {path}")]);
+            reject(&[&expr, "input"], None);
+            reject(&["--dry-run", "--json", &expr, "input"], Some(&expr));
+            reject(&[&format!("{command} {path}")], None);
         }
     }
-    reject(&["w early\n99{ { r link\n} }"]);
+    reject(&["w early\n99{ { r link\n} }"], None);
     symlink("real/file", root.join("side;p ")).unwrap();
     symlink("real", root.join("dir;#")).unwrap();
     for command in ['r', 'R'] {
         for name in ["side;p ", "dir;#/file"] {
             let expression = format!("{command} {name}");
-            reject(&[&expression]);
+            reject(&[&expression], None);
             for mode in ["--streaming", "--no-streaming"] {
-                reject(&[mode, &expression, "input"]);
-                reject(&[mode, "--dry-run", "--json", &expression, "input"]);
+                reject(&[mode, &expression, "input"], None);
+                reject(
+                    &[mode, "--dry-run", "--json", &expression, "input"],
+                    Some(&expression),
+                );
             }
         }
     }

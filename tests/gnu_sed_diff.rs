@@ -35,6 +35,17 @@ impl Mode {
     }
 }
 
+fn assert_startup_stdout(output: &Output, mode: Mode, expression: &str) {
+    if mode.flag().is_some() {
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!("Expected startup JSON for {expression:?}: {error}: {output:?}")
+        });
+        assert_eq!(report, json!({"expression": expression, "files": []}));
+    } else {
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 enum Dialect {
     #[serde(rename = "BRE")]
@@ -2946,7 +2957,7 @@ fn comments_after_group_closes_match_gnu_sed() {
                             assert_eq!(output.stdout, expected.as_bytes(), "{context}");
                         }
                     } else {
-                        assert!(output.stdout.is_empty(), "{context}: {output:?}");
+                        assert_startup_stdout(&output, mode, script);
                         assert!(
                             String::from_utf8_lossy(&output.stderr)
                                 .contains("unexpected trailing content after group command"),
@@ -3103,7 +3114,7 @@ fn incomplete_delimited_fields_stop_at_script_source_boundary() {
                         let output = run(&mut command, dir, "C", input).unwrap();
                         let context = (first, second, sources, dialect, mode, preview);
                         assert_eq!(output.status.code(), Some(1), "{context:?}: {output:?}");
-                        assert!(output.stdout.is_empty(), "{context:?}: {output:?}");
+                        assert_startup_stdout(&output, mode, &format!("{first}\n{second}"));
                         assert_eq!(fs::read(&path).unwrap(), input, "{context:?}");
                     }
                 }
@@ -3186,7 +3197,9 @@ fn command_arguments_stop_at_script_source_boundary() {
                             "{context:?}: {output:?}"
                         );
                         assert_eq!(output.stderr.is_empty(), expected.is_some(), "{context:?}");
-                        if mode.flag().is_none() || expected.is_none() {
+                        if expected.is_none() {
+                            assert_startup_stdout(&output, mode, &format!("{first}\n{second}"));
+                        } else if mode.flag().is_none() {
                             assert_eq!(output.stdout, expected_bytes, "{context:?}");
                         } else {
                             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -3288,7 +3301,8 @@ fn text_commands_distinguish_script_file_eof_from_physical_lf() {
                             let output = run(&mut cmd, dir, "C", input).unwrap();
                             let context = (&incomplete, sources, dialect, mode, preview);
                             assert_eq!(output.status.code(), Some(1), "{context:?}: {output:?}");
-                            assert!(output.stdout.is_empty(), "{context:?}: {output:?}");
+                            let next = if sources[2] == "-f" { "2d\n" } else { "2d" };
+                            assert_startup_stdout(&output, mode, &format!("{incomplete}\n{next}"));
                             assert!(
                                 String::from_utf8_lossy(&output.stderr)
                                     .contains(&format!("missing text for '{command}' command")),
@@ -3460,7 +3474,7 @@ fn inline_change_matches_gnu_in_every_script_source() {
                     );
                     assert_eq!(output.stderr.is_empty(), expected.is_some(), "{context:?}");
                     if expected.is_none() {
-                        assert!(output.stdout.is_empty(), "{context:?}");
+                        assert_startup_stdout(&output, mode, script);
                         assert!(
                             String::from_utf8_lossy(&output.stderr)
                                 .contains("missing text for 'c' command"),
@@ -3614,7 +3628,9 @@ fn script_file_text_stops_before_the_next_command() {
                     }
                     (None, Some(expected)) => assert_eq!(output.stdout, expected.as_bytes()),
                     (_, None) => {
-                        assert!(output.stdout.is_empty());
+                        let expression = next
+                            .map_or_else(|| script.to_owned(), |next| format!("{script}\n{next}"));
+                        assert_startup_stdout(&output, mode, &expression);
                         assert!(!output.stderr.is_empty());
                         assert_eq!(fs::read(&file).unwrap(), input);
                         if let Some(flag) = mode.flag() {
@@ -3633,7 +3649,7 @@ fn script_file_text_stops_before_the_next_command() {
                             )
                             .unwrap();
                             assert_eq!(preview.status.code(), Some(1), "{preview:?}");
-                            assert!(preview.stdout.is_empty());
+                            assert_startup_stdout(&preview, mode, &expression);
                             assert_eq!(fs::read(&file).unwrap(), input);
                             let backups = run(
                                 common::sedx_isolated(&home).args(["backup", "list"]),
@@ -4273,6 +4289,7 @@ fn rejects_recursive_control_escape_before_emitting_command_text() {
                         if let Some(output) =
                             gnu_text_output(dir, "C", dialect, &source, input, gnu_file)
                         {
+                            assert!(output.stdout.is_empty(), "{source:?}: {output:?}");
                             assert_control_escape_error(&output, &source);
                         }
 
@@ -4294,6 +4311,7 @@ fn rejects_recursive_control_escape_before_emitting_command_text() {
                                 input,
                             )
                             .unwrap();
+                            assert_startup_stdout(&output, mode, &script);
                             assert_control_escape_error(&output, &args);
                             assert_eq!(fs::read(&path).unwrap(), input, "{args:?}");
                         }
@@ -4306,7 +4324,6 @@ fn rejects_recursive_control_escape_before_emitting_command_text() {
 
 fn assert_control_escape_error(output: &Output, args: &[&str]) {
     assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-    assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains(r"recursive escaping after \c not allowed"),
@@ -4801,7 +4818,13 @@ fn substitution_distinguishes_bare_cr_from_crlf() {
                 let label = format!("{dialect:?} {mode:?} {args:?}");
                 assert_eq!(output.status.code(), Some(code), "{label}: {output:?}");
                 if expected.is_none() {
-                    assert!(output.stdout.is_empty(), "{label}");
+                    let (sources, _) = args.as_chunks::<2>();
+                    let expression = sources
+                        .iter()
+                        .map(|&[flag, source]| if flag == "-f" { "s/1/X/\r" } else { source })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_startup_stdout(&output, mode, &expression);
                     assert!(
                         String::from_utf8_lossy(&output.stderr)
                             .contains(r"unknown substitution flag '\r'"),

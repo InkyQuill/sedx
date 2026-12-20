@@ -7,6 +7,180 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 #[test]
+fn file_json_preserves_script_context_on_startup_failure() {
+    const READ_MISSING: &str = "Failed to read script file: missing.sed";
+    const PARSE: &str = "Failed to parse expression";
+    const WRITE: &str = "w side";
+    const MULTILINE: &str = "# é \" \\\n# second line\n";
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["s/a/"], "s/a/", PARSE),
+        (&["-e", "s/a/"], "s/a/", PARSE),
+        (&["-e", WRITE, "-f", "invalid.sed"], "w side\ns/a/", PARSE),
+        (&["-f", "missing.sed"], "", READ_MISSING),
+        (&["-f", "missing.sed", "-e", WRITE], "", READ_MISSING),
+        (
+            &["-e", "s/a/b/", "-f", "missing.sed"],
+            "s/a/b/",
+            READ_MISSING,
+        ),
+        (
+            &["-f", "write.sed", "-f", "missing.sed"],
+            "w side\n",
+            READ_MISSING,
+        ),
+        (
+            &[
+                "-e",
+                WRITE,
+                "-f",
+                "multiline.sed",
+                "-e",
+                "",
+                "-f",
+                "write.sed",
+                "-f",
+                "missing.sed",
+                "-e",
+                "p",
+                "-f",
+                "later.sed",
+            ],
+            concat!("w side\n", "# é \" \\\n# second line\n", "\n\nw side\n"),
+            READ_MISSING,
+        ),
+        (
+            &["-e", WRITE, "-f", "bytes.sed"],
+            WRITE,
+            "Failed to read script file: bytes.sed",
+        ),
+    ];
+    let modes: &[(&[&str], &[&str])] = &[
+        (&[], &["f"]),
+        (&["--streaming"], &["f", "g"]),
+        (&["--no-streaming"], &["f"]),
+        (&["--streaming", "--dry-run"], &["f"]),
+        (&["--no-streaming", "--dry-run"], &["f", "g"]),
+        (&["--streaming", "--interactive"], &["f", "g"]),
+        (&["--no-streaming", "--interactive"], &["f"]),
+    ];
+
+    for (script, expression, diagnostic) in cases {
+        for jobs in [&[][..], &["--jobs", "1"], &["--jobs", "2"]] {
+            for (flags, inputs) in modes {
+                let root = TempDir::new().unwrap();
+                let dir = root.path();
+                for name in *inputs {
+                    write_file(dir, name, "a\n");
+                }
+                write_file(dir, "side", "preserve\n");
+                write_file(dir, "invalid.sed", "s/a/");
+                write_file(dir, "write.sed", "w side\n");
+                write_file(dir, "multiline.sed", MULTILINE);
+                std::fs::write(dir.join("bytes.sed"), b"\xff").unwrap();
+                let home = dir.join("home");
+                let result = sedx_isolated(&home)
+                    .current_dir(dir)
+                    .env("LC_ALL", "C")
+                    .args(["-B", "--json"])
+                    .args(jobs)
+                    .args(*flags)
+                    .args(*script)
+                    .args(*inputs)
+                    .write_stdin("y\n")
+                    .timeout(std::time::Duration::from_secs(5))
+                    .assert()
+                    .code(1)
+                    .stderr(predicate::str::contains(*diagnostic))
+                    .stderr(predicate::str::contains("[y/N]").not());
+                let stdout = &result.get_output().stdout;
+                let report: serde_json::Value =
+                    serde_json::from_slice(stdout).unwrap_or_else(|error| {
+                        panic!("{script:?} {jobs:?} {flags:?}: {error}: {stdout:?}")
+                    });
+                assert_eq!(
+                    report,
+                    serde_json::json!({"expression": expression, "files": []})
+                );
+                for name in *inputs {
+                    assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"a\n");
+                }
+                assert_eq!(std::fs::read(dir.join("side")).unwrap(), b"preserve\n");
+                assert_eq!(std::fs::read_dir(dir).unwrap().count(), inputs.len() + 5);
+                assert!(!home.exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn file_json_reports_configuration_and_script_validation_failures() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let input = write_file(dir, "f", "a\n");
+    let config_dir = dir.join(".sedx");
+    std::fs::create_dir(&config_dir).unwrap();
+    let config = write_file(&config_dir, "config.toml", "[");
+    let result = sedx_isolated(dir)
+        .args(["--json", "s/a/b/"])
+        .arg(&input)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("config.toml"));
+    let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"expression": "s/a/b/", "files": []})
+    );
+    assert_eq!(std::fs::read(&config).unwrap(), b"[");
+    std::fs::remove_file(config).unwrap();
+
+    write_file(dir, "parent", "not a directory");
+    let result = sedx_isolated(dir)
+        .current_dir(dir)
+        .args(["--json", "--dry-run", "w parent/side", "f"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("parent"));
+    let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        report,
+        serde_json::json!({"expression": "w parent/side", "files": []})
+    );
+    assert_eq!(std::fs::read(input).unwrap(), b"a\n");
+    assert_eq!(std::fs::read_dir(config_dir).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read(dir.join("parent")).unwrap(),
+        b"not a directory"
+    );
+}
+
+#[test]
+fn startup_failures_keep_text_only_for_stdin_and_without_json() {
+    let root = TempDir::new().unwrap();
+    write_file(root.path(), "f", "a\n");
+    for (options, files) in [(&["--json"][..], &[][..]), (&[], &["f"][..])] {
+        for (script, diagnostic) in [
+            (&["s/a/"][..], "Failed to parse expression"),
+            (
+                &["-e", "p", "-f", "missing.sed"][..],
+                "Failed to read script file",
+            ),
+        ] {
+            sedx_isolated(root.path())
+                .current_dir(root.path())
+                .args(options)
+                .args(script)
+                .args(files)
+                .write_stdin("a\n")
+                .assert()
+                .code(1)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains(diagnostic));
+        }
+    }
+}
+
+#[test]
 fn unparseable_expression_exits_nonzero_with_hint() {
     sedx()
         .arg("s/unclosed") // missing trailing delimiter

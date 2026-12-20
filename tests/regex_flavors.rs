@@ -780,7 +780,7 @@ fn sed_unclosed_class_with_literal_opening_bracket_is_rejected() {
 
                 for mode in ["--no-streaming", "--streaming"] {
                     let file = common::write_file(dir.path(), "input.txt", input);
-                    common::sedx_isolated(&home)
+                    let result = common::sedx_isolated(&home)
                         .env("LC_ALL", "C")
                         .args([
                             dialect,
@@ -794,8 +794,13 @@ fn sed_unclosed_class_with_literal_opening_bracket_is_rejected() {
                         .arg(&file)
                         .assert()
                         .code(1)
-                        .stdout("")
                         .stderr(predicate::str::contains("missing closing delimiter"));
+                    let report: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    assert_eq!(
+                        report,
+                        serde_json::json!({"expression": script, "files": []})
+                    );
                     assert_eq!(
                         std::fs::read(file).unwrap(),
                         input.as_bytes(),

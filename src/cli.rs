@@ -410,11 +410,14 @@ enum ScriptSource {
 }
 
 #[derive(Debug)]
-pub(crate) struct BatchScriptReadError;
+pub(crate) struct FileJsonScriptReadError {
+    #[allow(dead_code, reason = "read by the CLI binary")]
+    pub(crate) expression: String,
+}
 
-impl std::fmt::Display for BatchScriptReadError {
+impl std::fmt::Display for FileJsonScriptReadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Cannot load batch script")
+        formatter.write_str("Cannot load complete script")
     }
 }
 
@@ -496,37 +499,36 @@ pub fn parse_args() -> Result<Args> {
                 (expression, cli.files)
             } else {
                 let mut expression = String::new();
+                // With -e or -f, the first positional argument is the first input file.
+                let file_json = cli.json && cli.expression.is_some();
                 for (index, (_, source)) in sources.into_iter().enumerate() {
-                    if index != 0 {
-                        script_boundaries.push(expression.len());
-                        expression.push('\n');
-                    }
-                    match source {
-                        ScriptSource::Expression(fragment) => expression.push_str(&fragment),
+                    let (fragment, from_file) = match source {
+                        ScriptSource::Expression(fragment) => (fragment, false),
                         ScriptSource::File(path) => {
                             let fragment = std::fs::read_to_string(&path).with_context(|| {
                                 format!("Failed to read script file: {}", visible(&path))
                             });
-                            let fragment = match fragment {
-                                Ok(fragment) => fragment,
-                                Err(error)
-                                    if cli.json
-                                        && cli.jobs.is_some()
-                                        && cli.expression.is_some() =>
-                                {
-                                    return Err(error.context(BatchScriptReadError));
+                            match fragment {
+                                Ok(fragment) => (fragment, true),
+                                Err(error) if file_json => {
+                                    return Err(
+                                        error.context(FileJsonScriptReadError { expression })
+                                    );
                                 }
                                 Err(error) => return Err(error),
-                            };
-                            let start = expression.len();
-                            expression.push_str(&fragment);
-                            if start != expression.len() {
-                                script_file_ranges.push(start..expression.len());
                             }
                         }
+                    };
+                    if index != 0 {
+                        script_boundaries.push(expression.len());
+                        expression.push('\n');
+                    }
+                    let start = expression.len();
+                    expression.push_str(&fragment);
+                    if from_file && !fragment.is_empty() {
+                        script_file_ranges.push(start..expression.len());
                     }
                 }
-                // With -e or -f, the first positional argument is the first input file.
                 (
                     expression,
                     cli.expression.into_iter().chain(cli.files).collect(),
