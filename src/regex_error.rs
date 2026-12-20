@@ -494,25 +494,18 @@ fn extract_escape_at(pattern: &str, pos: usize) -> String {
 /// Locate an invalid quantifier after the regex engine has rejected the pattern.
 fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
     let mut chars = pattern.chars().enumerate().peekable();
-    let mut class_depth = 0;
     let mut needs_operand = true;
     let mut verbose = false;
     let mut group_modes = Vec::new();
 
-    // Each character is consumed at most once, including digits and whitespace
-    // inside counted repeats. A malformed repeat ends the scan at its opener.
+    // Counted repeats consume their digits and whitespace once. A malformed
+    // repeat ends the scan at its opener.
     loop {
         skip_regex_whitespace(&mut chars, verbose, false);
         let (position, ch) = chars.next()?;
         match ch {
             '\\' => {
                 match chars.next()?.1 {
-                    'p' | 'P' | 'x' | 'u' | 'U' => {
-                        skip_regex_whitespace(&mut chars, verbose, false);
-                        if chars.next_if(|&(_, ch)| ch == '{').is_some() {
-                            skip_braced_escape(&mut chars, verbose)?;
-                        }
-                    }
                     'b' => {
                         // Only an adjacent brace can start a special word boundary.
                         // Its first significant character distinguishes it from a repeat.
@@ -520,26 +513,15 @@ fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
                             skip_regex_whitespace(&mut chars, verbose, false);
                             if matches!(chars.peek(), Some((_, 'a'..='z' | 'A'..='Z' | '-'))) {
                                 skip_braced_escape(&mut chars, verbose)?;
-                            } else if class_depth == 0
-                                && !consume_counted_repeat(&mut chars, verbose)
-                            {
+                            } else if !consume_counted_repeat(&mut chars, verbose) {
                                 return Some(brace);
                             }
                         }
                     }
-                    _ => {}
+                    escape => skip_regex_escape(&mut chars, escape, verbose)?,
                 }
             }
-            '[' => {
-                class_depth += 1;
-                // A leading ']' is a class member, including after negation.
-                skip_regex_whitespace(&mut chars, verbose, false);
-                chars.next_if(|&(_, ch)| ch == '^');
-                skip_regex_whitespace(&mut chars, verbose, false);
-                chars.next_if(|&(_, ch)| ch == ']');
-            }
-            ']' if class_depth > 0 => class_depth -= 1,
-            _ if class_depth > 0 => continue,
+            '[' => skip_regex_class(&mut chars, verbose)?,
             '(' => {
                 let outer_mode = verbose;
                 skip_regex_whitespace(&mut chars, verbose, false);
@@ -582,6 +564,99 @@ fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
         }
         needs_operand = false;
     }
+}
+
+fn skip_regex_class(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)> + Clone>,
+    verbose: bool,
+) -> Option<()> {
+    let mut depth = 1;
+    skip_class_opening(chars, verbose);
+    while depth > 0 {
+        skip_regex_whitespace(chars, verbose, false);
+        match chars.next()?.1 {
+            '[' => {
+                depth += 1;
+                skip_class_opening(chars, verbose);
+            }
+            ']' => depth -= 1,
+            op @ ('&' | '-' | '~') if chars.next_if(|&(_, ch)| ch == op).is_some() => {}
+            member => {
+                skip_class_member(chars, member, verbose)?;
+                skip_regex_whitespace(chars, verbose, false);
+                if matches!(chars.peek(), Some((_, '-'))) {
+                    let mut endpoint = chars.clone();
+                    endpoint.next();
+                    skip_regex_whitespace(&mut endpoint, verbose, false);
+                    // A single range separator makes '[' a literal endpoint.
+                    // A trailing '-' or a set difference leaves the next token
+                    // for the class loop.
+                    if let Some((_, member)) = endpoint.next()
+                        && !matches!(member, ']' | '-')
+                    {
+                        *chars = endpoint;
+                        skip_class_member(chars, member, verbose)?;
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn skip_class_opening(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    verbose: bool,
+) {
+    skip_regex_whitespace(chars, verbose, false);
+    chars.next_if(|&(_, ch)| ch == '^');
+    skip_regex_whitespace(chars, verbose, false);
+    if chars.next_if(|&(_, ch)| ch == '-').is_some() {
+        skip_regex_whitespace(chars, verbose, false);
+        while chars.next_if(|&(_, ch)| ch == '-').is_some() {
+            skip_regex_whitespace(chars, verbose, false);
+        }
+    } else {
+        chars.next_if(|&(_, ch)| ch == ']');
+    }
+}
+
+fn skip_class_member(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    member: char,
+    verbose: bool,
+) -> Option<()> {
+    if member == '\\' {
+        let escape = chars.next()?.1;
+        skip_regex_escape(chars, escape, verbose)?;
+    }
+    Some(())
+}
+
+fn skip_regex_escape(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    escape: char,
+    verbose: bool,
+) -> Option<()> {
+    let hex_digits = match escape {
+        'p' | 'P' => 0,
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => return Some(()),
+    };
+    skip_regex_whitespace(chars, verbose, false);
+    if chars.next_if(|&(_, ch)| ch == '{').is_some() {
+        return skip_braced_escape(chars, verbose);
+    }
+    for _ in 0..hex_digits {
+        chars.next_if(|&(_, ch)| ch.is_ascii_hexdigit())?;
+        skip_regex_whitespace(chars, verbose, false);
+    }
+    if hex_digits == 0 {
+        chars.next()?;
+    }
+    Some(())
 }
 
 fn skip_braced_escape(
@@ -818,6 +893,48 @@ mod tests {
             r"(?x)\b{ 2}猫",
             r"\b{start}\p{Greek}\x{AF}猫",
             r"(?x)(?-x:\p{Greek}\x{AF} #)猫",
+        ] {
+            assert!(regex::Regex::new(prefix).is_ok(), "{prefix:?}");
+            for suffix in ["{}", "{2,", "{5,2}"] {
+                let pattern = format!("{prefix}{suffix}");
+                let error = regex::Regex::new(&pattern).unwrap_err();
+                let enhanced =
+                    EnhancedRegexError::from_regex_error(&error, &pattern, RegexFlavor::PCRE);
+                assert!(
+                    matches!(enhanced.error_type, RegexErrorType::InvalidQuantifier {
+                        position: Some(actual), ..
+                    } if actual == prefix.chars().count()),
+                    "{pattern:?}: {:?}",
+                    enhanced.error_type,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counted_repeat_errors_follow_class_ranges_and_nested_classes() {
+        for prefix in [
+            "[A-[]",
+            "[A-[]猫",
+            "[A-[]a{2}😀",
+            "猫[A-[]",
+            "[[A-[]]猫",
+            "[[A-[]x]",
+            "(?x)[A - []猫",
+            "(?x:[A - [])猫",
+            "(?x)[A- # ignored [ ]\n[]猫",
+            r"[\x41-[]",
+            r"[\u{41}-[]",
+            r"(?x)[\x 4 1 - []",
+            "[[a-z]&&[^aeiou]]",
+            "[a--[b]]",
+            "[[:alpha:]]",
+            "[[:alpha:][A-[]]",
+            r"[A-\[]",
+            r"[A\-\[]",
+            "[--]",
+            "[]A-[]",
+            "[0-9A-[]",
         ] {
             assert!(regex::Regex::new(prefix).is_ok(), "{prefix:?}");
             for suffix in ["{}", "{2,", "{5,2}"] {
