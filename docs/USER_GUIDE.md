@@ -108,4 +108,49 @@ File edits stream compatible scripts even on small inputs with the default setti
 - If a backup is absent, confirm that you applied a change and are using the same `SEDX_HOME`. Check whether the edit wrote backups to a custom directory.
 - If a command does not behave as expected, compare a small fixture with the examples and capture the command, output, and `sedx --version` for a bug report.
 
+### Temporary files after an interrupted edit
+
+SedX normally removes its working files on success, cancellation, or error.
+On Unix, SedX unlinks streaming edit logs and report spools before filling
+them. On Windows, it opens these spools with delete-on-close. The operating
+system frees their space when the last handle closes, even if the process
+was killed. On Unix an interruption at creation can leave an empty
+`.sedx-spool-*` entry.
+
+Prepared copies and files staged for replacement need names. SedX keeps
+them in per-run `.sedx-rewrite-*` directories beside edited files. A batch
+can share a directory across several inputs. These directories are created
+with owner-only permissions on Unix and inherit the parent's access rules
+on Windows. An interrupted run can leave a complete original and a partial
+or complete rewrite there. Treat both as sensitive. A later run uses fresh
+working files and leaves existing entries alone.
+
+To reclaim space from a confirmed abandoned rewrite:
+
+1. Establish which exact directory and files the interrupted invocation
+   created. Use records from that run, such as a filesystem trace, or an
+   inventory taken while observing a single invocation in a private working
+   directory. Record the paths and filesystem identities (device and inode
+   on Unix, volume and file ID on Windows) of the directory and its files.
+   Names, timestamps, and a PID alone are insufficient.
+2. Confirm that the recorded invocation and its workers have exited. Work
+   only in a directory you control, with other writers excluded from the
+   paths being checked and removed. Compare the current directory and each
+   entry with the recorded identities without following symlinks or
+   reparse points. Stop if anything is missing, replaced, linked, or
+   unrecognized, or if you cannot verify ownership.
+3. Remove only those individually verified regular files by exact path,
+   then remove the empty working directory. If anything fails, report the
+   exact remaining path and error. Leave any unverified entries in place.
+   With insufficient space and no record of the interrupted run, free
+   known files elsewhere or move the next edit to a filesystem with room.
+
+Older versions could leave `.tmp*` entries. Staged script outputs and older
+streaming edits can leave standalone `.sedx-scratch-*` files. Apply the same
+provenance checks to individual entries. Avoid wildcard
+cleanup. Keep the backup store, its archives and metadata, and restore
+journals and their staging files available for normal recovery. If the
+interruption happened during apply, inspect the edited files and use the
+backup if needed.
+
 See [examples](EXAMPLES.md) for more workflows and [the specification](SPECIFICATION.md#cli) for available flags.

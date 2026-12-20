@@ -1,7 +1,7 @@
 use super::common::{
     PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
 };
-use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile};
+use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile, ScratchSpool};
 use crate::cli::RegexFlavor;
 use crate::command::Command;
 use crate::file_processor::common::{
@@ -318,7 +318,7 @@ fn added_line(line_number: usize, content: String) -> LineChange {
 }
 
 fn record_selected_pattern(
-    spool: &mut Option<BufWriter<ScratchFile>>,
+    spool: &mut Option<BufWriter<ScratchSpool>>,
     writer: &mut OutputWriter<impl Write>,
     input: std::ops::Range<usize>,
     output_start: Option<usize>,
@@ -371,8 +371,8 @@ pub struct StreamProcessor {
     effects: FileEffects,
     preview_selection: bool,
     scratch: ScratchBudget,
-    pattern_edits: Option<BufWriter<ScratchFile>>,
-    change_records: Option<BufWriter<ScratchFile>>,
+    pattern_edits: Option<BufWriter<ScratchSpool>>,
+    change_records: Option<BufWriter<ScratchSpool>>,
     raw_append_written: bool,
 }
 
@@ -610,7 +610,7 @@ impl StreamProcessor {
         let mut reader = BufReader::new(input);
         let writer = BufWriter::new(&mut *rewritten);
         let spool = || {
-            ScratchFile::new_bound(
+            ScratchSpool::spool(
                 rewrite_parent(path),
                 &self.scratch,
                 Some(input_binding.parent),
@@ -699,10 +699,10 @@ impl StreamProcessor {
         let (input_file, input_binding) =
             path_policy::open_input_snapshot(file_path, self.input_binding)?;
         let input_identity = input_binding.file;
-        let parent_dir = file_path.parent().unwrap_or(Path::new("."));
+        let parent_dir = rewrite_parent(file_path);
         if let Some(on_change) = on_change {
             let mut scratch =
-                ScratchFile::new_bound(parent_dir, &self.scratch, Some(input_binding.parent))?;
+                ScratchFile::new_private(parent_dir, &self.scratch, input_binding.parent)?;
             return self.compare_file_rewrite(
                 file_path,
                 input_file,
@@ -712,9 +712,10 @@ impl StreamProcessor {
             );
         }
         let (temp_file, stage) =
-            path_policy::ScratchPath::create(parent_dir, Some(input_binding.parent)).with_context(
-                || format!("Failed to create temp file in {}", visible_path(parent_dir)),
-            )?;
+            path_policy::ScratchPath::create_private(parent_dir, input_binding.parent)
+                .with_context(|| {
+                    format!("Failed to create temp file in {}", visible_path(parent_dir))
+                })?;
         let mut reader = BufReader::new(input_file);
         let writer = BufWriter::new(&temp_file);
         let source_name = file_path.to_string_lossy();

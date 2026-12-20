@@ -306,9 +306,11 @@ impl Drop for Reservation {
     }
 }
 
-pub(crate) struct ScratchFile {
+pub(crate) type ScratchSpool = ScratchFile<()>;
+
+pub(crate) struct ScratchFile<P = path_policy::ScratchPath> {
     file: File,
-    path: path_policy::ScratchPath,
+    path: P,
     reservation: Reservation,
     block: u64,
     length: u64,
@@ -316,28 +318,53 @@ pub(crate) struct ScratchFile {
 
 impl ScratchFile {
     pub(crate) fn new(parent: &Path, budget: &ScratchBudget) -> Result<Self> {
-        Self::new_bound(parent, budget, None)
+        Self::reserve_then_create(parent, budget, || {
+            path_policy::ScratchPath::create(parent, None)
+        })
     }
 
-    pub(crate) fn new_bound(
+    pub(crate) fn new_private(
+        parent: &Path,
+        budget: &ScratchBudget,
+        expected: FileIdentity,
+    ) -> Result<Self> {
+        Self::reserve_then_create(parent, budget, || {
+            path_policy::ScratchPath::create_private(parent, expected)
+        })
+    }
+
+    pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
+        let hash = hash_file(&mut self.file)?;
+        Ok(ClosedScratch {
+            path: self.path,
+            hash,
+            _reservation: self.reservation,
+            length: self.length,
+        })
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<File> {
+        self.path.reopen(true).map_err(io::Error::other)
+    }
+}
+
+impl ScratchSpool {
+    pub(crate) fn spool(
         parent: &Path,
         budget: &ScratchBudget,
         expected: Option<FileIdentity>,
     ) -> Result<Self> {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
         Self::reserve_then_create(parent, budget, || {
-            path_policy::ScratchPath::create(parent, expected)
+            Ok((path_policy::create_scratch_spool(parent, expected)?, ()))
         })
     }
+}
 
+impl<P> ScratchFile<P> {
     fn reserve_then_create(
         parent: &Path,
         budget: &ScratchBudget,
-        create: impl FnOnce() -> Result<(File, path_policy::ScratchPath)>,
+        create: impl FnOnce() -> Result<(File, P)>,
     ) -> Result<Self> {
         let key = volume_key(parent)?;
         Self::create_reserved(budget, key, parent, create)
@@ -347,7 +374,7 @@ impl ScratchFile {
         budget: &ScratchBudget,
         key: PathBuf,
         parent: &Path,
-        create: impl FnOnce() -> Result<(File, path_policy::ScratchPath)>,
+        create: impl FnOnce() -> Result<(File, P)>,
     ) -> Result<Self> {
         let reservation = budget.reserve_file(key, parent)?;
         let block = reservation.block;
@@ -388,35 +415,21 @@ impl ScratchFile {
         self.length = length;
         Ok(())
     }
-
-    pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
-        let hash = hash_file(&mut self.file)?;
-        Ok(ClosedScratch {
-            path: self.path,
-            hash,
-            _reservation: self.reservation,
-            length: self.length,
-        })
-    }
-
-    pub(crate) fn reopen(&self) -> io::Result<File> {
-        self.path.reopen(true).map_err(io::Error::other)
-    }
 }
 
-impl Read for ScratchFile {
+impl<P> Read for ScratchFile<P> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.file.read(bytes)
     }
 }
 
-impl Seek for ScratchFile {
+impl<P> Seek for ScratchFile<P> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.file.seek(position)
     }
 }
 
-impl Write for ScratchFile {
+impl<P> Write for ScratchFile<P> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let position = self.file.stream_position()?;
         let old = self.allocation(self.length);
