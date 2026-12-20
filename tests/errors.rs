@@ -15,6 +15,8 @@ fn file_json_preserves_script_context_on_startup_failure() {
     let cases: &[(&[&str], &str, &str)] = &[
         (&["s/a/"], "s/a/", PARSE),
         (&["-e", "s/a/"], "s/a/", PARSE),
+        (&["s/[z-a]/b/"], "s/[z-a]/b/", "Invalid range end"),
+        (&["w parent/side"], "w parent/side", "parent"),
         (&["-e", WRITE, "-f", "invalid.sed"], "w side\ns/a/", PARSE),
         (&["-f", "missing.sed"], "", READ_MISSING),
         (&["-f", "missing.sed", "-e", WRITE], "", READ_MISSING),
@@ -65,7 +67,13 @@ fn file_json_preserves_script_context_on_startup_failure() {
     ];
 
     for (script, expression, diagnostic) in cases {
-        for jobs in [&[][..], &["--jobs", "1"], &["--jobs", "2"]] {
+        for (backup, jobs) in
+            [&[][..], &["--no-backup", "--force"]]
+                .into_iter()
+                .flat_map(|backup| {
+                    [&[][..], &["--jobs", "1"], &["--jobs", "2"]].map(|jobs| (backup, jobs))
+                })
+        {
             for (flags, inputs) in modes {
                 let root = TempDir::new().unwrap();
                 let dir = root.path();
@@ -73,6 +81,7 @@ fn file_json_preserves_script_context_on_startup_failure() {
                     write_file(dir, name, "a\n");
                 }
                 write_file(dir, "side", "preserve\n");
+                write_file(dir, "parent", "not a directory");
                 write_file(dir, "invalid.sed", "s/a/");
                 write_file(dir, "write.sed", "w side\n");
                 write_file(dir, "multiline.sed", MULTILINE);
@@ -82,6 +91,7 @@ fn file_json_preserves_script_context_on_startup_failure() {
                     .current_dir(dir)
                     .env("LC_ALL", "C")
                     .args(["-B", "--json"])
+                    .args(backup)
                     .args(jobs)
                     .args(*flags)
                     .args(*script)
@@ -105,7 +115,11 @@ fn file_json_preserves_script_context_on_startup_failure() {
                     assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"a\n");
                 }
                 assert_eq!(std::fs::read(dir.join("side")).unwrap(), b"preserve\n");
-                assert_eq!(std::fs::read_dir(dir).unwrap().count(), inputs.len() + 5);
+                assert_eq!(
+                    std::fs::read(dir.join("parent")).unwrap(),
+                    b"not a directory"
+                );
+                assert_eq!(std::fs::read_dir(dir).unwrap().count(), inputs.len() + 6);
                 assert!(!home.exists());
             }
         }

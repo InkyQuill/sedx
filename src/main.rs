@@ -82,23 +82,14 @@ fn run() -> Result<ExitCode> {
             list_width,
             json,
         } => {
-            let config = if !files.is_empty() && !no_backup {
-                backup_manager::sedx_home().and_then(|home| config::read_config_at(&home))
-            } else {
+            let config = if files.is_empty() {
                 load_config()
+            } else {
+                backup_manager::sedx_home().and_then(|home| config::read_config_at(&home))
             };
             if let Ok(config) = &config {
-                match init_debug_logging(config.processing.debug.unwrap_or(false)) {
-                    Ok(Some(path)) => {
-                        tracing::info!("Debug logging enabled. Log file: {}", visible_path(&path));
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if !files.is_empty() {
-                            return report_startup_error(error, &expression, json, jobs.is_some());
-                        }
-                        return Err(error);
-                    }
+                if files.is_empty() {
+                    start_debug_logging(config)?;
                 }
                 emit_compatibility_warnings(&expression, regex_flavor, config);
             }
@@ -191,6 +182,13 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn start_debug_logging(config: &config::Config) -> Result<()> {
+    if let Some(path) = init_debug_logging(config.processing.debug.unwrap_or(false))? {
+        tracing::info!("Debug logging enabled. Log file: {}", visible_path(&path));
+    }
+    Ok(())
+}
+
 fn execute_stdin(
     expression: &str,
     parser: &Parser,
@@ -255,6 +253,7 @@ fn execute_command(
             return report_startup_error(error, expression, json, jobs.is_some());
         }
     };
+
     let mut independent = jobs.is_some()
         && commands.iter().all(|command| {
             matches!(command, Command::Substitution { pattern, flags, range: None, .. }
@@ -549,6 +548,14 @@ fn execute_command(
         Ok(report) => report,
         Err(error) => return report_processing_error(&temp_dir, &error.into(), expression, json),
     };
+
+    // Both processors can discover invalid regexes during preparation.
+    if let Err(error) = start_debug_logging(&config) {
+        return report_startup_error(error, expression, json, jobs.is_some());
+    }
+    if no_backup && let Err(error) = config::ensure_complete_config() {
+        return report_startup_error(error, expression, json, jobs.is_some());
+    }
 
     if dry_run || !has_pending_work || interactive {
         io::copy(&mut report, &mut io::stdout().lock())?;
