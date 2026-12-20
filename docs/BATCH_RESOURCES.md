@@ -36,16 +36,18 @@ for confirmation once without holding an open descriptor per input.
   (`TMPDIR` on Unix). Prepared rewrites share a private directory on each of
   the first two filesystems used for rewrites. Further filesystems reuse the
   first scratch directory. These directories retain verified parent handles
-  for cleanup. If a streaming replacement was prepared outside its destination
+  for cleanup. If a replacement was prepared outside its destination
   parent, SedX copies it to a private directory there before renaming it into
-  place. This preserves the destination parent's group and creation policy.
+  place. Both processors copy the input permissions and supported ownership
+  and ACL metadata before publication.
   Other transient streaming spools use the input filesystem.
 - **Backup and apply.** The staged compressed payloads and manifest share the
   configured backup byte limit. Each is also limited by the free space on the
   backup filesystem immediately before writing it. This measurement sees any
   scratch files already occupying that filesystem. Before editing, each
-  destination volume must have enough space for the rounded sizes of in-place
-  and cross-filesystem writes, plus one local streaming replacement stage.
+  destination volume must have enough space for the rounded sizes of cross-filesystem
+  replacements, plus the largest transient local replacement stage and its
+  directory overhead. Replacements already staged in place need no new copy.
   The backup path repeats that check with the archive already staged. SedX leaves other processes free to use the disk.
   The filesystem can still report a quota, inode or space failure after a
   check.
@@ -83,9 +85,9 @@ Reopening a prepared file checks its regular-file type, identity and content.
 Before editing, SedX rechecks the input identity and compares its bytes with
 the saved snapshot. With backups enabled it compresses the verified
 originals in order, checks the entire selection again and then publishes the
-complete archive. Apply checks each destination again. The in-memory processor
-writes through the checked handle, and the streaming processor replaces the
-directory entry. When apply stops after a failure, the diagnostic gives the
+complete archive. Apply checks each destination again. Both processors
+synchronize the prepared file and replace the destination directory entry.
+When apply stops after a failure, the diagnostic gives the
 applied prefix, the failed path, the remaining operands and the backup ID if one
 exists. Temporary files are released on normal completion, decline and error.
 An abrupt process termination or externally revoked directory permissions can
@@ -99,11 +101,16 @@ for named working files that remain.
 ```sh
 cargo build --release --locked --bin sedx
 python3 scripts/check-parallel-prepare.py
-bwrap --ro-bind / / --size 1048576 --tmpfs /tmp --dev /dev --proc /proc \
-  env TMPDIR=/tmp python3 scripts/check-parallel-prepare.py --low-space-only
+bwrap --unshare-user --uid 0 --gid 0 --tmpfs / \
+  --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
+  --ro-bind "$PWD" /work --ro-bind "$PWD/target/release/sedx" /build/sedx \
+  --size 1048576 --tmpfs /tmp --dev /dev --proc /proc --chdir /work \
+  env TMPDIR=/tmp python3 scripts/check-parallel-prepare.py --target /build --low-space-only
 ```
 
 The check uses GNU sed 4.10 under `LC_ALL=C` and an isolated `SEDX_HOME`.
+It uses `cc` to inject a concurrent write or an I/O error during rewrite
+synchronization.
 Its main fixture uses `s/old_name/new_name/g`. The `s` command substitutes
 `new_name` for `old_name` on every line, with `/` as the separator and
 `g` replacing both occurrences in an input like `old_name old_name\n`.

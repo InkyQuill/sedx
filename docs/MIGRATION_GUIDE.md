@@ -15,6 +15,12 @@ A GNU sed invocation with a filename normally sends transformed text to stdout. 
 
 SedX uses `-i` for interactive confirmation. It stores backups in its backup store instead of writing adjacent `.bak` files. For the complete workflow, see [preview, apply, and restore](../README.md#quick-start).
 
+Both tools replace the named file when an edit changes its content. Other
+hard links keep pointing to the original file. SedX keeps the same inode when
+the resulting bytes are unchanged and applies an edit only once per canonical
+path. GNU sed may replace an unchanged file and process a repeated path again.
+See [apply and interruption](SPECIFICATION.md#apply-and-interruption).
+
 ## Regex syntax
 
 Keep the original flavor at first. Use `-B` for a GNU sed script with no regex flag and `-E` for a script using `sed -E`. Compare output on representative fixtures before switching to the default PCRE-style syntax.

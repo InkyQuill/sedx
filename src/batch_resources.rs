@@ -221,7 +221,6 @@ impl ApplySpace {
         parent: &Path,
         path: &Path,
         bytes: u64,
-        uses_stage: bool,
         cumulative: bool,
     ) -> Result<()> {
         let volume = volume_key(parent)?;
@@ -232,13 +231,11 @@ impl ApplySpace {
         if cumulative {
             reserved.cumulative = reserved.cumulative.saturating_add(rounded);
         }
-        if uses_stage {
-            let transient = if cumulative { 0 } else { rounded };
-            let overhead = block.saturating_mul(2);
-            reserved.largest_stage = reserved
-                .largest_stage
-                .max(transient.saturating_add(overhead));
-        }
+        let transient = if cumulative { 0 } else { rounded };
+        let overhead = block.saturating_mul(2);
+        reserved.largest_stage = reserved
+            .largest_stage
+            .max(transient.saturating_add(overhead));
         let needed = reserved.cumulative.saturating_add(reserved.largest_stage);
         let available = space.available_space();
         ensure!(
@@ -502,13 +499,19 @@ impl ClosedScratch {
 
     pub(crate) fn persist(
         self,
-        permissions: std::fs::Permissions,
+        target: File,
         directory: &File,
         path: &Path,
+        verify_original: impl FnOnce(&File) -> Result<()>,
     ) -> Result<()> {
         let hash = self.hash;
-        self.path
-            .persist(permissions, directory, path, |file| verify_hash(file, hash))
+        self.path.persist(
+            target,
+            directory,
+            path,
+            |file| verify_hash(file, hash),
+            verify_original,
+        )
     }
 }
 
@@ -595,10 +598,10 @@ mod tests {
         assert!(format!("{:#}", replaced.open().unwrap_err()).contains("was replaced"));
         let destination = dir.path().join("destination");
         fs::write(&destination, b"original").unwrap();
-        let permissions = fs::metadata(&destination).unwrap().permissions();
+        let target = File::open(&destination).unwrap();
         let parent = path_policy::open_output_parent(&destination).unwrap();
         let error = replaced
-            .persist(permissions, &parent, &destination)
+            .persist(target, &parent, &destination, |_| Ok(()))
             .unwrap_err();
         assert!(format!("{error:#}").contains("was replaced"));
         assert_eq!(fs::read(destination).unwrap(), b"original");

@@ -930,19 +930,14 @@ impl FileProcessor {
             && !effects.preserves_input(self.no_default_output, &self.commands)
             && content != new_content
         {
-            let directory = path_policy::open_output_parent(file_path)?;
-            let mut target = path_policy::open_existing_output_in(&directory, file_path)?
-                .with_context(|| format!("File not found: {}", visible_path(file_path)))?;
-            anyhow::ensure!(
-                path_policy::FileIdentity::of(&directory)? == binding.parent
-                    && path_policy::FileIdentity::of(&target)? == binding.file,
-                "{} changed while processing. Run sedx again.",
-                visible_path(file_path)
-            );
-            path_policy::truncate_output(&target, file_path)?;
-            target
-                .write_all(&self.output_bytes(new_content))
-                .with_context(|| format!("Failed to write file: {}", visible_path(file_path)))?;
+            super::streaming::PreparedRewrite::from_snapshot(
+                file_path,
+                &self.output_bytes(content),
+                &self.output_bytes(new_content),
+                binding,
+                &crate::batch_resources::ScratchBudget::default(),
+            )?
+            .apply(file_path)?;
         }
         Ok(result.len())
     }

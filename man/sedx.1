@@ -669,10 +669,12 @@ auxiliary file I/O use the in-memory processor. The threshold selects the
 processor. Long lines, retained output and accumulated hold space can
 increase memory use.
 .SH INTERRUPTION
-A batch can leave earlier files updated if a later write fails or the
-process is killed. Streaming replaces each file by rename. In-memory edits
-rewrite through the checked file handle, so interruption can leave a
-partial file. A saved backup can restore the original inputs. Abrupt
+Both processors synchronize each prepared file before replacing the changed
+path by rename. Other hard links retain the original bytes, and byte-identical
+edits keep the existing file. A batch can leave earlier files updated if a
+later write fails or the process is killed. SedX does not synchronize the
+directory entries after a regular edit, so the new names may be lost after a
+system crash. A saved backup can restore the original inputs. Abrupt
 termination can leave temporary edit files behind.
 .SH CONFIGURATION
 SedX stores configuration in \fI~/.sedx/config.toml\fP:

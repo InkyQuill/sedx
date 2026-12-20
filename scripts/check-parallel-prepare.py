@@ -306,55 +306,59 @@ def check(target, jobs):
 
         last = root / "last.rs"
         last.write_bytes(BEFORE[0])
-        if os.geteuid() != 0:
-            put()
-            previous_backups = published_backups()
-            path = inputs[1].parent
-            original_mode = path.stat().st_mode & 0o777
-            try:
-                code, err = interactive(
-                    (cli, "-B", "--streaming"), [*inputs, last], b"y\n",
-                    before_reply=lambda: path.chmod(0o555),
-                )
-                assert code == 1 and b"Permission denied" in err
-                expect([AFTER[0], BEFORE[1]])
-                assert last.read_bytes() == BEFORE[0]
-            finally:
-                path.chmod(original_mode)
-            # Revoking write access to the parent can leave an empty scratch directory.
-            for scratch in path.glob(".sedx-rewrite-*"):
-                scratch.rmdir()
-            manifest, = published_backups() - previous_backups
-            assert b"sedx rollback " + os.fsencode(manifest.parent.name) in err
-            assert all(os.fsencode(file) in err for file in (*inputs, last))
-            assert run(cli, "rollback", manifest.parent.name).returncode == 0
-            expect(BEFORE)
-            print("--streaming: second write fails, third untouched, rollback restores originals")
+        for processor in ("--streaming", "--no-streaming"):
+            if os.geteuid() != 0:
+                put()
+                previous_backups = published_backups()
+                path = inputs[1].parent
+                original_mode = path.stat().st_mode & 0o777
+                try:
+                    code, err = interactive(
+                        (cli, "-B", processor), [*inputs, last], b"y\n",
+                        before_reply=lambda: path.chmod(0o555),
+                    )
+                    assert code == 1 and b"Permission denied" in err
+                    expect([AFTER[0], BEFORE[1]])
+                    assert last.read_bytes() == BEFORE[0]
+                finally:
+                    path.chmod(original_mode)
+                # Revoking write access to the parent can leave an empty scratch directory.
+                for scratch in path.glob(".sedx-rewrite-*"):
+                    scratch.rmdir()
+                manifest, = published_backups() - previous_backups
+                assert b"sedx rollback " + os.fsencode(manifest.parent.name) in err
+                assert all(os.fsencode(file) in err for file in (*inputs, last))
+                assert run(cli, "rollback", manifest.parent.name).returncode == 0
+                expect(BEFORE)
+                print(f"{processor}: second write fails, third untouched, rollback restores originals")
 
-        put()
-        alias = root / "alias.rs"
-        alias.hardlink_to(inputs[0])
-        previous_backups = published_backups()
-        side = root / "side"
-        side.write_bytes(b"keep\n")
-        script = SCRIPT + f"\nw {side}" if jobs else SCRIPT
-        code, err = interactive(
-            (cli, "-B", "--no-streaming"), [inputs[0], alias, last], b"y\n",
-            script=script,
-        )
-        assert code == 1 and b"changed after preview" in err and os.fsencode(alias) in err
-        assert inputs[0].read_bytes() == alias.read_bytes() == AFTER[0]
-        assert last.read_bytes() == BEFORE[0]
-        if jobs:
-            assert b"Untouched script outputs: [" + os.fsencode(side) + b"]" in err
-            assert side.read_bytes() == b"keep\n"
-        manifest, = published_backups() - previous_backups
-        assert os.fsencode(manifest.parent.name) in err
-        assert run(cli, "rollback", manifest.parent.name).returncode == 0
-        assert inputs[0].read_bytes() == alias.read_bytes() == BEFORE[0]
-        assert last.read_bytes() == BEFORE[0]
-        alias.unlink()
-        print("--no-streaming: second snapshot becomes stale, third untouched, rollback restores originals")
+            put()
+            alias = root / "alias.rs"
+            alias.hardlink_to(inputs[0])
+            untouched = root / "untouched.rs"
+            untouched.hardlink_to(inputs[0])
+            inode = untouched.stat().st_ino
+            previous_backups = published_backups()
+            side = root / "side"
+            side.write_bytes(b"keep\n")
+            script = SCRIPT + f"\nw {side}" if jobs else SCRIPT
+            code, err = interactive(
+                (cli, "-B", processor), [inputs[0], alias, last], b"y\n",
+                script=script,
+            )
+            assert code == 0 and b"changed after preview" not in err, (code, err)
+            assert inputs[0].read_bytes() == alias.read_bytes() == last.read_bytes() == AFTER[0]
+            assert untouched.read_bytes() == BEFORE[0] and untouched.stat().st_ino == inode
+            assert len({path.stat().st_ino for path in (inputs[0], alias, untouched)}) == 3
+            if jobs:
+                assert side.read_bytes() == AFTER[0] * 3
+            manifest, = published_backups() - previous_backups
+            assert run(cli, "rollback", manifest.parent.name).returncode == 0
+            assert inputs[0].read_bytes() == alias.read_bytes() == last.read_bytes() == BEFORE[0]
+            assert untouched.read_bytes() == BEFORE[0] and untouched.stat().st_ino == inode
+            alias.unlink()
+            untouched.unlink()
+            print(f"{processor}: distinct hard-link operands, untouched alias, rollback")
 
         def fd_limit(limit):
             def lower():
@@ -410,6 +414,88 @@ def check(target, jobs):
             result = run(*common, "--dry-run", selected, *many[:40], preexec_fn=fd_limit(64))
             assert result.returncode == 0 and paths(result.stdout) == list(map(str, many[:40]))
             assert not result.stderr
+
+
+def check_rewrite_sync(target):
+    with tempfile.TemporaryDirectory(prefix="sedx-rewrite-sync-") as directory:
+        root = Path(directory).resolve()
+        source = root / "sync.c"
+        shim = root / "sync.so"
+        # Inject a concurrent write at the prepared file's sync boundary.
+        source.write_text(r"""
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int fsync(int fd) {
+    int (*real_sync)(int) = dlsym(RTLD_NEXT, "fsync");
+    char fd_path[64], file_path[PATH_MAX];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(fd_path, file_path, sizeof(file_path) - 1);
+    if (len < 0)
+        return real_sync(fd);
+    file_path[len] = '\0';
+    const char *name = strrchr(file_path, '/');
+    if (!name || strncmp(name, "/.sedx-scratch-", sizeof("/.sedx-scratch-") - 1))
+        return real_sync(fd);
+
+    const char *write_path = getenv("SEDX_TEST_SYNC_WRITE");
+    if (!write_path) {
+        errno = EIO;
+        return -1;
+    }
+    int input = open(write_path, O_WRONLY);
+    if (input < 0 || pwrite(input, "cc", 2, 0) != 2 || close(input) != 0)
+        _exit(125);
+    return real_sync(fd);
+}
+""", encoding="ascii")
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", shim, source, "-ldl"],
+                       check=True, timeout=30)
+        for processor in ("--streaming", "--no-streaming"):
+            for backup in (False, True):
+                for action in ("named", "alias", "sync-error", "normal"):
+                    with tempfile.TemporaryDirectory(dir=root) as fixture:
+                        case = Path(fixture)
+                        named, alias = case / "f", case / "alias"
+                        named.write_bytes(b"aa\nbb\n")
+                        alias.hardlink_to(named)
+                        inode = named.stat().st_ino
+                        env = dict(os.environ, LC_ALL="C", TMPDIR=fixture,
+                                   SEDX_HOME=str(case / "home"))
+                        if action != "normal":
+                            env["LD_PRELOAD"] = str(shim)
+                        if action == "named":
+                            env["SEDX_TEST_SYNC_WRITE"] = str(named)
+                        if action == "alias":
+                            env["SEDX_TEST_SYNC_WRITE"] = str(alias)
+                        options = ("-i",) if backup else ("--no-backup", "--force")
+                        result = subprocess.run(
+                            [target / "sedx", "-B", processor, *options, "s/a/b/", named],
+                            input=b"y\n" if backup else None, env=env,
+                            capture_output=True, timeout=30,
+                        )
+                        if action == "normal":
+                            assert (result.returncode, result.stderr) == (0, b""), result
+                            assert named.read_bytes() == b"ba\nbb\n"
+                            assert named.stat().st_ino != inode
+                            assert alias.read_bytes() == b"aa\nbb\n"
+                        else:
+                            if action == "sync-error":
+                                diagnostic, expected = b"Cannot sync prepared rewrite", b"aa\nbb\n"
+                            else:
+                                diagnostic, expected = b"changed after preview", b"cc\nbb\n"
+                            assert result.returncode == 1 and diagnostic in result.stderr, result
+                            assert named.read_bytes() == alias.read_bytes() == expected
+                            assert named.stat().st_ino == inode
+                        assert alias.stat().st_ino == inode
+                        assert not list(case.rglob(".sedx-rewrite-*"))
+        print("Rewrite sync: concurrent writes, sync failure, and success in both processors with/without backup")
 
 
 def check_matrix(target):
@@ -1162,6 +1248,7 @@ if __name__ == "__main__":
     else:
         check(target, jobs=0)
         check(target, jobs=8)
+        check_rewrite_sync(target)
         check_matrix(target)
         check_source_tree(target)
         check_preparation_errors(target)
