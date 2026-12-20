@@ -107,13 +107,22 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
 | Character translation | `y/source/destination/` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
-| Insert, append, change | `i text`, `a text`, `c\text` |
+| Insert, append, change | `i text`, `a text`, `c text` or `c\text` |
 | Escaped listing | `l`, `l N` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
 | Multiline pattern space | `n`, `N`, `P`, `D` |
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
+
+The `c` command replaces each selected line, or an entire addressed range, with
+the supplied text. For example, `2,4c Replacement` replaces lines 2 through 4
+with one line. The command accepts text immediately after `c` or after spaces
+and tabs. Use `c\text` to preserve leading spaces in the replacement. Semicolons,
+hash signs and braces inside the replacement are literal. A physical newline
+ends the replacement unless escaped with a backslash. A physical newline
+immediately after `c` supplies an empty replacement. Ending the script source
+after `c` and optional spaces or tabs reports missing text.
 
 `y` maps each source character to the destination character at the same position in one pass. For example, `y/ab/bc/` changes `ab` to `bc`. The two fields must contain the same number of characters after decoding escapes such as `\n` and `\x41`. Use an alternate single-byte delimiter or escape it with a backslash inside either field. The fields are literal and the command takes no flags. In the `C` locale it maps individual bytes and the last pairing wins for repeated source bytes. On glibc, multibyte locales use the system locale to determine character boundaries in both fields and in the input. On other builds, multibyte translation uses UTF-8 boundaries. The first pairing wins for repeated source characters in multibyte mode. Use BRE or ERE when the transformation needs to preserve non-UTF-8 bytes.
 

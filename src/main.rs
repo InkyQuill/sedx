@@ -61,7 +61,7 @@ fn run() -> Result<ExitCode> {
     match args {
         Args::Execute {
             expression,
-            script_file_ranges,
+            script_file_ranges: _,
             script_boundaries,
             files,
             dry_run,
@@ -101,7 +101,7 @@ fn run() -> Result<ExitCode> {
             }
             let parser = Parser::new(regex_flavor)
                 .with_list_width(list_width)
-                .with_script_sources(&expression, script_boundaries, script_file_ranges);
+                .with_script_sources(&expression, script_boundaries);
             if files.is_empty() {
                 execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run)?;
             } else {
