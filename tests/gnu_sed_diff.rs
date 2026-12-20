@@ -1350,6 +1350,19 @@ fn quit_rewrites_files_like_gnu_and_keeps_prints_separate() {
             ("", "Q7", false, 0, "", &[], false),
             ("aa\nbb\n", "2q", true, 0, "", &[], false),
             ("aa\nbb\n", "4Q", true, 0, "", &[], false),
+            (
+                "aa\nbb\n",
+                "F",
+                true,
+                0,
+                "aa\nbb\n",
+                &["input", "input"],
+                false,
+            ),
+            ("aa\nbb\n", "F;1q", true, 0, "", &["input"], false),
+            ("aa\nbb\n", "F;1Q", true, 0, "", &["input"], false),
+            ("aa\nbb\n", "F;99q", true, 0, "", &["input", "input"], false),
+            ("aa\nbb\n", "F;99Q", true, 0, "", &["input", "input"], false),
             ("aa\nbb\n", "2p;2q", true, 0, "bb\n", &["bb"], false),
             ("aa\nbb\n", "=;p;q", false, 0, "aa\n", &["1", "aa"], false),
             ("aa\nbb\n", "1a\\M\n1Q", false, 0, "", &[], false),
@@ -1373,10 +1386,11 @@ fn quit_rewrites_files_like_gnu_and_keeps_prints_separate() {
                     inplace.stdout.is_empty() && inplace.stderr.is_empty(),
                     "{inplace:?}"
                 );
-                let gnu_bytes = if script == "=;p;q" {
-                    "1\naa\naa\n"
-                } else {
-                    expected
+                let gnu_bytes = match script {
+                    "=;p;q" => "1\naa\naa\n",
+                    "F;1q" | "F;1Q" => "reference\n",
+                    "F" | "F;99q" | "F;99Q" => "reference\nreference\n",
+                    _ => expected,
                 };
                 assert_eq!(
                     fs::read(dir.join("reference")).unwrap(),
@@ -1424,7 +1438,30 @@ fn quit_rewrites_files_like_gnu_and_keeps_prints_separate() {
                         mode == "--streaming" && !fallback,
                         "{label}"
                     );
-                    assert_eq!(file["printed_lines"], json!(printed), "{label}");
+                    if script.starts_with('F') {
+                        let names: Vec<_> = file["printed_lines"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|name| Path::new(name.as_str().unwrap()).file_name().unwrap())
+                            .collect();
+                        assert_eq!(names, printed, "{label}");
+                    } else {
+                        assert_eq!(file["printed_lines"], json!(printed), "{label}");
+                    }
+                    if script.starts_with("F;") {
+                        assert_eq!(file["summary"]["deleted"], 2, "{label}");
+                        assert_eq!(
+                            file["changes"],
+                            json!([
+                                {"line_number": 1, "change_type": "deleted",
+                                 "content": "aa", "old_content": null},
+                                {"line_number": 2, "change_type": "deleted",
+                                 "content": "bb", "old_content": null}
+                            ]),
+                            "{label}"
+                        );
+                    }
                     assert_eq!(
                         file["summary"]["total"] == 0,
                         input == expected,
@@ -1469,7 +1506,10 @@ fn quit_rewrites_files_like_gnu_and_keeps_prints_separate() {
                         assert_eq!(fs::read(path).unwrap(), input.as_bytes());
                     }
                 }
-                if let Some(gnu_stdout) = &gnu_stdout {
+                // GNU sed and SedX use different names for stdin.
+                if let Some(gnu_stdout) = &gnu_stdout
+                    && !script.starts_with('F')
+                {
                     let mut stdin = common::sedx_isolated(&dir.join(mode));
                     stdin
                         .arg(dialect)
