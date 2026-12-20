@@ -22,27 +22,7 @@ pub(super) fn parse_label_at(cmd: &str) -> Result<Command> {
                 cmd,
                 Some(1),
                 "label name cannot be empty",
-                Some(
-                    "Label definition format: :labelname\nExample: :loop\n         :end\n         :retry\nNote: Label names are limited to 8 characters (GNU sed compatibility)"
-                ),
-            )
-        ));
-    }
-
-    // GNU sed restricts label names to max 8 characters
-    let label_char_count = label_name.chars().count();
-    if label_char_count > 8 {
-        let truncated_suggestion: String = label_name.chars().take(8).collect();
-        return Err(anyhow!(
-            "{}",
-            format_parse_error(
-                cmd,
-                None,
-                &format!("label name '{}' is too long (max 8 characters)", label_name),
-                Some(&format!(
-                    "Shorten the label name to 8 characters or less.\nSuggestion: {} (truncated)",
-                    truncated_suggestion
-                )),
+                Some("Label definition format: :labelname"),
             )
         ));
     }

@@ -375,7 +375,19 @@ fn rejects_links_before_edits_backups_or_script_output() {
             reject(&[&format!("{command} {path}")]);
         }
     }
-    reject(&["w early\n99{ { r link } }"]);
+    reject(&["w early\n99{ { r link\n} }"]);
+    symlink("real/file", root.join("side;p ")).unwrap();
+    symlink("real", root.join("dir;#")).unwrap();
+    for command in ['r', 'R'] {
+        for name in ["side;p ", "dir;#/file"] {
+            let expression = format!("{command} {name}");
+            reject(&[&expression]);
+            for mode in ["--streaming", "--no-streaming"] {
+                reject(&[mode, &expression, "input"]);
+                reject(&[mode, "--dry-run", "--json", &expression, "input"]);
+            }
+        }
+    }
 }
 
 #[test]
