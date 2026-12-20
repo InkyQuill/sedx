@@ -243,8 +243,21 @@ Use `i` or `I` to ignore case, `m` or `M` for multiline matching in BRE and ERE,
 - In all three modes, `\1` through `\9` consume one digit. For example, `\10` means capture 1 followed by a zero. `\n` inserts a newline and `\\n` writes a backslash followed by `n`.
 
 Hexadecimal byte escapes in BRE and ERE replacement text insert literal bytes.
-In those modes `\u` changes the next ASCII letter to uppercase when it immediately
-follows the escape. The default mode supports four-digit Unicode escapes.
+In those modes, `\U` and `\L` convert subsequent replacement text to upper
+and lower case, respectively. `\u` uppercases the next character, `\l`
+lowercases it, and `\E` ends case conversion. These directives apply to
+literals, full matches and captured text in the replacement. A single-character
+directive applied to an empty capture can carry over to the next replacement text.
+
+On glibc Linux, case conversion uses the character mappings of the active
+locale, with a fallback to `C` if the requested locale cannot be loaded.
+The backend maps one character at a time and does not expand one character
+into several. In the `C` locale, applying case conversion to non-ASCII
+input can produce invalid UTF-8. On other builds, the portable backend
+applies case conversion only to ASCII bytes.
+
+The default mode supports four-digit Unicode escapes in replacement text.
+It treats GNU case directives such as `\U` and `\L` as literal text.
 
 The parser consumes the backslash quoting a field delimiter. In a pattern the resulting character follows the selected regex syntax. For example, `s|a\|b|X|` matches literal `a|b` with `-B` and either `a` or `b` with `-E` or the default mode. In replacement text the escaped delimiter is literal and ends any preceding capture reference. For example, `s$foo$a\$1$` writes `a$1`, and `s&foo&$\&&` writes `$&`. Semicolons and braces inside either field are data.
 

@@ -535,6 +535,8 @@ fn live_regex_matrix() {
         ("/a\\\nb/d", "/a\\\nb/d", b"a\nb\n"),
         (r"s/a/\c/", r"s/a/\c/", b"a\n"),
         (r"s/a/\cA/", r"s/a/\cA/", b"a\n"),
+    ];
+    let case_conversion: &[(&str, &str, &[u8])] = &[
         (r"s/.*/\U&/", r"s/.*/\U&/", "éяa\n".as_bytes()),
         (r"s/\(ÉЯA\)/\L\1/", r"s/(ÉЯA)/\L\1/", "ÉЯA\n".as_bytes()),
         (r"s/x/\ué/", r"s/x/\ué/", b"x\n"),
@@ -543,8 +545,14 @@ fn live_regex_matrix() {
         (r"s/x/\L\uÉЯ\EÉ/", r"s/x/\L\uÉЯ\EÉ/", b"x\n"),
         (r"s/.*/\U&/", r"s/.*/\U&/", b"a\0\xffb\n"),
     ];
-    for locale in ["C", "en_US.utf8", "sedx_missing_locale"] {
-        for &(bre, ere, input) in examples {
+    check_locale(program, "C.UTF-8").unwrap();
+    for (locale, neighbors) in [
+        ("C", examples),
+        ("C.UTF-8", &[]),
+        ("en_US.utf8", examples),
+        ("sedx_missing_locale", examples),
+    ] {
+        for &(bre, ere, input) in neighbors.iter().chain(case_conversion) {
             for (dialect, script) in [(Dialect::Bre, bre), (Dialect::Ere, ere)] {
                 case.locale = locale.to_owned();
                 case.input = Bytes(input.to_vec());
@@ -564,6 +572,26 @@ fn live_regex_matrix() {
         check(&mut case);
     }
     report.finish();
+}
+
+#[test]
+fn default_replacement_keeps_gnu_case_directives_literal() {
+    let dir = tempdir().unwrap();
+    for (script, input, expected) in [
+        (r"s/.*/\U&/", "éяa\n", "\\Uéяa\n"),
+        (r"s/.*/\L&/", "ÉЯA\n", "\\LÉЯA\n"),
+    ] {
+        let output = run(
+            common::sedx_isolated(&dir.path().join("state")).arg(script),
+            dir.path(),
+            "C.UTF-8",
+            input.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{script}: {output:?}");
+        assert!(output.stderr.is_empty(), "{script}: {output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{script}");
+    }
 }
 
 #[test]
