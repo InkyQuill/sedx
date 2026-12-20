@@ -4914,6 +4914,26 @@ fn inline_comments_preserve_literal_label_bytes() {
     }
 }
 
+#[test]
+fn inline_comments_respect_label_and_branch_boundaries() {
+    for (branch, prefix, expected) in [("b", "", "a\n"), ("t", "s/a/b/;", "b\n"), ("T", "", "a\n")]
+    {
+        for separator in ["}", " y", "\ty"] {
+            let script = format!("{prefix}{branch} x{separator};:x{separator}#c\ns/a/b/");
+            check_rejected_inline_comment(&script, 1);
+        }
+
+        for (target, definition) in [("x", "x"), ("x p", "x"), ("x{", "x{"), ("x\\", "x\\")] {
+            let script = format!("{prefix}1{{{branch} {target};d;:{definition}}}#c");
+            check_inline_comment_sources(&["-e", &script], "a\n", expected, expected, &[], true);
+        }
+    }
+
+    check_inline_comment_sources(&["-e", ":x p#c"], "a\n", "a\na\n", "a\n", &["a"], true);
+    check_rejected_inline_comment(":x}#c", 1);
+    check_rejected_inline_comment(":x y#c", 1);
+}
+
 fn check_rejected_inline_comment(script: &str, gnu_status: i32) {
     let scratch = tempdir().unwrap();
     let dir = scratch.path();
@@ -4923,6 +4943,14 @@ fn check_rejected_inline_comment(script: &str, gnu_status: i32) {
             assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
         }
         let path = dir.join("input");
+        fs::write(&path, "a\n").unwrap();
+        if let Some(gnu) =
+            gnu_text_output(dir, "C", dialect, &["-i", "-e", script], b"", Some("input"))
+        {
+            assert_eq!(gnu.status.code(), Some(gnu_status), "{script:?}: {gnu:?}");
+            assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"a\n", "{script:?}");
+        }
         for mode in MODES {
             for preview in [false, true] {
                 if preview && mode.flag().is_none() {

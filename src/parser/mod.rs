@@ -448,6 +448,19 @@ fn parse_commands<'a>(
                 continue;
             }
             let is_flow = matches!(ch, ':' | 'b' | 't' | 'T');
+            if sed && is_flow {
+                let operand = &source[args_start..];
+                let name = operand.trim_start_matches([' ', '\t']);
+                // GNU label names have no escape syntax. Leave the delimiter
+                // for the command loop, including a brace or the next command.
+                let name_end = name
+                    .find([' ', '\t', '\n', ';', '}', '#'])
+                    .unwrap_or(name.len());
+                let end = source.len() - name.len() + name_end;
+                commands.push(parse_command_at(&source[..end], pos, ch, parser)?);
+                input = &input[end..];
+                continue;
+            }
             let has_literal_braces = is_flow || matches!(ch, 'r' | 'R');
             // A trailing backslash in a label or filename cannot escape
             // the synthetic LF and absorb the next source's command.
