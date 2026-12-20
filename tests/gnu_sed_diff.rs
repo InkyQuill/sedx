@@ -5411,3 +5411,313 @@ fn quit_reports_a_stdout_write_failure() {
         assert_eq!(fs::read(&input).unwrap(), b"a\nb\n");
     }
 }
+
+#[test]
+fn inline_comments_match_gnu_command_boundaries() {
+    for (script, input, stdout, edited, printed, fallback) in [
+        ("d \t#c", "a\n", "", "", &[][..], false),
+        ("p#c", "a\n", "a\na\n", "a\n", &["a"][..], false),
+        ("s/a/b/#c", "a\n", "b\n", "b\n", &[], false),
+        ("s/a/b/ \t#c", "a\n", "b\n", "b\n", &[], false),
+        ("s/a/b/g \t p#c", "a\n", "b\nb\n", "b\n", &["b"], false),
+        ("s/a/b/\r\ns/b/c/\t#c", "a\n", "c\n", "c\n", &[], false),
+        ("b foo;:foo#c", "a\n", "a\n", "a\n", &[], true),
+        ("/#/p #;d\ns/#/b/", "#\n", "#\nb\n", "b\n", &["#"], false),
+        (
+            "1{s#a#b# gp # };d\n}#end",
+            "a\n",
+            "b\nb\n",
+            "b\n",
+            &["b"],
+            false,
+        ),
+        ("s/a/#/#c", "a\n", "#\n", "#\n", &[], false),
+        (r"s/\#/a/#c", "#\n", "a\n", "a\n", &[], false),
+        ("y/a/#/#c", "a\n", "#\n", "#\n", &[], false),
+        ("b f\\#c\n:f\\#c", "a\n", "a\n", "a\n", &[], true),
+        ("b {x\\#one\nd\n:{x\\#two", "a\n", "a\n", "a\n", &[], true),
+        ("s/a/b/;t end #;d\nd;:end#c", "a\n", "b\n", "b\n", &[], true),
+        ("T end#;d\nd;:end #c", "a\n", "a\n", "a\n", &[], true),
+        ("a#c", "a\n", "a\n#c\n", "a\n#c\n", &[], false),
+        ("i#c", "a\n", "#c\na\n", "#c\na\n", &[], false),
+        ("c#c;d", "a\n", "#c;d\n", "#c;d\n", &[], false),
+    ] {
+        check_inline_comment_sources(&["-e", script], input, stdout, edited, printed, fallback);
+    }
+    for script in ["pX#c", "p\\#c", "s/a/b/X#c", "s/a/b#c", "{p#}"] {
+        check_rejected_inline_comment(script, 1);
+    }
+    for invalid in ['\r', '\u{b}', '\u{c}', '\u{a0}'] {
+        check_rejected_inline_comment(&format!("d{invalid}#c"), 1);
+    }
+    for flag in ["", "g", "p"] {
+        for invalid in ['\r', '\u{b}', '\u{c}', '\u{a0}'] {
+            check_rejected_inline_comment(&format!("s/a/b/{flag}{invalid}#c"), 1);
+        }
+    }
+}
+
+#[test]
+fn inline_comments_preserve_literal_label_bytes() {
+    for (prefix, branch, expected) in [("", "b", "a\n"), ("s/a/b/;", "t", "b\n"), ("", "T", "a\n")]
+    {
+        let script = |target, label| format!("{prefix}{branch} {target}#c\nd\n:{label}#c");
+        let check = |script: &str| {
+            check_inline_comment_sources(&["-e", script], "a\n", expected, expected, &[], true);
+        };
+        check(&script("x \t", "\t x"));
+        for name in ["x\r", "\rx", "x\u{b}", "x\u{c}", "x\u{a0}", "x\\"] {
+            check(&script(name, name));
+            check_rejected_inline_comment(&script(name, "x"), 4);
+            check_rejected_inline_comment(&script("x", name), 4);
+        }
+    }
+}
+
+#[test]
+fn inline_comments_reject_non_gnu_space_after_label_operands() {
+    for (branch, prefix, expected) in [
+        ("b", "s/a/b/;", "b\n"),
+        ("t", "s/a/b/;", "b\n"),
+        ("T", "", "a\n"),
+    ] {
+        for separator in [' ', '\t'] {
+            for space in ['\u{a0}', '\u{2003}'] {
+                for script in [
+                    format!("{prefix}{branch} x{separator}{space}#c\nd;:x"),
+                    format!("{prefix}{branch} x;:x{separator}{space}#c"),
+                    format!("{prefix}1{{{branch} x;:x{separator}{space}#c\n}}"),
+                ] {
+                    check_rejected_inline_comment(&script, 1);
+                }
+            }
+        }
+
+        for space in ['\r', '\u{b}', '\u{c}'] {
+            let script = format!("{prefix}{branch} x {space}#c\nd;:x\t{space}#c");
+            check_inline_comment_sources(&["-e", &script], "a\n", expected, expected, &[], true);
+        }
+    }
+}
+
+#[test]
+fn inline_comments_respect_label_and_branch_boundaries() {
+    for (branch, prefix, expected) in [("b", "", "a\n"), ("t", "s/a/b/;", "b\n"), ("T", "", "a\n")]
+    {
+        for separator in ["}", " y", "\ty"] {
+            let script = format!("{prefix}{branch} x{separator};:x{separator}#c\ns/a/b/");
+            check_rejected_inline_comment(&script, 1);
+        }
+
+        for (target, definition) in [("x", "x"), ("x p", "x"), ("x{", "x{"), ("x\\", "x\\")] {
+            let script = format!("{prefix}1{{{branch} {target};d;:{definition}}}#c");
+            check_inline_comment_sources(&["-e", &script], "a\n", expected, expected, &[], true);
+        }
+    }
+
+    check_inline_comment_sources(&["-e", ":x p#c"], "a\n", "a\na\n", "a\n", &["a"], true);
+    check_rejected_inline_comment(":x}#c", 1);
+    check_rejected_inline_comment("b {x};:{x}#c", 1);
+    check_rejected_inline_comment(":x y#c", 1);
+}
+
+fn check_rejected_inline_comment(script: &str, gnu_status: i32) {
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    for dialect in [Some("-B"), Some("-E"), None] {
+        let gnu_dialect = dialect.unwrap_or("-B");
+        if let Some(gnu) = gnu_text_output(dir, "C", gnu_dialect, &["-e", script], b"a\n", None) {
+            assert_eq!(gnu.status.code(), Some(gnu_status), "{script:?}: {gnu:?}");
+            assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
+        }
+        let path = dir.join("input");
+        fs::write(&path, "a\n").unwrap();
+        if let Some(gnu) = gnu_text_output(
+            dir,
+            "C",
+            gnu_dialect,
+            &["-i", "-e", script],
+            b"",
+            Some("input"),
+        ) {
+            assert_eq!(gnu.status.code(), Some(gnu_status), "{script:?}: {gnu:?}");
+            assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"a\n", "{script:?}");
+        }
+        for mode in MODES {
+            for preview in [false, true] {
+                if preview && mode.flag().is_none() {
+                    continue;
+                }
+                fs::write(&path, "a\n").unwrap();
+                let mut command = common::sedx_isolated(&dir.join("state"));
+                command.args(dialect).args(["-e", script]);
+                if let Some(flag) = mode.flag() {
+                    command.args([flag, "--no-backup", "--force", "input"]);
+                    command.args(preview.then_some("--dry-run"));
+                }
+                let output = run(&mut command, dir, "C", b"a\n").unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{script:?} {dialect:?} {mode:?}: {output:?}"
+                );
+                assert!(
+                    output.stdout.is_empty() && !output.stderr.is_empty(),
+                    "{output:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), b"a\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_comments_end_at_physical_lines_and_script_source_eof() {
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    let first = dir.join("first.sed");
+    let last = dir.join("last.sed");
+    let empty = dir.join("empty.sed");
+    fs::write(&last, "s/a/b/").unwrap();
+    fs::write(&empty, "").unwrap();
+    let (first_path, last, empty) = (
+        first.to_str().unwrap(),
+        last.to_str().unwrap(),
+        empty.to_str().unwrap(),
+    );
+    check_inline_comment_sources(
+        &["-e", "p#;d\\\ns/a/b/"],
+        "a\n",
+        "a\nb\n",
+        "b\n",
+        &["a"],
+        false,
+    );
+    for content in ["p#;d\\", "p#;d\\\n"] {
+        fs::write(&first, content).unwrap();
+        for args in [
+            ["-e", content, "-e", "s/a/b/"],
+            ["-e", content, "-f", last],
+            ["-f", first_path, "-e", "s/a/b/"],
+            ["-f", first_path, "-f", last],
+        ] {
+            check_inline_comment_sources(&args, "a\n", "a\nb\n", "b\n", &["a"], false);
+            let mut args_with_empty = args[..2].to_vec();
+            args_with_empty.extend(["-f", empty]);
+            args_with_empty.extend(&args[2..]);
+            check_inline_comment_sources(&args_with_empty, "a\n", "a\nb\n", "b\n", &["a"], false);
+        }
+    }
+}
+
+fn check_inline_comment_sources(
+    sources: &[&str],
+    input: &str,
+    stdout: &str,
+    edited: &str,
+    printed: &[&str],
+    fallback: bool,
+) {
+    for dialect in [Some("-B"), Some("-E"), None] {
+        let scratch = tempdir().unwrap();
+        let dir = scratch.path();
+        let path = dir.join("input");
+        let args: Vec<_> = dialect.into_iter().chain(sources.iter().copied()).collect();
+        for mode in MODES {
+            fs::write(&path, input).unwrap();
+            if let Some(gnu) = gnu_text_output(
+                dir,
+                "C",
+                dialect.unwrap_or("-B"),
+                sources,
+                input.as_bytes(),
+                mode.flag().map(|_| "input"),
+            ) {
+                assert!(
+                    gnu.status.success() && gnu.stderr.is_empty(),
+                    "{sources:?}: {gnu:?}"
+                );
+                assert_eq!(gnu.stdout, stdout.as_bytes(), "{sources:?}");
+            }
+            let Some(flag) = mode.flag() else {
+                let output = contract_command_with_input(dir, &args, input.as_bytes());
+                assert_eq!(output.stdout, stdout.as_bytes(), "{sources:?}");
+                continue;
+            };
+            let args = [
+                &args[..],
+                &[flag, "--no-backup", "--force", "--json", "input"],
+            ]
+            .concat();
+            let preview = contract_command(dir, &[&["--dry-run"][..], &args].concat());
+            assert_eq!(fs::read(&path).unwrap(), input.as_bytes(), "{args:?}");
+            let apply = contract_command(dir, &args);
+            assert_eq!(fs::read(&path).unwrap(), edited.as_bytes(), "{args:?}");
+            let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+            let apply: Value = serde_json::from_slice(&apply.stdout).unwrap();
+            assert_eq!(preview["files"], apply["files"], "{args:?}");
+            assert_eq!(
+                apply["files"][0]["is_streaming"],
+                flag == "--streaming" && !fallback,
+                "{args:?}"
+            );
+            assert_eq!(
+                apply["files"][0]["printed_lines"],
+                json!(printed),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_comments_preserve_hashes_in_filenames() {
+    for dialect in ["-B", "-E"] {
+        for mode in MODES {
+            let scratch = tempdir().unwrap();
+            let dir = scratch.path();
+            let input = b"a\n";
+            let script = "{r in#r;}\nR in#R \n}\nw out#w\nW out#W\ns/a/b/w out#s\ns/b/c/#w ghost";
+            let args = ["-e", script];
+            fs::write(dir.join("in#r;}"), "read\n").unwrap();
+            fs::write(dir.join("in#R "), "line\n").unwrap();
+            let outputs = [("out#w", b"a\n"), ("out#W", b"a\n"), ("out#s", b"b\n")];
+            let expected = b"c\nread\nline\n";
+            check_gnu_side_effect_script(dir, dialect, &args, input, expected);
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                for (file, bytes) in outputs {
+                    assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+                    fs::remove_file(dir.join(file)).unwrap();
+                }
+            }
+
+            let args = [&[dialect], &args[..]].concat();
+            let path = dir.join("input");
+            if let Some(flag) = mode.flag() {
+                fs::write(&path, input).unwrap();
+                let args = [
+                    &args[..],
+                    &[flag, "--force", "--no-backup", "--json", "input"],
+                ]
+                .concat();
+                contract_command(dir, &[&["--dry-run"][..], &args].concat());
+                assert_eq!(fs::read(&path).unwrap(), input);
+                assert!(outputs.iter().all(|(file, _)| !dir.join(file).exists()));
+                contract_command(dir, &args);
+                assert_eq!(fs::read(&path).unwrap(), expected);
+            } else {
+                assert_eq!(
+                    contract_command_with_input(dir, &args, input).stdout,
+                    expected
+                );
+            }
+            for (file, bytes) in outputs {
+                assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+            }
+            for unexpected in ["out", "ghost"] {
+                assert!(!dir.join(unexpected).exists());
+            }
+        }
+    }
+}

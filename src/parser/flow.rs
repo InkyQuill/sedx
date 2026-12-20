@@ -3,14 +3,17 @@ use crate::parser::address::parse_range;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow};
 
+#[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_label(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
+    parse_label_at(cmd.trim())
+}
 
+pub(super) fn parse_label_at(cmd: &str) -> Result<Command> {
     // Remove the leading ':'
     let label_name = cmd
         .strip_prefix(':')
         .ok_or_else(|| anyhow!("Label command missing ':'"))?
-        .trim();
+        .trim_matches([' ', '\t']);
 
     if label_name.is_empty() {
         return Err(anyhow!(
@@ -75,7 +78,7 @@ fn flow_position(cmd: &str, expected: char) -> Result<usize> {
 pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char, sed: bool) -> Result<Command> {
     let (address, label) = super::split_at_command(cmd, pos, expected)?;
     let range = parse_range(address, sed)?;
-    let label = Some(label.trim())
+    let label = Some(label.trim_matches([' ', '\t']))
         .filter(|label| !label.is_empty())
         .map(str::to_owned);
     match expected {

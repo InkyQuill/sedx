@@ -400,21 +400,14 @@ fn file_commands_preserve_braces_in_filenames() {
 #[test]
 fn top_level_flow_commands_preserve_braces_in_labels() {
     let home = TempDir::new().unwrap();
-    for script in [
-        "b {done};d;:{done}",
-        "T {done};d;:{done}",
-        "s/foo/bar/;t {done};d;:{done}",
-        "b {x;:y};d;:{x;:y}",
+    for (script, command_count, expected) in [
+        ("b {done};d;:{done}", 3, "foo\n"),
+        ("T {done};d;:{done}", 3, "foo\n"),
+        ("s/foo/bar/;t {done};d;:{done}", 4, "bar\n"),
+        ("b {x;:y};d;:{x;:y}", 3, "foo\n"),
+        ("b {done};s/foo/#/;:{done}", 3, "foo\n"),
     ] {
-        let expected = if script.starts_with('s') {
-            "bar\n"
-        } else {
-            "foo\n"
-        };
-        assert_eq!(
-            parse_sed_expression(script).unwrap().len(),
-            if script.starts_with('s') { 4 } else { 3 }
-        );
+        assert_eq!(parse_sed_expression(script).unwrap().len(), command_count);
         common::sedx_isolated(home.path())
             .arg(script)
             .write_stdin("foo\n")

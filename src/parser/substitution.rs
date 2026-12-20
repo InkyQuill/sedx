@@ -5,7 +5,11 @@ use crate::parser::commands::{find_command_char, is_command_char};
 use anyhow::{Result, anyhow, bail};
 
 /// Parse a single contiguous occurrence number alongside the letter flags.
-pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
+pub fn fold_substitution_flags(flags: &str) -> Result<SubstitutionFlags> {
+    fold_flags(flags, false)
+}
+
+fn fold_flags(mut flags: &str, sed: bool) -> Result<SubstitutionFlags> {
     let mut out = SubstitutionFlags::default();
     let has_write = write_flag_offset(flags).is_some();
     while let Some(flag) = flags.chars().next() {
@@ -24,9 +28,9 @@ pub fn fold_substitution_flags(mut flags: &str) -> Result<SubstitutionFlags> {
         }
         match flag {
             'm' | 'M' => out.multiline = true,
-            ' ' | '\t' if has_write => (),
+            ' ' | '\t' if sed || has_write => (),
             'w' => {
-                let filename = super::io::write_filename(&flags[1..]);
+                let filename = super::io::line_filename(&flags[1..]);
                 if filename.is_empty() {
                     bail!("substitution flag 'w' requires a filename");
                 }
@@ -64,9 +68,13 @@ fn is_substitution_flag(ch: char) -> bool {
     matches!(ch, 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9')
 }
 
+fn is_flag_or_blank(ch: char) -> bool {
+    is_substitution_flag(ch) || matches!(ch, ' ' | '\t')
+}
+
 // The write operand consumes the rest of the physical script line.
 pub(super) fn write_flag_offset(tail: &str) -> Option<usize> {
-    let rest = tail.trim_start_matches(|ch| is_substitution_flag(ch) || matches!(ch, ' ' | '\t'));
+    let rest = tail.trim_start_matches(is_flag_or_blank);
     rest.starts_with('w').then_some(tail.len() - rest.len())
 }
 
@@ -80,7 +88,7 @@ fn substitution_boundary<'a>(
     if write_flag_offset(tail).is_some() {
         return Some(tail.find('\n').map_or("", |end| &tail[end..]));
     }
-    let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}')).unwrap_or(tail.len());
+    let end = super::find_unescaped(tail, |ch| matches!(ch, ';' | '}' | '#')).unwrap_or(tail.len());
     let (suffix, rest) = tail.split_at(end);
     if suffix.trim_end().contains(char::is_whitespace)
         || check_substitution_tail(suffix, group_depth, false, parser).is_err()
@@ -102,10 +110,13 @@ pub(super) fn check_substitution_tail(
         return Ok(());
     }
     let sed = super::uses_sed_regex(parser);
+    if tail.trim_start_matches(is_flag_or_blank).starts_with('#') {
+        return Ok(());
+    }
     let after_flags = tail.trim_start_matches(is_substitution_flag);
     let flags = &tail[..tail.len() - after_flags.len()];
     let after_blanks = after_flags.trim_start_matches([' ', '\t']);
-    if after_blanks.starts_with('\n') || after_blanks.starts_with("\r\n") {
+    if after_blanks.starts_with(['#', '\n']) || after_blanks.starts_with("\r\n") {
         return Ok(());
     }
     // The backslash makes a trailing lowercase 'i' the start of an insert command.
@@ -157,7 +168,7 @@ pub(super) fn check_substitution_tail(
                 // fields so "sg;s/g/g/" keeps its legacy interpretation.
                 substitution_fields(fields, sed).is_ok_and(|(_, _, tail)| {
                     substitution_boundary(tail, group_depth, parser).is_some_and(|rest| {
-                        rest.is_empty() || rest.starts_with(';') || group_depth != 0
+                        rest.is_empty() || rest.starts_with([';', '#']) || group_depth != 0
                     })
                 })
             });
@@ -187,23 +198,42 @@ pub(super) fn parse_substitution_at(
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let sed = super::uses_sed_regex(parser);
     let (pattern, replacement, flags) = substitution_fields(fields, sed)?;
-    let (flags, options) = if let Some(write) = write_flag_offset(flags) {
+    let (flags, options, allow_blanks) = if let Some(write) = write_flag_offset(flags) {
         (
             flags.split('\n').next().unwrap_or_default(),
             &flags[..write],
+            sed,
         )
     } else {
-        let flags = flags.strip_suffix("\r\n").unwrap_or(flags);
+        let (flags, inline_comment) = flags
+            .split_once('#')
+            .map_or((flags, false), |(flags, _)| (flags, true));
+        let allow_blanks = sed || inline_comment;
+        // The CR in a physical CRLF can also be the closing delimiter.
+        let flags = flags
+            .strip_suffix("\r\n")
+            .or_else(|| flags.strip_suffix('\n'))
+            .unwrap_or(flags);
         if flags.contains('\r') {
             bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
         }
-        let flags = flags.trim_end();
-        if flags.contains(char::is_whitespace) {
+        let flags = if allow_blanks {
+            flags
+        } else {
+            flags.trim_end()
+        };
+        if flags
+            .contains(|ch: char| ch.is_whitespace() && !(allow_blanks && matches!(ch, ' ' | '\t')))
+        {
             bail!("unexpected content after substitution command (expected ';')");
         }
-        (flags, flags)
+        (flags, flags, allow_blanks)
     };
-    let parsed_flags = fold_substitution_flags(flags)?;
+    let parsed_flags = if allow_blanks {
+        fold_flags(flags, true)?
+    } else {
+        fold_substitution_flags(flags)?
+    };
     if parser.is_some_and(|p| p.regex_flavor != crate::cli::RegexFlavor::PCRE) {
         if options.contains('s') {
             bail!("unknown substitution flag 's'");
