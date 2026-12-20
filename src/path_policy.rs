@@ -992,7 +992,8 @@ impl ScratchPath {
         original: File,
         directory: &File,
         target: &Path,
-        verify: impl FnOnce(&mut File) -> Result<()>,
+        verify_stage: impl FnOnce(&mut File) -> Result<()>,
+        verify_original: impl FnOnce(&File) -> Result<()>,
     ) -> Result<()> {
         let source = self.open_parent()?;
         #[cfg(unix)]
@@ -1006,12 +1007,14 @@ impl ScratchPath {
             "Temporary file was replaced: {}",
             visible_path(&self.path)
         );
-        verify(&mut file)?;
+        verify_stage(&mut file)?;
         copy_rewrite_metadata(&original, &file)
             .with_context(|| format!("Cannot preserve metadata of {}", visible_path(target)))?;
         file.sync_all().with_context(|| {
             format!("Cannot sync prepared rewrite for {}", visible_path(target))
         })?;
+        // Sync can take time. Check the source bytes after it finishes.
+        verify_original(&original)?;
         ensure!(
             FileIdentity::of(&open_in(directory, target, Access::Inspect)?)?
                 == FileIdentity::of(&original)?,

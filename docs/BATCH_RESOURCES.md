@@ -109,6 +109,8 @@ bwrap --unshare-user --uid 0 --gid 0 --tmpfs / \
 ```
 
 The check uses GNU sed 4.10 under `LC_ALL=C` and an isolated `SEDX_HOME`.
+It uses `cc` to inject a concurrent write or an I/O error during rewrite
+synchronization.
 Its main fixture uses `s/old_name/new_name/g`. The `s` command substitutes
 `new_name` for `old_name` on every line, with `/` as the separator and
 `g` replacing both occurrences in an input like `old_name old_name\n`.

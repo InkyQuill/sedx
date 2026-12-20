@@ -54,26 +54,33 @@ impl PreparedRewrite {
         self.original.open()
     }
 
-    fn verified_target(&self, directory: &File, path: &Path) -> Result<File> {
-        let mut original = BufReader::new(self.original.open()?);
+    fn open_target(&self, directory: &File, path: &Path) -> Result<File> {
         let target = path_policy::open_edit_target_in(directory, path)
             .with_context(|| format!("Cannot recheck {} after preview", visible_path(path)))?;
-        let mut current = BufReader::new(target);
         anyhow::ensure!(
             path_policy::FileIdentity::of(directory)? == self.input_binding.parent
-                && path_policy::FileIdentity::of(current.get_ref())? == self.input_binding.file
-                && same_bytes(&mut original, &mut current)?,
+                && path_policy::FileIdentity::of(&target)? == self.input_binding.file,
             "{} changed after preview. Run sedx again.",
             visible_path(path)
         );
-        let mut target = current.into_inner();
-        target.rewind()?;
         Ok(target)
+    }
+
+    fn verify_original(original: &ClosedScratch, target: &File, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            same_bytes(
+                &mut BufReader::new(original.open()?),
+                &mut BufReader::new(target),
+            )?,
+            "{} changed after preview. Run sedx again.",
+            visible_path(path)
+        );
+        Ok(())
     }
 
     pub fn verify(&self, path: &Path) -> Result<()> {
         let directory = path_policy::open_output_parent(path)?;
-        self.verified_target(&directory, path)?;
+        Self::verify_original(&self.original, &self.open_target(&directory, path)?, path)?;
         self.rewritten.open()?;
         Ok(())
     }
@@ -119,13 +126,19 @@ impl PreparedRewrite {
         } else {
             None
         };
-        let target = self.verified_target(&directory, path)?;
+        let target = self.open_target(&directory, path)?;
+        let verify_original = |target: &File| Self::verify_original(&self.original, target, path);
         if let Some(stage) = local_stage {
-            stage.persist(target, &directory, path, |file| {
-                self.rewritten.verify_contents(file)
-            })
+            stage.persist(
+                target,
+                &directory,
+                path,
+                |file| self.rewritten.verify_contents(file),
+                verify_original,
+            )
         } else {
-            self.rewritten.persist(target, &directory, path)
+            self.rewritten
+                .persist(target, &directory, path, verify_original)
         }
     }
 }
@@ -165,12 +178,24 @@ fn persist_rewrite(
     let target = path_policy::open_edit_target_in(&directory, path)?;
     anyhow::ensure!(
         path_policy::FileIdentity::of(&directory)? == input_binding.parent
-            && path_policy::FileIdentity::of(&target)? == input_binding.file
-            && same_bytes(original, &mut BufReader::new(&target))?,
+            && path_policy::FileIdentity::of(&target)? == input_binding.file,
         "{} changed while processing. Run sedx again.",
         visible_path(path)
     );
-    stage.persist(target, &directory, path, |_| Ok(()))
+    stage.persist(
+        target,
+        &directory,
+        path,
+        |_| Ok(()),
+        |target| {
+            anyhow::ensure!(
+                same_bytes(original, &mut BufReader::new(target))?,
+                "{} changed while processing. Run sedx again.",
+                visible_path(path)
+            );
+            Ok(())
+        },
+    )
 }
 
 // Keep output positions independent of the input addresses used by commands.

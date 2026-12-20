@@ -497,10 +497,21 @@ impl ClosedScratch {
         verify_hash(file, self.hash)
     }
 
-    pub(crate) fn persist(self, target: File, directory: &File, path: &Path) -> Result<()> {
+    pub(crate) fn persist(
+        self,
+        target: File,
+        directory: &File,
+        path: &Path,
+        verify_original: impl FnOnce(&File) -> Result<()>,
+    ) -> Result<()> {
         let hash = self.hash;
-        self.path
-            .persist(target, directory, path, |file| verify_hash(file, hash))
+        self.path.persist(
+            target,
+            directory,
+            path,
+            |file| verify_hash(file, hash),
+            verify_original,
+        )
     }
 }
 
@@ -589,7 +600,9 @@ mod tests {
         fs::write(&destination, b"original").unwrap();
         let target = File::open(&destination).unwrap();
         let parent = path_policy::open_output_parent(&destination).unwrap();
-        let error = replaced.persist(target, &parent, &destination).unwrap_err();
+        let error = replaced
+            .persist(target, &parent, &destination, |_| Ok(()))
+            .unwrap_err();
         assert!(format!("{error:#}").contains("was replaced"));
         assert_eq!(fs::read(destination).unwrap(), b"original");
     }

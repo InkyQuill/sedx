@@ -65,9 +65,10 @@ Other metadata such as timestamps, general extended attributes and Windows
 audit rules may differ. The replacement needs permission to create
 and rename files in its parent directory as well as access to edit the input.
 
-SedX synchronizes the prepared file after setting its metadata and before
-the rename. Errors at those steps leave the original path intact. Each
-successful rename publishes the full replacement. A process interruption can
+SedX sets the prepared file's metadata, synchronizes it, then rechecks the
+input bytes against the snapshot before renaming. Errors before the rename
+leave the original path intact. Each successful rename publishes the full
+replacement. A process interruption can
 leave earlier files in a batch updated and later files untouched. Ordinary
 edits do not synchronize the directory entries after the rename, so
 persistence of the new names after a system crash or power loss is not
