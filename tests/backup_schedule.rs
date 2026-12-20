@@ -169,3 +169,232 @@ fn registers_updates_runs_and_removes_a_native_cleanup_job() {
     checked(&mut schedule.action("disable"));
     assert!(checked(&mut schedule.action("status")).contains("Schedule: disabled"));
 }
+
+#[cfg(target_os = "linux")]
+mod mock_cron {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const CRONTAB: &str = r#"#!/bin/sh
+set -eu
+cd "$MOCK_CRON_DIR"
+case "$1" in
+    -l)
+        if [ -f change-on-read ]; then
+            read -r reads < change-on-read
+            printf '%s\n' "$((reads + 1))" > change-on-read
+            if [ "$reads" -eq 2 ]; then
+                printf '# concurrent change\n' >> table
+            fi
+        fi
+        if [ ! -f table ]; then
+            printf 'no crontab for mock\n' >&2
+            exit 1
+        fi
+        exec /bin/cat table
+        ;;
+    -)
+        : > attempted
+        case "$MOCK_CRON_OUTPUT" in
+            small) printf x >&2 ;;
+            stdout) /usr/bin/head -c 300000 /dev/zero ;;
+            stderr) /usr/bin/head -c 300000 /dev/zero >&2 ;;
+            both)
+                /usr/bin/head -c 300000 /dev/zero
+                /usr/bin/head -c 300000 /dev/zero >&2
+                ;;
+        esac
+        case "$MOCK_CRON_RESULT" in
+            close|reject-early) exec 0<&- ;;
+            *) /bin/cat > received ;;
+        esac
+        case "$MOCK_CRON_RESULT" in
+            reject|reject-early) printf 'mock crontab rejected update\n' >&2; exit 23 ;;
+            close) exit 0 ;;
+        esac
+        /bin/cp received table
+        ;;
+    *) exit 99 ;;
+esac
+"#;
+
+    struct MockCron {
+        directory: tempfile::TempDir,
+    }
+
+    impl MockCron {
+        fn new(table: Option<&str>) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let crontab = directory.path().join("crontab");
+            fs::write(&crontab, CRONTAB).unwrap();
+            fs::set_permissions(&crontab, fs::Permissions::from_mode(0o700)).unwrap();
+            let mock = Self { directory };
+            if let Some(table) = table {
+                fs::write(mock.path("table"), table).unwrap();
+            }
+            mock
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.directory.path().join(name)
+        }
+
+        fn action(&self, action: &str, noise: &str, result: &str) -> Output {
+            let output = Command::new("timeout")
+                .args(["--kill-after=1s", "2s", "env"])
+                .arg(format!("PATH={}", self.directory.path().display()))
+                .arg(env!("CARGO_BIN_EXE_sedx"))
+                .arg("--backup-dir")
+                .arg(self.path("backup store"))
+                .args(["backup", "schedule", action])
+                .env("MOCK_CRON_DIR", self.directory.path())
+                .env("MOCK_CRON_OUTPUT", noise)
+                .env("MOCK_CRON_RESULT", result)
+                .env("HOME", self.path("home"))
+                .env("XDG_CONFIG_HOME", self.path("config"))
+                .env("SEDX_HOME", self.path("state"))
+                .output()
+                .unwrap();
+            assert!(
+                !matches!(output.status.code(), None | Some(124 | 137)),
+                "{action} ({noise}, {result}) timed out or was killed: {}",
+                output.status
+            );
+            output
+        }
+
+        fn assert_update(&self, expected: &str) {
+            assert_eq!(
+                fs::read(self.path("received")).unwrap(),
+                expected.as_bytes()
+            );
+            assert_eq!(fs::read(self.path("table")).unwrap(), expected.as_bytes());
+        }
+
+        fn entry(&self) -> String {
+            let store = self.path("backup store");
+            let hash = blake3::hash(store.to_str().unwrap().as_bytes()).to_hex();
+            format!(
+                "0 0 * * * '{}' 'backup' 'maintenance' '--backup-dir' '{}' '--state-dir' '{}' # net.inkyquill.sedx-backup-{}\n",
+                env!("CARGO_BIN_EXE_sedx"),
+                store.display(),
+                self.path("state").display(),
+                &hash.as_str()[..24]
+            )
+        }
+    }
+
+    fn large_table() -> String {
+        format!(
+            "MAILTO=owner\n\n{}15 3 * * * /bin/true\n0 0 * * * /bin/true # net.inkyquill.sedx-backup-other\n",
+            "# row\n".repeat(50_000)
+        )
+    }
+
+    fn assert_success(output: Output, message: &str) {
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(message));
+    }
+
+    fn assert_failure(output: Output, diagnostic: &str) {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "missing {diagnostic:?} in stderr"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Schedule:"));
+    }
+
+    #[test]
+    fn updates_large_tables_with_output_before_input() {
+        let table = large_table();
+        for noise in ["small", "stderr", "stdout", "both"] {
+            let mock = MockCron::new(Some(&table));
+            let expected = format!("{table}{}", mock.entry());
+            assert_success(mock.action("enable", noise, "accept"), "Schedule: enabled");
+            mock.assert_update(&expected);
+        }
+    }
+
+    #[test]
+    fn replaces_and_removes_only_the_current_stores_job() {
+        let table = large_table();
+        let mock = MockCron::new(Some(&table));
+        let expected = format!("{table}{}", mock.entry());
+
+        assert_success(mock.action("enable", "both", "accept"), "Schedule: enabled");
+        assert_success(mock.action("enable", "both", "accept"), "Schedule: enabled");
+        mock.assert_update(&expected);
+        assert_success(mock.action("status", "none", "accept"), "Schedule: enabled");
+
+        assert_success(
+            mock.action("disable", "both", "accept"),
+            "Schedule: disabled",
+        );
+        mock.assert_update(&table);
+        assert_success(
+            mock.action("status", "none", "accept"),
+            "Schedule: disabled",
+        );
+    }
+
+    #[test]
+    fn preserves_scheduler_diagnostics_and_detects_incomplete_transfers() {
+        let table = large_table();
+        for (result, diagnostic) in [
+            ("reject", "mock crontab rejected update"),
+            ("reject-early", "mock crontab rejected update"),
+            ("close", "Broken pipe"),
+        ] {
+            let mock = MockCron::new(Some(&table));
+            let output = mock.action("enable", "stdout", result);
+            if result != "close" {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("exit status: 23"));
+            }
+            assert_failure(output, diagnostic);
+            assert_eq!(fs::read(mock.path("table")).unwrap(), table.as_bytes());
+            if result == "reject" {
+                assert_eq!(
+                    fs::read(mock.path("received")).unwrap(),
+                    format!("{table}{}", mock.entry()).as_bytes()
+                );
+            } else {
+                assert!(!mock.path("received").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_to_overwrite_a_concurrently_changed_table() {
+        let table = large_table();
+        let mock = MockCron::new(Some(&table));
+        fs::write(mock.path("change-on-read"), "0\n").unwrap();
+        assert_failure(
+            mock.action("enable", "none", "accept"),
+            "Crontab changed during registration. Retry the command.",
+        );
+        assert!(!mock.path("attempted").exists());
+        assert_eq!(
+            fs::read(mock.path("table")).unwrap(),
+            format!("{table}# concurrent change\n").as_bytes()
+        );
+    }
+
+    #[test]
+    fn registers_the_first_job_in_missing_and_empty_tables() {
+        for table in [None, Some("")] {
+            let mock = MockCron::new(table);
+            assert_success(
+                mock.action("enable", "small", "accept"),
+                "Schedule: enabled",
+            );
+            mock.assert_update(&mock.entry());
+        }
+    }
+}
