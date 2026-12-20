@@ -82,6 +82,20 @@ impl EnhancedRegexError {
 
     /// Classify the regex error into a specific type
     fn classify_error(error_msg: &str, pattern: &str, flavor: RegexFlavor) -> RegexErrorType {
+        // The compiler includes the pattern in its message. Classify counted
+        // repetitions using the error text, before looking for other delimiters.
+        if error_msg.lines().next_back().is_some_and(|line| {
+            line.starts_with("error: repetition ")
+                || line.starts_with("error: invalid repetition count ")
+                || line == "error: unclosed counted repetition"
+                || line == "error: decimal literal invalid"
+        }) {
+            return RegexErrorType::InvalidQuantifier {
+                message: error_msg.to_string(),
+                position: find_invalid_quantifier(pattern),
+            };
+        }
+
         let lower_msg = error_msg.to_lowercase();
 
         // Check for unclosed delimiters
@@ -477,51 +491,128 @@ fn extract_escape_at(pattern: &str, pos: usize) -> String {
     }
 }
 
-/// Helper: Find invalid quantifier positions
+/// Locate an invalid quantifier after the regex engine has rejected the pattern.
 fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
-    let chars: Vec<char> = pattern.chars().collect();
+    let mut chars = pattern.chars().enumerate().peekable();
+    let mut class_depth = 0;
+    let mut needs_operand = true;
+    let mut verbose = false;
+    let mut group_modes = Vec::new();
 
-    for i in 0..chars.len() {
-        match chars[i] {
-            '*' | '+' | '?' => {
-                // Check if there's something before to repeat
-                if i == 0 {
-                    return Some(i);
-                }
-                // Check if preceded by an opening parenthesis or alternation
-                if i > 0 && (chars[i - 1] == '(' || chars[i - 1] == '|') {
-                    return Some(i);
+    // Each character is consumed at most once, including digits and whitespace
+    // inside counted repeats. A malformed repeat ends the scan at its opener.
+    loop {
+        skip_regex_whitespace(&mut chars, verbose, false);
+        let (position, ch) = chars.next()?;
+        match ch {
+            '\\' => {
+                let escape = chars.next().map(|(_, ch)| ch);
+                let braced_escape = matches!(escape, Some('p' | 'P' | 'x' | 'u' | 'U'))
+                    || (escape == Some('b')
+                        && matches!(chars.clone().nth(1), Some((_, 'a'..='z' | 'A'..='Z' | '-'))));
+                if braced_escape && chars.next_if(|&(_, ch)| ch == '{').is_some() {
+                    chars.by_ref().find(|&(_, ch)| ch == '}');
                 }
             }
-            '{' => {
-                // Check for invalid brace quantifier syntax
-                // This is a simplified check
-                let rest: String = chars[i..].iter().collect();
-                if !rest.starts_with("{0}")
-                    && !rest.starts_with("{1")
-                    && !rest.contains(',')
-                    && !rest.starts_with("{0,")
-                    && !rest.starts_with("{1,")
-                    && !rest.starts_with("{2,")
-                    && !rest.starts_with("{3,")
-                    && !rest.starts_with("{4,")
-                    && !rest.starts_with("{5,")
-                    && !rest.starts_with("{6,")
-                    && !rest.starts_with("{7,")
-                    && !rest.starts_with("{8,")
-                    && !rest.starts_with("{9,")
-                {
-                    // Check if it's a valid quantifier like {3}, {3,}, {3,5}
-                    if rest.find('}').is_none_or(|position| position < 2) {
-                        return Some(i);
+            '[' => {
+                class_depth += 1;
+                // A leading ']' is a class member, including after negation.
+                skip_regex_whitespace(&mut chars, verbose, false);
+                chars.next_if(|&(_, ch)| ch == '^');
+                skip_regex_whitespace(&mut chars, verbose, false);
+                chars.next_if(|&(_, ch)| ch == ']');
+            }
+            ']' if class_depth > 0 => class_depth -= 1,
+            _ if class_depth > 0 => continue,
+            '(' => {
+                let outer_mode = verbose;
+                skip_regex_whitespace(&mut chars, verbose, false);
+                if let Some((question, _)) = chars.next_if(|&(_, ch)| ch == '?') {
+                    if matches!(chars.peek(), Some((_, ')'))) {
+                        return Some(question);
                     }
+                    if matches!(chars.peek(), Some((_, 'P' | '<'))) {
+                        chars.by_ref().find(|&(_, ch)| ch == '>');
+                    } else {
+                        let mut enable_flag = true;
+                        let scoped = loop {
+                            skip_regex_whitespace(&mut chars, outer_mode, false);
+                            match chars.next()?.1 {
+                                '-' => enable_flag = false,
+                                'x' => verbose = enable_flag,
+                                ')' => break false,
+                                ':' => break true,
+                                _ => {}
+                            }
+                        };
+                        if !scoped {
+                            needs_operand = true;
+                            continue;
+                        }
+                    }
+                }
+                group_modes.push(outer_mode);
+                needs_operand = true;
+                continue;
+            }
+            ')' => verbose = group_modes.pop().unwrap_or(false),
+            '|' => {
+                needs_operand = true;
+                continue;
+            }
+            '*' | '+' | '?' | '{' if needs_operand => return Some(position),
+            '{' => {
+                let Some(min) = consume_repeat_count(&mut chars, verbose) else {
+                    return Some(position);
+                };
+                if chars.next_if(|&(_, ch)| ch == ',').is_some() {
+                    skip_regex_whitespace(&mut chars, verbose, true);
+                    if !matches!(chars.peek(), Some((_, '}')))
+                        && consume_repeat_count(&mut chars, verbose).is_none_or(|max| max < min)
+                    {
+                        return Some(position);
+                    }
+                }
+                if chars.next_if(|&(_, ch)| ch == '}').is_none() {
+                    return Some(position);
                 }
             }
             _ => {}
         }
+        needs_operand = false;
     }
+}
 
-    None
+fn consume_repeat_count(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    verbose: bool,
+) -> Option<u32> {
+    skip_regex_whitespace(chars, verbose, true);
+    let (_, first) = chars.next_if(|&(_, ch)| ch.is_ascii_digit())?;
+    let mut count = first.to_digit(10)?;
+    skip_regex_whitespace(chars, verbose, false);
+    while let Some((_, digit)) = chars.next_if(|&(_, ch)| ch.is_ascii_digit()) {
+        count = count.checked_mul(10)?.checked_add(digit.to_digit(10)?)?;
+        skip_regex_whitespace(chars, verbose, false);
+    }
+    skip_regex_whitespace(chars, verbose, true);
+    Some(count)
+}
+
+fn skip_regex_whitespace(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    verbose: bool,
+    in_repeat: bool,
+) {
+    if verbose || in_repeat {
+        while let Some((_, ch)) =
+            chars.next_if(|&(_, ch)| ch.is_whitespace() || (verbose && ch == '#'))
+        {
+            if ch == '#' {
+                chars.by_ref().find(|&(_, ch)| ch == '\n');
+            }
+        }
+    }
 }
 
 /// Convert a regex error to a helpful anyhow::Error
@@ -600,6 +691,100 @@ mod tests {
         assert_eq!(find_invalid_quantifier("猫{"), Some(1));
         assert_eq!(find_invalid_quantifier("猫{}"), Some(1));
         assert_eq!(find_invalid_quantifier("猫{2}"), None);
+    }
+
+    #[test]
+    fn counted_repeat_scan_checks_only_the_current_repeat() {
+        for pattern in [
+            "a{0}",
+            "a{1}",
+            "a{2}",
+            "a{12}",
+            "a{2,}",
+            "a{12,}",
+            "a{2,5}",
+            "a{12,34}",
+            "a{ 2 , 5 }",
+            "a{4294967295}",
+        ] {
+            assert_eq!(find_invalid_quantifier(pattern), None, "{pattern}");
+        }
+        for (pattern, position) in [
+            ("a{", 1),
+            ("a{}", 1),
+            ("a{2", 1),
+            ("a{2,", 1),
+            ("a{x}", 1),
+            ("a{2x}", 1),
+            ("a{2,,3}", 1),
+            ("a{5,2}", 1),
+            ("a{a{2}", 1),
+            ("a{}b{2,3}", 1),
+            ("a{2}b{}", 5),
+            ("😀猫{}", 2),
+            ("猫{2}😀{}", 5),
+            (r"\{猫{}", 3),
+            ("[{}]猫{}", 5),
+            ("[^]{}]猫{}", 7),
+            (r"\b{5,2}", 2),
+            (r"\b{start}猫{}", 10),
+            (r"\p{Greek}猫{}", 10),
+            ("a{4294967296}", 1),
+            ("{2}", 0),
+            ("*", 0),
+            ("(+", 1),
+            ("a|?", 2),
+            ("(?:{2})", 3),
+            ("(?)", 1),
+            ("(?i){2}", 4),
+            ("(?x)a{2 #comment\n}猫{}", 19),
+            ("(?x:a{1 2})猫{}", 12),
+        ] {
+            assert_eq!(
+                find_invalid_quantifier(pattern),
+                Some(position),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn counted_repeat_error_keeps_the_character_offset_from_the_scan() {
+        for (pattern, position) in [
+            ("😀猫{2,", 2),
+            ("猫{2}😀{5,2}", 5),
+            ("猫{}a{2,3}", 1),
+            ("(?x)a{2 #comment\n}猫{}", 19),
+            (r"\{[{}]猫{a{2}", 7),
+            (r"\p{Greek}猫{4294967296}", 10),
+        ] {
+            let error = regex::Regex::new(pattern).unwrap_err();
+            let enhanced = EnhancedRegexError::from_regex_error(&error, pattern, RegexFlavor::PCRE);
+            assert!(
+                matches!(enhanced.error_type, RegexErrorType::InvalidQuantifier {
+                    position: Some(actual), ..
+                } if actual == position),
+                "{pattern}: {:?}",
+                enhanced.error_type,
+            );
+        }
+    }
+
+    #[test]
+    fn counted_repeat_scan_handles_long_patterns_without_compilation() {
+        let valid_prefix = "a{2,3}".repeat(32_000);
+        assert_eq!(
+            find_invalid_quantifier(&format!("{valid_prefix}猫{{2,")),
+            Some(valid_prefix.len() + 1)
+        );
+        assert_eq!(
+            find_invalid_quantifier(&format!("a{{{}", "0".repeat(200_000))),
+            Some(1)
+        );
+        assert_eq!(
+            find_invalid_quantifier(&format!("{}2,3}}", "a{".repeat(32_000))),
+            Some(1)
+        );
     }
 
     #[test]
