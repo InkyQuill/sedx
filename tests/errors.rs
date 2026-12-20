@@ -127,6 +127,68 @@ fn file_json_preserves_script_context_on_startup_failure() {
 }
 
 #[test]
+#[cfg(unix)]
+fn file_json_preserves_one_report_on_apply_failure() {
+    for mode in ["--streaming", "--no-streaming"] {
+        for dialect in ["-B", "-E"] {
+            for jobs in [&[][..], &["--jobs", "2"]] {
+                for interactive in [false, true] {
+                    for write_side in [false, true] {
+                        let root = TempDir::new().unwrap();
+                        let dir = root.path();
+                        write_file(dir, "f", "a\n");
+                        write_file(dir, "side", "old\n");
+                        write_file(dir, "blocked", "not a directory");
+                        let script = if write_side {
+                            "s/a/b/\nw side"
+                        } else {
+                            "s/a/b/"
+                        };
+                        let mut command = sedx_isolated(&dir.join("home"));
+                        command
+                            .current_dir(dir)
+                            .env("LC_ALL", "C")
+                            .args([dialect, mode, "--json", "--backup-dir", "blocked/backups"])
+                            .args(jobs);
+                        if interactive {
+                            command.arg("--interactive");
+                        }
+                        let result = command
+                            .args(["-e", script, "f"])
+                            .write_stdin("y\n")
+                            .timeout(std::time::Duration::from_secs(5))
+                            .assert()
+                            .code(1)
+                            .stderr(predicate::str::contains("blocked"))
+                            .stderr(
+                                predicate::str::contains("[y/N]").count(usize::from(interactive)),
+                            );
+                        let report: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        assert_eq!(report["expression"], script);
+                        assert_eq!(
+                            report["files"].as_array().unwrap().len(),
+                            usize::from(interactive),
+                        );
+                        assert_eq!(std::fs::read(dir.join("f")).unwrap(), b"a\n");
+                        let side = if write_side && jobs.is_empty() && !interactive {
+                            b"b\n".as_slice()
+                        } else {
+                            b"old\n"
+                        };
+                        assert_eq!(std::fs::read(dir.join("side")).unwrap(), side);
+                        assert_eq!(
+                            std::fs::read(dir.join("blocked")).unwrap(),
+                            b"not a directory",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn file_json_reports_configuration_and_script_validation_failures() {
     let root = TempDir::new().unwrap();
     let dir = root.path();

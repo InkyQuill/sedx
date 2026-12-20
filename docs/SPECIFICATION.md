@@ -203,6 +203,8 @@ In file mode, `--json` sends the file report to stdout. The resulting file and t
 
 If script loading, parsing or another startup check fails after SedX has identified a file-mode invocation, `--json` emits one report with `files: []`. SedX exits with status 1 and prints the cause to stderr. If a script file cannot be read, `expression` contains only the sources successfully loaded before that file, joined in command-line order. It is empty if the first source fails. After successful loading, startup failures report the full script in `expression`.
 
+If applying the prepared changes fails before a report is sent, file-mode `--json` emits one failure report with the full script and `files: []`. If an interactive preview has already been sent, SedX reports the failure on stderr and exits with status 1.
+
 In file mode, SedX defers default configuration creation and debug logging until file preparation completes. A script error during loading, parsing or preparation leaves the configuration and debug log untouched, including with `--no-backup --force`.
 
 File-mode `--json` also stages auxiliary script output under the shared scratch budget. A preparation failure leaves those destinations untouched. In an ordinary run without `--jobs` or `--interactive`, SedX publishes the staged output after startup checks and before applying input edits.

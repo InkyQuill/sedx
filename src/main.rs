@@ -877,13 +877,13 @@ fn report_apply_error(
     error: anyhow::Error,
     expression: &str,
     json: bool,
-    new_batch: bool,
+    batch: bool,
     preview_shown: bool,
 ) -> Result<ExitCode> {
-    if new_batch && !preview_shown {
-        report_file_error(&error, expression, json)
-    } else {
+    if preview_shown {
         Err(error)
+    } else {
+        report_startup_error(error, expression, json, batch)
     }
 }
 
