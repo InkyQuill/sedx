@@ -572,9 +572,9 @@ fn parse_command_at(
     {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
-    // Whitespace can be a substitution delimiter or part of a filename.
+    // Whitespace can be a delimiter or part of a filename or label.
     let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W')
-        || sed && matches!(char_at_pos, 'r' | 'R')
+        || sed && matches!(char_at_pos, 'r' | 'R' | ':' | 'b' | 't' | 'T')
     {
         cmd
     } else {
@@ -598,7 +598,7 @@ fn parse_command_at(
         'N' => commands::parse_next_append_at(cmd, pos, sed),
         'P' => commands::parse_print_first_line_at(cmd, pos, sed),
         'D' => commands::parse_delete_first_line_at(cmd, pos, sed),
-        ':' if pos == 0 => flow::parse_label(cmd),
+        ':' if pos == 0 => flow::parse_label_with_dialect(cmd, sed),
         'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos, sed),
         '=' => commands::parse_print_line_number_at(cmd, pos, sed),
         'l' => commands::parse_list_at(

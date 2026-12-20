@@ -205,11 +205,15 @@ pub(super) fn parse_substitution_at(
         )
     } else {
         let flags = flags.split_once('#').map_or(flags, |(flags, _)| flags);
-        let flags = flags.strip_suffix("\r\n").unwrap_or(flags);
+        // The CR in a physical CRLF can also be the closing delimiter.
+        let flags = flags
+            .strip_suffix("\r\n")
+            .or_else(|| flags.strip_suffix('\n'))
+            .unwrap_or(flags);
         if flags.contains('\r') {
             bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
         }
-        let flags = flags.trim_end();
+        let flags = if sed { flags } else { flags.trim_end() };
         if flags.contains(|ch: char| ch.is_whitespace() && !(sed && matches!(ch, ' ' | '\t'))) {
             bail!("unexpected content after substitution command (expected ';')");
         }

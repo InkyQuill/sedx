@@ -4862,6 +4862,9 @@ fn inline_comments_match_gnu_command_boundaries() {
     for (script, input, stdout, edited, printed, fallback) in [
         ("p#c", "a\n", "a\na\n", "a\n", &["a"][..], false),
         ("s/a/b/#c", "a\n", "b\n", "b\n", &[], false),
+        ("s/a/b/ \t#c", "a\n", "b\n", "b\n", &[], false),
+        ("s/a/b/g \t p#c", "a\n", "b\nb\n", "b\n", &["b"], false),
+        ("s/a/b/\r\ns/b/c/\t#c", "a\n", "c\n", "c\n", &[], false),
         ("b foo;:foo#c", "a\n", "a\n", "a\n", &[], true),
         ("/#/p #;d\ns/#/b/", "#\n", "#\nb\n", "b\n", &["#"], false),
         (
@@ -4885,38 +4888,64 @@ fn inline_comments_match_gnu_command_boundaries() {
         check_inline_comment_sources(&["-e", script], input, stdout, edited, printed, fallback);
     }
     for script in ["pX#c", "p\\#c", "s/a/b/X#c", "s/a/b#c", "{p#}"] {
-        let scratch = tempdir().unwrap();
-        let dir = scratch.path();
-        for dialect in ["-B", "-E"] {
-            if let Some(gnu) = gnu_text_output(dir, "C", dialect, &["-e", script], b"a\n", None) {
-                assert_eq!(gnu.status.code(), Some(1), "{script}: {gnu:?}");
-                assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
-            }
-            let path = dir.join("input");
-            for mode in MODES {
-                for preview in [false, true] {
-                    if preview && mode.flag().is_none() {
-                        continue;
-                    }
-                    fs::write(&path, "a\n").unwrap();
-                    let mut command = common::sedx_isolated(&dir.join("state"));
-                    command.args([dialect, "-e", script]);
-                    if let Some(flag) = mode.flag() {
-                        command.args([flag, "--no-backup", "--force", "input"]);
-                        command.args(preview.then_some("--dry-run"));
-                    }
-                    let output = run(&mut command, dir, "C", b"a\n").unwrap();
-                    assert_eq!(
-                        output.status.code(),
-                        Some(1),
-                        "{script} {mode:?}: {output:?}"
-                    );
-                    assert!(
-                        output.stdout.is_empty() && !output.stderr.is_empty(),
-                        "{output:?}"
-                    );
-                    assert_eq!(fs::read(&path).unwrap(), b"a\n");
+        check_rejected_inline_comment(script, 1);
+    }
+    for flag in ["", "g", "p"] {
+        for invalid in ['\r', '\u{b}', '\u{c}', '\u{a0}'] {
+            check_rejected_inline_comment(&format!("s/a/b/{flag}{invalid}#c"), 1);
+        }
+    }
+}
+
+#[test]
+fn inline_comments_preserve_literal_label_bytes() {
+    for (prefix, branch, expected) in [("", "b", "a\n"), ("s/a/b/;", "t", "b\n"), ("", "T", "a\n")]
+    {
+        let script = |target, label| format!("{prefix}{branch} {target}#c\nd\n:{label}#c");
+        let check = |script: &str| {
+            check_inline_comment_sources(&["-e", script], "a\n", expected, expected, &[], true);
+        };
+        check(&script("x \t", "\t x"));
+        for name in ["x\r", "\rx", "x\u{b}", "x\u{c}", "x\u{a0}", "x\\"] {
+            check(&script(name, name));
+            check_rejected_inline_comment(&script(name, "x"), 4);
+            check_rejected_inline_comment(&script("x", name), 4);
+        }
+    }
+}
+
+fn check_rejected_inline_comment(script: &str, gnu_status: i32) {
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    for dialect in ["-B", "-E"] {
+        if let Some(gnu) = gnu_text_output(dir, "C", dialect, &["-e", script], b"a\n", None) {
+            assert_eq!(gnu.status.code(), Some(gnu_status), "{script:?}: {gnu:?}");
+            assert!(gnu.stdout.is_empty() && !gnu.stderr.is_empty(), "{gnu:?}");
+        }
+        let path = dir.join("input");
+        for mode in MODES {
+            for preview in [false, true] {
+                if preview && mode.flag().is_none() {
+                    continue;
                 }
+                fs::write(&path, "a\n").unwrap();
+                let mut command = common::sedx_isolated(&dir.join("state"));
+                command.args([dialect, "-e", script]);
+                if let Some(flag) = mode.flag() {
+                    command.args([flag, "--no-backup", "--force", "input"]);
+                    command.args(preview.then_some("--dry-run"));
+                }
+                let output = run(&mut command, dir, "C", b"a\n").unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{script:?} {mode:?}: {output:?}"
+                );
+                assert!(
+                    output.stdout.is_empty() && !output.stderr.is_empty(),
+                    "{output:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), b"a\n");
             }
         }
     }
