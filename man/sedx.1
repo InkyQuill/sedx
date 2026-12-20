@@ -306,7 +306,7 @@ Insert \fItext\fR before line.
 .br
 Append \fItext\fR after line.
 .PP
-\fB[address]c\\text\fR
+\fB[address]c text\fR, \fB[address]c\\text\fR
 .br
 Change line to \fItext\fR.
 .RE
@@ -317,7 +317,7 @@ sedx '1i # Header' file.txt
 # Append footer at end
 sedx '$a # End of file' file.txt
 # Replace line 5 with new text
-sedx '5c\\New content here' file.txt
+sedx '5c New content here' file.txt
 .EE
 .RE
 .SS Command Grouping

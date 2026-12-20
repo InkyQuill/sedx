@@ -3286,6 +3286,115 @@ fn unreadable_script_source_stops_before_processing_input() {
 }
 
 #[test]
+fn inline_change_matches_gnu_in_every_script_source() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let file = dir.join("input");
+    let script_path = dir.join("change.sed");
+    let input = "a\nb\nc\n";
+    for (script, input, expected, fallback, locale) in [
+        ("c hello", "a\n", Some("hello\n"), false, "C"),
+        ("chello", "a", Some("hello\n"), false, "C"),
+        (" \tc \thello  ", "a\n", Some("hello  \n"), false, "C"),
+        ("c X;d#}", "a\n", Some("X;d#}\n"), false, "C"),
+        ("c\\ hello", "a\n", Some(" hello\n"), false, "C"),
+        ("c Grüß", "a\n", Some("Grüß\n"), false, "en_US.utf8"),
+        (r"c A\nB", "a\n", Some("A\nB\n"), false, "C"),
+        ("c A\\\nB", "a\n", Some("A\nB\n"), false, "C"),
+        ("1,2c X\n3d", input, Some("X\n"), false, "C"),
+        ("1,2!c X", input, Some("a\nb\nX\n"), false, "C"),
+        ("2c X", input, Some("a\nX\nc\n"), false, "C"),
+        ("/b/c X", input, Some("a\nX\nc\n"), false, "C"),
+        ("3,/z/c X", input, Some("a\nb\n"), false, "C"),
+        ("/z/c X", input, Some(input), false, "C"),
+        ("c X", "", Some(""), false, "C"),
+        ("2b;1c X", input, Some("X\nb\nc\n"), true, "C"),
+        ("1c\n", input, Some("\nb\nc\n"), false, "C"),
+        ("1c\\\n", input, Some("\nb\nc\n"), false, "C"),
+        ("1c\\", input, Some("b\nc\n"), false, "C"),
+        ("c", input, None, false, "C"),
+        ("1c \t", input, None, false, "C"),
+    ] {
+        fs::write(&script_path, script).unwrap();
+        for args in [vec![script], vec!["-e", script], vec!["-f", "change.sed"]] {
+            for dialect in [Dialect::Bre, Dialect::Ere] {
+                let status = i32::from(expected.is_none());
+                let expected_bytes = expected.unwrap_or_default().as_bytes();
+                let gnu_file = dir.join("gnu-input");
+                fs::write(&gnu_file, input).unwrap();
+                for source_file in [None, Some("gnu-input")] {
+                    if let Some(gnu) = gnu_text_output(
+                        dir,
+                        locale,
+                        dialect.sedx_flag(),
+                        &args,
+                        input.as_bytes(),
+                        source_file,
+                    ) {
+                        assert_eq!(gnu.status.code(), Some(status), "{script:?}: {gnu:?}");
+                        assert_eq!(gnu.stdout, expected_bytes, "{script:?}");
+                        assert_eq!(gnu.stderr.is_empty(), expected.is_some(), "{script:?}");
+                    }
+                }
+                assert_eq!(fs::read(&gnu_file).unwrap(), input.as_bytes());
+                for mode in MODES {
+                    let context = (script, &args, dialect, mode);
+                    let mut execute = common::sedx_isolated(&dir.join("state"));
+                    execute.arg(dialect.sedx_flag()).args(&args);
+                    if let Some(flag) = mode.flag() {
+                        fs::write(&file, input).unwrap();
+                        execute.args([flag, "--force", "--no-backup", "--json", "input"]);
+                    }
+                    let output = run(&mut execute, dir, locale, input.as_bytes()).unwrap();
+                    assert_eq!(
+                        output.status.code(),
+                        Some(status),
+                        "{context:?}: {output:?}"
+                    );
+                    assert_eq!(output.stderr.is_empty(), expected.is_some(), "{context:?}");
+                    if expected.is_none() {
+                        assert!(output.stdout.is_empty(), "{context:?}");
+                        assert!(
+                            String::from_utf8_lossy(&output.stderr)
+                                .contains("missing text for 'c' command"),
+                            "{context:?}: {output:?}"
+                        );
+                    }
+                    if let Some(flag) = mode.flag() {
+                        assert_eq!(
+                            fs::read(&file).unwrap(),
+                            expected.unwrap_or(input).as_bytes(),
+                            "{context:?}"
+                        );
+                        if expected.is_some() {
+                            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                            assert_eq!(
+                                report["files"][0]["is_streaming"],
+                                flag == "--streaming" && !fallback,
+                                "{context:?}"
+                            );
+                        }
+                        fs::write(&file, input).unwrap();
+                        let preview =
+                            run(execute.arg("--dry-run"), dir, locale, input.as_bytes()).unwrap();
+                        assert_eq!(
+                            preview.status.code(),
+                            Some(status),
+                            "{context:?}: {preview:?}"
+                        );
+                        assert_eq!(preview.stderr.is_empty(), expected.is_some(), "{context:?}");
+                        assert_eq!(preview.stdout, output.stdout, "{context:?}");
+                        assert_eq!(fs::read(&file).unwrap(), input.as_bytes(), "{context:?}");
+                    } else {
+                        assert_eq!(output.stdout, expected_bytes, "{context:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn script_file_text_stops_before_the_next_command() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
@@ -3732,6 +3841,10 @@ fn text_commands_keep_source_boundaries_after_mixed_prefixes() {
     for (script, expected, text) in [
         ("1a\\X\\", "1\nX\n2d\n2\n", "X\n2d"),
         ("1a\\X\\\n", "1\nX\n\n", "X\n"),
+        ("1c X;d", "X;d\n", "X;d"),
+        ("1c X\\", "X\n2d\n2\n", "X\n2d"),
+        ("1c X\\\n", "X\n\n", "X\n"),
+        ("1c\n", "\n", ""),
     ] {
         fs::write(dir.join("text.sed"), script).unwrap();
         for sources in [

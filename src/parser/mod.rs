@@ -11,7 +11,6 @@ use crate::command::{Address, Command, CommandText};
 use crate::terminal_text::visible;
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
-use std::ops::Range;
 
 pub(crate) const DEFAULT_LIST_WIDTH: usize = 70;
 
@@ -19,7 +18,6 @@ pub(crate) const DEFAULT_LIST_WIDTH: usize = 70;
 pub struct Parser {
     regex_flavor: RegexFlavor,
     list_width: usize,
-    script_file_ranges_from_tail: Vec<Range<usize>>,
     script_boundaries_from_tail: Vec<usize>,
 }
 
@@ -30,7 +28,6 @@ impl Parser {
         Self {
             regex_flavor,
             list_width: DEFAULT_LIST_WIDTH,
-            script_file_ranges_from_tail: Vec::new(),
             script_boundaries_from_tail: Vec::new(),
         }
     }
@@ -46,27 +43,13 @@ impl Parser {
         mut self,
         expression: &str,
         mut boundaries: Vec<usize>,
-        mut file_ranges: Vec<Range<usize>>,
     ) -> Self {
         // Lookahead and nested groups parse suffixes of the same script.
         for offset in &mut boundaries {
             *offset = expression.len() - *offset;
         }
-        for range in &mut file_ranges {
-            *range = expression.len() - range.end..expression.len() - range.start;
-        }
-        file_ranges.reverse();
         self.script_boundaries_from_tail = boundaries;
-        self.script_file_ranges_from_tail = file_ranges;
         self
-    }
-
-    fn is_script_file_byte(&self, offset_from_tail: usize) -> bool {
-        let ranges = &self.script_file_ranges_from_tail;
-        let index = ranges.partition_point(|range| range.end <= offset_from_tail);
-        ranges
-            .get(index)
-            .is_some_and(|range| range.contains(&offset_from_tail))
     }
 
     fn current_script_source<'a>(&self, input: &'a str) -> &'a str {
@@ -361,28 +344,18 @@ fn parse_commands<'a>(
         } else {
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
-            // The parser and group lookahead always visit suffixes of the script.
-            let in_script_file =
-                parser.is_some_and(|parser| parser.is_script_file_byte(input.len() - args_start));
-            // Only a physical LF can supply empty text at the end of a script file.
-            if in_script_file
-                && matches!(ch, 'a' | 'i' | 'c')
-                && source[args_start..]
+            if matches!(ch, 'a' | 'i' | 'c') {
+                // A physical LF supplies empty text. The synthetic LF
+                // between sources only separates commands.
+                if source[args_start..]
                     .trim_start_matches([' ', '\t'])
                     .is_empty()
-            {
-                bail!("missing text for '{ch}' command");
-            }
-            let text_args = args.trim_start_matches([' ', '\t']);
-            let insertion = matches!(ch, 'a' | 'i');
-            if insertion || ch == 'c' && (in_script_file || text_args.starts_with('\\')) {
-                let boundaries =
-                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
-                // A physical LF supplies an empty argument, while the
-                // synthetic LF joining script sources stands for source EOF.
-                if insertion && (text_args.is_empty() || boundaries.contains(&text_args.len())) {
+                {
                     bail!("missing text for '{ch}' command");
                 }
+                let text_args = args.trim_start_matches([' ', '\t']);
+                let boundaries =
+                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
                 let addr_part = &input[..pos];
                 if text_args == "\\" {
                     // The introducer reached EOF before any text was supplied.
@@ -574,7 +547,6 @@ fn parse_command_at(
         's' => substitution::parse_substitution_at(cmd, pos, parser),
         'i' => commands::parse_insert_at(cmd, pos, sed),
         'a' => commands::parse_append_at(cmd, pos, sed),
-        'c' => commands::parse_change_at(cmd, pos, sed),
         'd' => commands::parse_delete_at(cmd, pos, sed),
         'p' => commands::parse_print_at(cmd, pos, sed),
         'q' => commands::parse_quit_at(cmd, pos, sed),

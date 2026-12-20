@@ -165,39 +165,10 @@ pub(super) fn parse_append_at(cmd: &str, pos: usize, sed: bool) -> Result<Comman
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_change(cmd: &str) -> Result<Command> {
-    let pos = find_command_char(cmd)
-        .filter(|&(_, ch)| ch == 'c')
-        .map_or(cmd.len(), |(pos, _)| pos);
-    parse_change_at(cmd, pos, false)
-}
-
-pub(super) fn parse_change_at(cmd: &str, pos: usize, sed: bool) -> Result<Command> {
-    let Some((addr_part, text)) = super::split_at_command(cmd, pos, 'c')
-        .ok()
-        .and_then(|(address, rest)| Some((address, rest.strip_prefix('\\')?)))
-    else {
-        let suggestion = if cmd.contains('c') && !cmd.contains("c\\") {
-            Some(
-                "Change command requires a backslash after 'c':\n  Format: [address]c\\text\n  Example: 5,10c\\REPLACED LINES\n  Example: /pattern/c\\Line replacement",
-            )
-        } else {
-            None
-        };
-        return Err(anyhow!(
-            "{}",
-            format_parse_error(cmd, None, "invalid change command format", suggestion)
-        ));
-    };
-
-    let text = text.strip_prefix('\n').unwrap_or(text);
-
-    let range = parse_range(addr_part, sed)?;
-    let range = range.unwrap_or((Address::Any, Address::Any));
-
-    Ok(Command::Change {
-        text: super::decode_command_text(text, false)?.0,
-        range,
-    })
+    if !matches!(find_command_char(cmd), Some((_, 'c'))) {
+        return Err(anyhow!("expected a change command ('c')"));
+    }
+    super::parse_single_command(cmd)
 }
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
