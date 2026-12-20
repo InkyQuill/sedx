@@ -3,7 +3,7 @@ use crate::parser::address::parse_address_field;
 use crate::parser::errors::format_parse_error;
 use anyhow::{Result, anyhow, bail};
 
-pub(super) fn write_filename(operand: &str) -> &str {
+pub(super) fn line_filename(operand: &str) -> &str {
     let line = operand.split_once('\n').map_or(operand, |(line, _)| line);
     line.trim_start_matches([' ', '\t'])
 }
@@ -34,7 +34,11 @@ pub(super) fn parse_read_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Com
     let range = parse_address_field(address_part, sed, true)?;
 
     let filename_part = &rest_part[1..];
-    let filename = filename_part.trim();
+    let filename = if sed {
+        line_filename(filename_part)
+    } else {
+        filename_part.trim()
+    };
     if filename.is_empty() {
         bail!(
             "{}",
@@ -71,7 +75,7 @@ pub(super) fn parse_write_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Co
     let rest_part = &cmd[pos..];
     let range = parse_address_field(address_part, sed, false)?;
 
-    let filename = write_filename(&rest_part[1..]);
+    let filename = line_filename(&rest_part[1..]);
     if filename.is_empty() {
         bail!(
             "{}",
@@ -109,7 +113,11 @@ pub(super) fn parse_read_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Com
     let range = parse_address_field(address_part, sed, false)?;
 
     let filename_part = &rest_part[1..];
-    let filename = filename_part.trim();
+    let filename = if sed {
+        line_filename(filename_part)
+    } else {
+        filename_part.trim()
+    };
     if filename.is_empty() {
         bail!(
             "{}",
@@ -146,7 +154,7 @@ pub(super) fn parse_write_first_line_at(cmd: &str, pos: usize, sed: bool) -> Res
     let rest_part = &cmd[pos..];
     let range = parse_address_field(address_part, sed, false)?;
 
-    let filename = write_filename(&rest_part[1..]);
+    let filename = line_filename(&rest_part[1..]);
     if filename.is_empty() {
         bail!(
             "{}",

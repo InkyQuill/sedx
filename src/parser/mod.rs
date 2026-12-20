@@ -375,12 +375,12 @@ fn parse_commands<'a>(
             }
             let text_args = args.trim_start_matches([' ', '\t']);
             let insertion = matches!(ch, 'a' | 'i');
-            if insertion || ch == 'c' && (in_script_file || text_args.starts_with('\\')) {
+            if insertion || ch == 'c' && (sed || in_script_file || text_args.starts_with('\\')) {
                 let boundaries =
                     parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
                 // A physical LF supplies an empty argument, while the
                 // synthetic LF joining script sources stands for source EOF.
-                if insertion && (text_args.is_empty() || boundaries.contains(&text_args.len())) {
+                if text_args.is_empty() || boundaries.contains(&text_args.len()) {
                     bail!("missing text for '{ch}' command");
                 }
                 let addr_part = &input[..pos];
@@ -432,7 +432,7 @@ fn parse_commands<'a>(
                 input = rest;
                 continue;
             }
-            if matches!(ch, 'w' | 'W') || comma.is_some() && matches!(ch, 'r' | 'R') {
+            if matches!(ch, 'w' | 'W') || (sed || comma.is_some()) && matches!(ch, 'r' | 'R') {
                 // GNU reads the filename to LF or the end of the source.
                 let operand = &source[args_start..];
                 let end = args_start + operand.find('\n').unwrap_or(operand.len());
@@ -447,7 +447,8 @@ fn parse_commands<'a>(
                 input = &args[source_args.len() - rest.len()..];
                 continue;
             }
-            let has_literal_braces = matches!(ch, 'r' | 'R' | ':' | 'b' | 't' | 'T');
+            let is_flow = matches!(ch, ':' | 'b' | 't' | 'T');
+            let has_literal_braces = is_flow || matches!(ch, 'r' | 'R');
             // A trailing backslash in a label or filename cannot escape
             // the synthetic LF and absorb the next source's command.
             let trailing_end = if has_literal_braces {
@@ -479,20 +480,27 @@ fn parse_commands<'a>(
             };
             // Braced arguments can contain semicolons and can nest inside groups.
             let mut argument_depth = 0;
-            let ch_is_list = ch == 'l';
-            let separator = find_unescaped(trailing, |ch| {
+            // Label names do not use backslash quoting. Keep the comment
+            // marker visible even when the name ends in a backslash.
+            let flow_end = if is_flow {
+                trailing.find(['#', '\n']).unwrap_or(trailing.len())
+            } else {
+                trailing.len()
+            };
+            let allows_comment = !matches!(ch, 'r' | 'R' | 'c');
+            let separator = find_unescaped(&trailing[..flow_end], |ch| {
                 match ch {
                     '{' if has_literal_braces => argument_depth += 1,
                     '}' if argument_depth > 0 => argument_depth -= 1,
                     '}' => return depth != 0 || !has_literal_braces,
-                    '#' if ch_is_list => return true,
+                    '#' if allows_comment => return true,
                     ';' => return argument_depth == 0,
                     '\n' => return true,
                     _ => {}
                 }
                 false
             });
-            let end = trailing_end - trailing.len() + separator.unwrap_or(trailing.len());
+            let end = trailing_end - trailing.len() + separator.unwrap_or(flow_end);
             let rest = &input[end..];
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
@@ -564,8 +572,10 @@ fn parse_command_at(
     {
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
-    // Whitespace can be a substitution delimiter or part of a write filename.
-    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W') {
+    // Whitespace can be a substitution delimiter or part of a filename.
+    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W')
+        || sed && matches!(char_at_pos, 'r' | 'R')
+    {
         cmd
     } else {
         cmd.trim_end()
