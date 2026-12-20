@@ -1055,21 +1055,11 @@ pub(crate) fn create_scratch_spool(parent: &Path, expected: Option<FileIdentity>
     verify_scratch_parent(&directory, &path, expected)?;
     #[cfg(unix)]
     {
-        use rustix::fs::{AtFlags, fstat, statat};
-
         let name = OsStr::new(&name);
         let file = open_relative(&directory, name, Access::Edit, Some(0o600))?;
-        // Check the entry without reopening it for read access. The caller's
-        // umask may restrict permissions further than the requested mode.
-        let owned = fstat(&file)?;
-        let entry = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(
-            (entry.st_dev, entry.st_ino) == (owned.st_dev, owned.st_ino),
-            "Temporary spool was replaced: {}",
-            visible_path(&path)
-        );
         // Remove the name before writing any data. The open handle owns the spool.
-        unlink_child(&directory, name, 0)?;
+        unlink_owned_child(&directory, name, &file)
+            .with_context(|| format!("Cannot unlink temporary spool: {}", visible_path(&path)))?;
         Ok(file)
     }
     #[cfg(windows)]
@@ -1641,13 +1631,24 @@ pub(crate) fn probe_output_parent(directory: &File, path: &Path) -> Result<()> {
     let file = open_relative(directory, name, Access::Probe, Some(0o600))
         .with_context(|| format!("Cannot create script output: {}", visible_path(path)))?;
     #[cfg(unix)]
-    clean_owned_stage(
-        directory,
-        &path.with_file_name(name),
-        FileIdentity::of(&file)?,
-    )
-    .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))?;
+    unlink_owned_child(directory, name, &file)
+        .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))?;
     drop(file);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlink_owned_child(directory: &File, name: &OsStr, file: &File) -> Result<()> {
+    use rustix::fs::{AtFlags, fstat, statat};
+
+    // Verify the name without opening another descriptor, even at RLIMIT_NOFILE.
+    let owned = fstat(file)?;
+    let entry = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    ensure!(
+        (entry.st_dev, entry.st_ino) == (owned.st_dev, owned.st_ino),
+        "Temporary entry was replaced"
+    );
+    unlink_child(directory, name, 0)?;
     Ok(())
 }
 
@@ -2013,6 +2014,59 @@ pub(crate) fn is_link(metadata: &Metadata) -> bool {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_probe_cleans_up_with_only_one_free_descriptor() -> Result<()> {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        const CHILD: &str = "SEDX_TEST_OUTPUT_PROBE_LIMIT";
+        if std::env::var_os(CHILD).is_some() {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("output");
+            let parent = open_output_parent(&path)?;
+            let mut held = Vec::new();
+            loop {
+                match File::open("/dev/null") {
+                    Ok(file) => held.push(file),
+                    Err(error) if error.raw_os_error() == Some(libc::EMFILE) => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            drop(
+                held.pop()
+                    .context("Expected a descriptor to free for the probe")?,
+            );
+            probe_output_parent(&parent, &path)?;
+            drop(held);
+            assert!(fs::read_dir(temp.path())?.next().is_none());
+            return Ok(());
+        }
+
+        let mut command = Command::new(std::env::current_exe()?);
+        command.env(CHILD, "1").args([
+            "--exact",
+            "path_policy::tests::output_probe_cleans_up_with_only_one_free_descriptor",
+        ]);
+        // SAFETY: The child hook only calls setrlimit and reads errno.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 32,
+                    rlim_max: 32,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
 
     #[test]
     fn parent_step_rejects_reparented_directory() -> Result<()> {

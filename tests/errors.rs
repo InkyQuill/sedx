@@ -947,3 +947,77 @@ fn branch_ranges_reject_invalid_addresses_and_undefined_labels_before_editing() 
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Result<()> {
+    use std::{fs, io, os::unix::process::CommandExt, process::Command};
+
+    for (count, limit) in [(15, 32), (520, 1024)] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for dialect in ["-B", "-E"] {
+                for existing in [false, true] {
+                    let temp = TempDir::new()?;
+                    let root = temp.path();
+                    fs::write(root.join("f"), b"a\n")?;
+                    let mut script = String::new();
+                    for i in 0..count {
+                        // Exercise all three ways to write a script output.
+                        let template = match i % 3 {
+                            0 => "w",
+                            1 => "W",
+                            _ => "s/a/a/w",
+                        };
+                        script.push_str(&format!("{template} out{i}\n"));
+                        if existing {
+                            fs::write(root.join(format!("out{i}")), b"old\n")?;
+                        }
+                    }
+                    fs::write(root.join("outputs.sed"), &script)?;
+                    let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                    command
+                        .current_dir(root)
+                        .env("LC_ALL", "C")
+                        .env("SEDX_HOME", root.join("state"))
+                        .env("TMPDIR", root)
+                        .args([dialect, mode, "--json", "-f", "outputs.sed", "f"]);
+                    // SAFETY: The child hook only calls setrlimit and reads errno.
+                    unsafe {
+                        command.pre_exec(move || {
+                            let limit = libc::rlimit {
+                                rlim_cur: limit,
+                                rlim_max: limit,
+                            };
+                            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                                Ok(())
+                            } else {
+                                Err(io::Error::last_os_error())
+                            }
+                        });
+                    }
+                    let output = command.output()?;
+                    assert!(
+                        output.status.success(),
+                        "{count} {mode} {dialect} {existing}: {output:?}"
+                    );
+                    assert!(output.stderr.is_empty(), "{output:?}");
+                    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                    assert_eq!(report["expression"], script);
+                    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+                    for i in 0..count {
+                        assert_eq!(fs::read(root.join(format!("out{i}")))?, b"a\n");
+                    }
+                    assert_eq!(fs::read(root.join("f"))?, b"a\n");
+                    assert!(!fs::read_dir(root)?.any(|entry| {
+                        entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".sedx-")
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}

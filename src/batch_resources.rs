@@ -147,10 +147,7 @@ fn volume<'a>(
 // addition to script streams.
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn worker_descriptor_limit(
-    commands: &[crate::command::Command],
-    defer_outputs: bool,
-) -> Result<usize> {
+pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> Result<usize> {
     use crate::command::Command;
     use std::collections::HashSet;
     fn collect<'a>(
@@ -184,8 +181,7 @@ pub(crate) fn worker_descriptor_limit(
     let mut reads = HashSet::new();
     let mut writes = HashSet::new();
     collect(commands, &mut reads, &mut writes);
-    let output_fds = writes.len() * if defer_outputs { 2 } else { 1 };
-    let needed = inherited + reads.len() + output_fds + 12;
+    let needed = inherited + reads.len() + writes.len() + 12;
     ensure!(
         needed as u128 <= u128::from(limit),
         "Batch needs room for {needed} open descriptors, but the process limit is {limit}. Raise the open-file limit or simplify the script."
@@ -197,10 +193,7 @@ pub(crate) fn worker_descriptor_limit(
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code, reason = "used by the CLI build of this module")]
-pub(crate) fn worker_descriptor_limit(
-    _commands: &[crate::command::Command],
-    _defer_outputs: bool,
-) -> Result<usize> {
+pub(crate) fn worker_descriptor_limit(_commands: &[crate::command::Command]) -> Result<usize> {
     Ok(usize::MAX)
 }
 
@@ -313,6 +306,51 @@ pub(crate) struct ScratchFile<P = path_policy::ScratchPath> {
     length: u64,
 }
 
+/// The stdio writer keeps the scratch inode open. Keep only the verified
+/// path and its space reservation here so each writer costs one descriptor.
+pub(crate) struct ScratchOutput {
+    path: path_policy::ScratchPath,
+    reservation: Reservation,
+    length: u64,
+}
+
+impl ScratchOutput {
+    pub(crate) fn new(parent: &Path, budget: &ScratchBudget) -> Result<(Self, File)> {
+        let ScratchFile {
+            file,
+            path,
+            reservation,
+            length,
+            ..
+        } = ScratchFile::new(parent, budget)?;
+        // Keep the creation handle until the first writer opens the same inode.
+        let writer = path.reopen(true);
+        drop(file);
+        let writer = writer?;
+        Ok((
+            Self {
+                path,
+                reservation,
+                length,
+            },
+            writer,
+        ))
+    }
+
+    pub(crate) fn reopen(&self) -> io::Result<File> {
+        self.path.reopen(true).map_err(io::Error::other)
+    }
+
+    pub(crate) fn reserve_through(&mut self, length: u64) -> io::Result<()> {
+        let length = length.max(self.length);
+        let block = self.reservation.block;
+        let extra_blocks = length.div_ceil(block) - self.length.div_ceil(block);
+        self.reservation.grow(extra_blocks.saturating_mul(block))?;
+        self.length = length;
+        Ok(())
+    }
+}
+
 impl ScratchFile {
     pub(crate) fn new(parent: &Path, budget: &ScratchBudget) -> Result<Self> {
         Self::reserve_then_create(parent, budget, || {
@@ -388,15 +426,6 @@ impl<P> ScratchFile<P> {
 
     fn allocation(&self, bytes: u64) -> u64 {
         bytes.div_ceil(self.block).saturating_mul(self.block)
-    }
-
-    // A buffered writer with its own descriptor can grow this file later.
-    pub(crate) fn reserve_through(&mut self, length: u64) -> io::Result<()> {
-        let length = length.max(self.length);
-        self.reservation
-            .grow(self.allocation(length) - self.allocation(self.length))?;
-        self.length = length;
-        Ok(())
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]

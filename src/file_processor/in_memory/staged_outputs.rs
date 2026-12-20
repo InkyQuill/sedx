@@ -1,4 +1,4 @@
-use crate::batch_resources::{ScratchBudget, ScratchFile};
+use crate::batch_resources::{ScratchBudget, ScratchOutput};
 use crate::path_policy::{self, FileIdentity};
 use crate::terminal_text::visible_path;
 use anyhow::{Context, Result, ensure};
@@ -52,7 +52,7 @@ enum DestinationSnapshot {
 
 pub(super) struct StagedOutputs {
     budget: ScratchBudget,
-    files: Vec<ScratchFile>,
+    files: Vec<ScratchOutput>,
     by_key: HashMap<OutputKey, usize>,
     destinations: Vec<(PathBuf, DestinationSnapshot, usize)>,
 }
@@ -98,16 +98,15 @@ impl StagedOutputs {
                 },
             )
         };
-        let index = if let Some(&index) = self.by_key.get(&key) {
-            index
+        let (scratch, index) = if let Some(&index) = self.by_key.get(&key) {
+            (self.files[index].reopen()?, index)
         } else {
             let index = self.files.len();
-            self.files
-                .push(ScratchFile::new(&std::env::temp_dir(), &self.budget)?);
+            let (output, writer) = ScratchOutput::new(&std::env::temp_dir(), &self.budget)?;
+            self.files.push(output);
             self.by_key.insert(key, index);
-            index
+            (writer, index)
         };
-        let scratch = self.files[index].reopen()?;
         self.destinations.push((path.to_owned(), snapshot, index));
         Ok((scratch, index))
     }

@@ -11,8 +11,8 @@ for confirmation once without holding an open descriptor per input.
 - **Descriptors.** Linux checks the soft `RLIMIT_NOFILE` against the current
   count from `/proc/self/fd` (excluding the enumeration handle), plus one slot
   per distinct persistent `R` source and `w` or `W` destination, plus
-  12 slots for SedX. With `--jobs`, each script output also reserves a
-  descriptor for its staging file. The allowance covers report files, active
+  12 slots for SedX. A staged script output keeps its writer open through
+  publication and uses the same slot. The allowance covers report files, active
   processor and verification handles, archive locking, compression,
   directory traversal and up to two retained scratch directory handles.
   The operating system enforces open-file limits on other platforms and when

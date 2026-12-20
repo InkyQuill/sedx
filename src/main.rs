@@ -266,13 +266,12 @@ fn execute_command(
     let report_changes = can_rewrite || preview_selection;
     let supports_streaming = can_use_streaming(&commands);
 
-    let descriptor_limit =
-        match batch_resources::worker_descriptor_limit(&commands, jobs.is_some() && !dry_run) {
-            Ok(limit) => limit,
-            Err(error) => {
-                return report_processing_error(Path::new(&files[0]), &error, expression, json);
-            }
-        };
+    let descriptor_limit = match batch_resources::worker_descriptor_limit(&commands) {
+        Ok(limit) => limit,
+        Err(error) => {
+            return report_processing_error(Path::new(&files[0]), &error, expression, json);
+        }
+    };
     let scratch = ScratchBudget::default();
     let mut retained_paths = 0usize;
     let mut seen = HashSet::new();

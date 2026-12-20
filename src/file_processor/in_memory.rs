@@ -520,6 +520,7 @@ impl WriteOutputs {
         if let Some(staged) = &self.staged {
             staged.lock().expect("staged outputs lock").publish()?;
         }
+        self.outputs = Arc::default();
         self.staged = None;
         Ok(())
     }
@@ -539,7 +540,10 @@ impl WriteOutputs {
     #[allow(dead_code, reason = "used by the CLI build of this module")]
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.flush()?;
-        self.outputs = Arc::default();
+        // Staged writers keep the scratch inodes open until publication.
+        if self.staged.is_none() {
+            self.outputs = Arc::default();
+        }
         self.read_sources = Arc::default();
         Ok(())
     }
