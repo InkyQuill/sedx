@@ -402,6 +402,13 @@ pub(crate) fn validate_operand(path: &Path) -> Result<Option<Metadata>> {
         .transpose()
 }
 
+pub(crate) fn inspect_operand_identity(path: &Path) -> Result<Option<FileIdentity>> {
+    optional_operand(path, Access::Inspect)?
+        .as_ref()
+        .map(FileIdentity::of)
+        .transpose()
+}
+
 #[derive(Default)]
 pub(crate) struct ScriptParents(HashMap<String, Option<FileIdentity>>);
 

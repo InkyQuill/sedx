@@ -5131,6 +5131,148 @@ fn quit_flushes_side_outputs_before_returning_the_requested_status() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn quit_protects_positional_inputs_beyond_the_first_bad_operand() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    fs::create_dir(dir.join("directory")).unwrap();
+    fs::write(dir.join("input"), b"a\nb\n").unwrap();
+    fs::write(dir.join("later"), b"keep\n").unwrap();
+    fs::hard_link(dir.join("later"), dir.join("alias")).unwrap();
+    for dialect in ["-B", "-E"] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for jobs in [&[][..], &["--jobs", "2"][..]] {
+                for (script, code) in [
+                    ("w later\nq5", 1),
+                    ("W alias\nq5", 1),
+                    ("s/a/A/w alias\nq5", 1),
+                    ("q5\nw later", 5),
+                    ("q5\ns/a/A/w alias", 5),
+                    ("q5\nw absent", 5),
+                    ("w absent\nq5", 1),
+                ] {
+                    let output = run(
+                        common::sedx_isolated(&dir.join("state"))
+                            .args([dialect, mode, "--json"])
+                            .args(jobs)
+                            .args(["-e", script, "input", "directory", "later", "absent"]),
+                        dir,
+                        "C",
+                        b"",
+                    )
+                    .unwrap();
+                    assert_eq!(output.status.code(), Some(code), "{script}: {output:?}");
+                    assert_eq!(output.stderr.is_empty(), code == 5, "{script}: {output:?}");
+                    if code == 1 {
+                        assert!(
+                            String::from_utf8_lossy(&output.stderr)
+                                .contains("Script output refers to an input file"),
+                            "{script}: {output:?}"
+                        );
+                    }
+                    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    assert_eq!(
+                        report["files"].as_array().unwrap().len(),
+                        usize::from(code == 5)
+                    );
+                    assert_eq!(fs::read(dir.join("input")).unwrap(), b"a\nb\n");
+                    assert_eq!(fs::read(dir.join("later")).unwrap(), b"keep\n");
+                    assert_eq!(fs::read(dir.join("alias")).unwrap(), b"keep\n");
+                    assert!(!dir.join("absent").exists());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quit_defers_reading_positional_inputs_until_reached() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("input"), b"a\nb\n").unwrap();
+    let unreadable = dir.join("unreadable");
+    fs::write(&unreadable, b"keep\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o200)).unwrap();
+    if File::open(&unreadable).is_ok() {
+        return; // A privileged runner can read a write-only file.
+    }
+    fs::hard_link(&unreadable, dir.join("alias")).unwrap();
+    for dialect in ["-B", "-E"] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for jobs in [&[][..], &["--jobs", "2"][..]] {
+                for preview in [false, true] {
+                    for reached in [false, true] {
+                        let operands = if reached {
+                            ["unreadable", "input"]
+                        } else {
+                            ["input", "unreadable"]
+                        };
+                        let output = run(
+                            common::sedx_isolated(&dir.join("state"))
+                                .args([dialect, mode, "--json"])
+                                .args(jobs)
+                                .args(preview.then_some("--dry-run"))
+                                .args(["-e", "w output\nq5"])
+                                .args(operands),
+                            dir,
+                            "C",
+                            b"",
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            output.status.code(),
+                            Some(if reached { 1 } else { 5 }),
+                            "{output:?}"
+                        );
+                        assert_eq!(output.stderr.is_empty(), !reached, "{output:?}");
+                        if reached {
+                            assert!(
+                                String::from_utf8_lossy(&output.stderr)
+                                    .contains("Permission denied")
+                            );
+                        }
+                        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        assert_eq!(
+                            report["files"].as_array().unwrap().len(),
+                            usize::from(!reached)
+                        );
+                        let side = dir.join("output");
+                        if reached || preview {
+                            assert!(!side.exists());
+                        } else {
+                            assert_eq!(fs::read(&side).unwrap(), b"a\n");
+                            fs::remove_file(side).unwrap();
+                        }
+                    }
+                }
+                let output = run(
+                    common::sedx_isolated(&dir.join("state"))
+                        .args([dialect, mode, "--json"])
+                        .args(jobs)
+                        .args(["-e", "s/a/A/w alias\nq5", "input", "unreadable"]),
+                    dir,
+                    "C",
+                    b"",
+                )
+                .unwrap();
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("Script output refers to an input file"),
+                    "{output:?}"
+                );
+                assert_eq!(fs::read(dir.join("input")).unwrap(), b"a\nb\n");
+            }
+        }
+    }
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(unreadable).unwrap(), b"keep\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn quit_reports_a_stdout_write_failure() {
     use std::process::{Command, Stdio};
 

@@ -285,19 +285,19 @@ fn execute_command(
     let mut bindings = Vec::new();
     let mut sizes = Vec::new();
     let mut input_error = None;
-    for f in files {
-        let operand = PathBuf::from(f);
-        let (path, binding, metadata) = match path_policy::resolve_operand(&operand, jobs.is_some())
-        {
-            Ok(Some((path, binding, metadata))) => (path, Some(binding), Some(metadata)),
-            Ok(None) => (operand, None, None),
-            Err(error) if jobs.is_some() || has_quit => {
-                // An earlier quit can stop execution before this operand.
-                input_error = Some((operand, error));
-                break;
-            }
-            Err(error) => return Err(error),
-        };
+    let mut operands = files.iter().map(PathBuf::from);
+    for operand in operands.by_ref() {
+        let (path, binding, metadata) =
+            match path_policy::resolve_operand(&operand, jobs.is_some() && !has_quit) {
+                Ok(Some((path, binding, metadata))) => (path, Some(binding), Some(metadata)),
+                Ok(None) => (operand, None, None),
+                Err(error) if jobs.is_some() || has_quit => {
+                    // An earlier quit can stop execution before this operand.
+                    input_error = Some((operand, error));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
             retained_paths = retained_paths.saturating_add(2048 + 16 * path.as_os_str().len());
@@ -368,7 +368,11 @@ fn execute_command(
     let mut write_outputs = if dry_run {
         WriteOutputs::default()
     } else {
-        match WriteOutputs::for_files(&commands, &file_paths) {
+        let later_operands = input_error
+            .iter()
+            .map(|(path, _)| path.clone())
+            .chain(operands);
+        match WriteOutputs::for_files(&commands, &file_paths, later_operands, has_quit) {
             Ok(outputs) => outputs,
             Err((path, error)) => return report_processing_error(path, &error, expression, json),
         }

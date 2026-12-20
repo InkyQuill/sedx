@@ -454,6 +454,8 @@ impl WriteOutputs {
     pub(crate) fn for_files<'a>(
         commands: &[Command],
         paths: &'a [PathBuf],
+        later_operands: impl Iterator<Item = PathBuf>,
+        has_quit: bool,
     ) -> Result<Self, (&'a Path, anyhow::Error)> {
         let mut outputs = Self::default();
         if super::common::contains_external_write(commands) {
@@ -464,12 +466,33 @@ impl WriteOutputs {
                 if let Some(location) = path_policy::file_location(path).map_err(with_path)? {
                     input_locations.insert(location);
                 }
-                if path_policy::validate_operand(path)
+                let identity = if has_quit {
+                    path_policy::inspect_operand_identity(path).map_err(with_path)?
+                } else if path_policy::validate_operand(path)
                     .map_err(with_path)?
                     .is_some()
                 {
                     let input = path_policy::open_input(path).map_err(with_path)?;
-                    inputs.insert(path_policy::FileIdentity::of(&input).map_err(with_path)?);
+                    Some(path_policy::FileIdentity::of(&input).map_err(with_path)?)
+                } else {
+                    None
+                };
+                inputs.extend(identity);
+            }
+            // An earlier invalid operand can stop the batch, but must not
+            // remove later inputs from auxiliary-output protection.
+            for operand in later_operands {
+                match path_policy::resolve_operand(&operand, false) {
+                    Ok(Some((path, binding, _))) => {
+                        input_locations.insert(path);
+                        inputs.insert(binding.file);
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(location)) = path_policy::file_location(&operand) {
+                            input_locations.insert(location);
+                        }
+                    }
+                    Err(_) => {} // This operand also failed the input path policy.
                 }
             }
             outputs.inputs = Arc::new(inputs);
