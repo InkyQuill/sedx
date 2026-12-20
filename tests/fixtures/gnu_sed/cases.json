@@ -1140,8 +1140,7 @@
       "stdout": "",
       "stderr": ""
     },
-    "file": "a\r\nb",
-    "preserves_input": true
+    "file": ""
   },
   {
     "id": "record-partial-insert",

@@ -112,11 +112,11 @@ fn preview_and_confirmation_escape_reports_and_keep_file_bytes() {
         );
 
         let result = sedx_isolated(dir)
-            .args(["-E", mode, "--dry-run", "q"])
+            .args(["-E", mode, "--dry-run", "Q"])
             .arg(&path)
             .assert()
             .success();
-        assert!(report(&result.get_output().stdout).contains(&format!("{VISIBLE} old\n")));
+        assert!(report(&result.get_output().stdout).contains(&format!("L1: - {VISIBLE} old\n")));
     }
 }
 

@@ -189,9 +189,10 @@ Set `SEDX_GNU_SED` to an absolute executable path if necessary. The default
 locale is `C`. The runner uses the same decoder and command allowlist as the
 execution target. It compares exit status and stdout on stdin, then exit status
 and exact file bytes through `--no-streaming` and `--streaming` when the file
-channels are equivalent. Explicit output commands and `q`/`Q` are compared on
-stdin: GNU `sed -i` mixes explicit prints into the output file, while SedX reports
-them separately, and SedX has a distinct read-only quit contract. Successful runs
+channels are equivalent. Explicit output commands are compared on stdin because
+GNU `sed -i` writes explicit prints into the edited file, while SedX reports
+them separately in ordinary file mode. Quit tests also compare file truncation,
+preview, backups and exit status. Successful runs
 also compare stderr; status 1 or 2 must produce a diagnostic, although its wording
 may differ. Explicit `q`/`Q` exit codes can be silent. Each external process has
 a five-second timeout. PCRE cases are

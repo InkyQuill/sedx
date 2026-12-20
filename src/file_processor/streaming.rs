@@ -644,7 +644,7 @@ impl StreamProcessor {
         }
         reader.rewind()?;
         let mut output = BufReader::new(rewritten.reopen()?);
-        if self.rewrite_matches_input(&mut reader, &mut output)? {
+        if same_bytes(&mut reader, &mut output)? {
             diff.changes.clear();
             return Ok((diff, false));
         }
@@ -761,16 +761,10 @@ impl StreamProcessor {
                     .retain(|change| change.change_type != ChangeType::Unchanged);
             }
         }
-        let quit_flush = self.effects.quit_added_lf && !self.no_default_output;
-        if (quit_flush || !self.dry_run)
-            && !(self.preserve_filename_only_input && temp_file.metadata()?.len() == 0)
+        if !self.dry_run && !(self.preserve_filename_only_input && temp_file.metadata()?.len() == 0)
         {
             reader.rewind()?;
-            if self.rewrite_matches_input(&mut reader, &mut BufReader::new(stage.reopen(false)?))? {
-                if quit_flush {
-                    diff.changes.clear();
-                }
-            } else if !self.dry_run {
+            if !same_bytes(&mut reader, &mut BufReader::new(stage.reopen(false)?))? {
                 drop(temp_file);
                 reader.rewind()?;
                 persist_rewrite(stage, file_path, input_binding, &mut reader)?;
@@ -778,24 +772,6 @@ impl StreamProcessor {
         }
 
         Ok((diff, false))
-    }
-
-    fn rewrite_matches_input(
-        &self,
-        input: &mut (impl BufRead + Seek),
-        output: &mut BufReader<File>,
-    ) -> io::Result<bool> {
-        if self.effects.quit_added_lf && !self.no_default_output {
-            // Compare without the stdout-only flush. If other bytes changed,
-            // the complete output (including the LF) is the rewrite.
-            let len = output.get_ref().metadata()?.len();
-            if same_bytes(input, &mut (&mut *output).take(len - 1))? {
-                return Ok(true);
-            }
-            input.rewind()?;
-            output.rewind()?;
-        }
-        same_bytes(input, output)
     }
 
     pub fn process_reader_to_writer<R: BufRead, W: Write>(
@@ -1255,8 +1231,6 @@ impl StreamProcessor {
                 let has_append = !appended_after.is_empty();
                 let terminated = pattern_terminated || flush_on_quit;
                 if !self.no_default_output && !suppress_default_output {
-                    self.effects.quit_added_lf =
-                        flush_on_quit && !pattern_terminated && !has_append;
                     pattern_output_line = writer.next_line;
                     pattern_prefix = writer
                         .emit(&processed_line, terminated)
@@ -1301,7 +1275,6 @@ impl StreamProcessor {
                 if flush_on_quit && writer.pending_lf {
                     writer.inner.write_all(b"\n")?;
                     writer.pending_lf = false;
-                    self.effects.quit_added_lf = true;
                 }
                 if track_edits
                     && let (Some(edits), Some(output)) = (&mut self.pattern_edits, writer.next_line)
@@ -1364,6 +1337,7 @@ impl StreamProcessor {
         }
         self.preserve_filename_only_input = self.no_default_output
             && reported_filename
+            && !super::common::contains_quit(&self.commands)
             && unchanged_cycles
             && lines.peek().is_none();
 

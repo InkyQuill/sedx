@@ -12,21 +12,6 @@ pub(crate) fn visible_lines(text: &str) -> Cow<'_, str> {
     escape(text, true)
 }
 
-/// Render spooled records without losing the values of invalid UTF-8 bytes.
-#[allow(dead_code, reason = "used by CLI preview spooling")]
-pub(crate) fn write_visible_records(
-    mut writer: impl std::io::Write,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    for chunk in bytes.utf8_chunks() {
-        writer.write_all(visible_lines(chunk.valid()).as_bytes())?;
-        for byte in chunk.invalid() {
-            write!(writer, "\\x{byte:02x}")?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn visible_path(path: &Path) -> String {
     visible(&path.to_string_lossy()).into_owned()
 }

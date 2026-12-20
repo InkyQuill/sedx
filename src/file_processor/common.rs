@@ -321,8 +321,6 @@ fn commands_can_modify_files(commands: &[Command]) -> bool {
     for cmd in commands {
         match cmd {
             Command::Print { .. }
-            | Command::Quit { .. }
-            | Command::QuitWithoutPrint { .. }
             | Command::Next { .. }
             | Command::NextAppend { .. }
             | Command::PrintFirstLine { .. }
@@ -344,6 +342,14 @@ fn commands_can_modify_files(commands: &[Command]) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn contains_quit(commands: &[Command]) -> bool {
+    commands.iter().any(|command| match command {
+        Command::Quit { .. } | Command::QuitWithoutPrint { .. } => true,
+        Command::Group { commands, .. } => contains_quit(commands),
+        _ => false,
+    })
 }
 
 fn contains_explicit_print(commands: &[Command]) -> bool {
@@ -568,22 +574,21 @@ pub(super) struct FileEffects {
     pub listed: bool,
     pub input_read: bool,
     pub quit_status: Option<u8>,
-    pub quit_added_lf: bool,
 }
 
 impl FileEffects {
     pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
         // A list display cannot suppress a rewrite to an empty selection.
-        !(self.edited || quiet && self.selected)
-            && (self.quit_status.is_some()
-                || quiet && (self.metadata || self.listed && !can_rewrite_files(commands, quiet)))
+        quiet
+            && !(self.edited || self.selected)
+            && (self.metadata || self.listed && !can_rewrite_files(commands, quiet))
+            && !contains_quit(commands)
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
-        // Metadata alone has no selection. Reads and exits can suppress
+        // Metadata alone has no selection. Reads can suppress
         // physical input records even when the script also prints metadata.
-        preview_selection
-            && (!(self.metadata || self.listed) || self.input_read || self.quit_status.is_some())
+        preview_selection && (!(self.metadata || self.listed) || self.input_read)
     }
 }
 

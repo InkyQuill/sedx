@@ -386,13 +386,6 @@ fn pattern_changed(state: &CycleState, start: usize) -> bool {
                 .map(String::as_str))
 }
 
-// A quit-only flush is a stdout effect when the file bytes otherwise match.
-fn preserve_file_ending(original: &str, output: &mut String, quit_added_lf: bool) {
-    if quit_added_lf && output.strip_suffix('\n') == Some(original) {
-        output.pop();
-    }
-}
-
 fn render_records(records: &[Emission]) -> Result<String> {
     let mut bytes = Vec::new();
     let mut pending_lf = false;
@@ -867,7 +860,7 @@ impl FileProcessor {
             is_streaming: false,
             quit_status: effects.quit_status,
         };
-        let mut new_text = render_records(&output)?;
+        let new_text = render_records(&output)?;
         if let Some(writer) = read_only_output {
             writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
@@ -876,11 +869,6 @@ impl FileProcessor {
         if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
-        preserve_file_ending(
-            &content,
-            &mut new_text,
-            effects.quit_added_lf && !self.no_default_output,
-        );
         let mut diff = if content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
         } else {
@@ -920,12 +908,7 @@ impl FileProcessor {
 
         let (result, effects) = self.apply_source(&content, Some((file_path, &input)), None)?;
         self.write_outputs.flush()?;
-        let mut new_content = render_records(&result)?;
-        preserve_file_ending(
-            &content,
-            &mut new_content,
-            effects.quit_added_lf && !self.no_default_output,
-        );
+        let new_content = render_records(&result)?;
         if !self.dry_run
             && !effects.preserves_input(self.no_default_output, &self.commands)
             && content != new_content
@@ -1391,7 +1374,6 @@ impl FileProcessor {
                 if ranges.flush_on_quit
                     && let Some(Emission::Line(last)) = full_output.last_mut()
                 {
-                    ranges.effects.quit_added_lf = !last.terminated;
                     last.terminated = true;
                 }
                 break;
@@ -1402,6 +1384,7 @@ impl FileProcessor {
         self.hold_terminated = state.hold_terminated;
         // A filename report must not turn a no-op into a rewrite under -n.
         if reported_filename
+            && !super::common::contains_quit(&commands)
             && !contains_input_read(&commands)
             && full_output.is_empty()
             && suppressed_lines

@@ -115,36 +115,15 @@ fn print_with_quiet_emits_only_addressed_lines() {
 }
 
 #[test]
-fn quit_prints_then_stops() {
-    // `q` is a read-only command: it prints lines up to the quit point but
-    // must NOT modify the file on disk.
-    use tempfile::TempDir;
+fn addressed_quit_rewrites_the_file_through_the_selected_line() {
     let home = TempDir::new().unwrap();
-    let original = "line 1\nline 2\nline 3\n";
-    let file = common::write_file(home.path(), "in.txt", original);
-    let output = common::sedx_isolated(home.path())
+    let file = common::write_file(home.path(), "in.txt", "line 1\nline 2\nline 3\n");
+    common::sedx_isolated(home.path())
         .args(["2q", file.to_str().unwrap()])
         .assert()
         .success()
-        .get_output()
-        .stdout
-        .clone();
-    let stdout = String::from_utf8_lossy(&output);
-    // The printed output must contain the lines seen up to the quit point.
-    assert!(
-        stdout.contains("line 1"),
-        "stdout should contain 'line 1', got: {stdout:?}"
-    );
-    assert!(
-        stdout.contains("line 2"),
-        "stdout should contain 'line 2', got: {stdout:?}"
-    );
-    // File on disk must be completely unchanged.
-    assert_eq!(
-        common::read_file(&file),
-        original,
-        "q is read-only: file must not be modified"
-    );
+        .stdout(predicates::str::contains("L3: - line 3"));
+    assert_eq!(common::read_file(&file), "line 1\nline 2\n");
 }
 
 #[test]
@@ -1288,17 +1267,8 @@ fn cycle_exits_match_in_streaming_and_in_memory_file_edits() {
         (
             "aa\nbb\n", "s/a/X/p;", r"1c\Z", "\nn", "Z\nbb\n", "Xa\nZ\n", snapshots,
         ),
-        // GNU sed emits only aa (or nothing under -n). In SedX file mode
-        // the unreachable substitution and print cannot authorize a rewrite.
-        (
-            "aa\nbb\n",
-            "",
-            "q",
-            ";s/a/X/p",
-            "aa\nbb\n",
-            "aa\nbb\n",
-            &[][..],
-        ),
+        // Quit determines the rewrite before the substitution is reached.
+        ("aa\nbb\n", "", "q", ";s/a/X/p", "aa\n", "", &[][..]),
         (
             "aa\nbb\n", "s/a/X/p;", "q", ";s/b/Y/p", "Xa\n", "Xa\n", snapshots,
         ),
@@ -1411,6 +1381,13 @@ fn cycle_exit_reports_preserve_source_lines_after_n_append_and_quit() {
     let removed = |line_number, content| json!({"line_number": line_number, "change_type": "deleted", "content": content, "old_content": null});
     let replaced = |line_number, old_content, content| json!({"line_number": line_number, "change_type": "modified", "content": content, "old_content": old_content});
     for (script, input, quiet, changes) in [
+        ("q", "aa\nbb\n", false, vec![removed(2, "bb")]),
+        (
+            "Q",
+            "aa\nbb\n",
+            false,
+            vec![removed(1, "aa"), removed(2, "bb")],
+        ),
         (
             "s/a/X/;{q}",
             "aa\nbb\nXa\n",
@@ -1479,11 +1456,11 @@ fn cycle_exit_reports_quiet_quit_on_every_consumed_line() {
     let home = TempDir::new().unwrap();
     let input = "aa\nbb\ncc\n";
     for (script, output, deleted_lines, prints) in [
-        ("q", input, &[1, 2, 3][..], &[][..]),
-        ("{{1q}}", input, &[1, 2, 3][..], &[][..]),
-        ("{{3q}}", input, &[1, 2, 3][..], &[][..]),
-        ("N;q", input, &[1, 2, 3][..], &[][..]),
-        ("{N;{{q}}}", input, &[1, 2, 3][..], &[][..]),
+        ("q", "", &[1, 2, 3][..], &[][..]),
+        ("{{1q}}", "", &[1, 2, 3][..], &[][..]),
+        ("{{3q}}", "", &[1, 2, 3][..], &[][..]),
+        ("N;q", "", &[1, 2, 3][..], &[][..]),
+        ("{N;{{q}}}", "", &[1, 2, 3][..], &[][..]),
         ("1p;{{2q}};1p", "aa\naa\n", &[2, 3][..], &["aa", "aa"][..]),
         ("2p;{{2q}};p", "aa\nbb\n", &[3][..], &["aa", "bb"][..]),
         ("2p;{{2q}};3p", "bb\n", &[1, 3][..], &["bb"][..]),
@@ -1711,7 +1688,7 @@ fn cycle_exit_reports_quiet_input_reads_by_source_position() {
         ("{{n}}", "aa\n", "aa\n", &[1][..], &[][..]),
         ("{{N}}", "aa\n", "aa\n", &[1][..], &[][..]),
         ("n;n", repeated, repeated, &[1, 2, 3, 4][..], &[][..]),
-        ("N;{{q}}", unique, unique, &[1, 2, 3][..], &[][..]),
+        ("N;{{q}}", unique, "", &[1, 2, 3][..], &[][..]),
     ] {
         let expected: Vec<_> = input
             .lines()

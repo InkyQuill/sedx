@@ -15,6 +15,8 @@ A GNU sed invocation with a filename normally sends transformed text to stdout. 
 
 SedX uses `-i` for interactive confirmation. It stores backups in its backup store instead of writing adjacent `.bak` files. For the complete workflow, see [preview, apply, and restore](../README.md#quick-start).
 
+Use stdin to preview the output of a quit command. For example, `sedx -B 'q' < file.txt` prints through the first line and stops. Passing `file.txt` as a positional argument instead applies the same truncation as GNU `sed -i 'q' file.txt`. A capital `Q` skips the first line as well and can empty the file. Use `--dry-run` to see the file diff before applying it.
+
 Both tools replace the named file when an edit changes its content. Other
 hard links keep pointing to the original file. SedX keeps the same inode when
 the resulting bytes are unchanged and applies an edit only once per canonical

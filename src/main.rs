@@ -33,12 +33,12 @@ use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
 use std::thread;
-use terminal_text::{visible, visible_lines, visible_path, write_visible_records};
+use terminal_text::{visible, visible_lines, visible_path};
 
 fn main() -> ExitCode {
     match run().and_then(|status| {
@@ -261,12 +261,11 @@ fn execute_command(
             if !pattern.is_empty() && (dry_run || flags.write_filename.is_none()))
         });
     let can_rewrite = file_processor::common::can_rewrite_files(&commands, quiet);
-    let has_quit = contains_quit(&commands);
+    let has_quit = file_processor::common::contains_quit(&commands);
     // Retain the selection preview for quiet input-control scripts. Other
     // read-only scripts report only what they explicitly print.
-    let preview_selection = quiet
-        && !can_rewrite
-        && (has_quit || file_processor::common::contains_input_read(&commands));
+    let preview_selection =
+        quiet && !can_rewrite && file_processor::common::contains_input_read(&commands);
     let report_changes = can_rewrite || preview_selection;
     let supports_streaming = can_use_streaming(&commands);
 
@@ -356,7 +355,6 @@ fn execute_command(
     if let Err(error) = header {
         return report_processing_error(&temp_dir, &error.into(), expression, json);
     }
-    let mut output_spool: Option<ScratchSpool> = None;
 
     let max_mem_bytes =
         (config.processing.max_memory_mb.unwrap_or(100) as u64).saturating_mul(1024 * 1024);
@@ -394,16 +392,11 @@ fn execute_command(
         report_changes,
         preview_header,
         can_rewrite,
-        has_quit,
         preview_selection,
         scratch: &scratch,
-        temp_dir: &temp_dir,
         bindings: &bindings,
     };
-    let mut append_report = |index: usize,
-                             preview: Result<FilePreview>,
-                             output_spool: &mut Option<ScratchSpool>|
-     -> Result<Option<u8>> {
+    let mut append_report = |index: usize, preview: Result<FilePreview>| -> Result<Option<u8>> {
         let file_path = &file_paths[index];
         let (diff, changed, mut json_changes, prepared) = preview?;
         if let Some(prepared) = prepared {
@@ -418,24 +411,6 @@ fn execute_command(
             }
             DiffFormatter::write_json_file(&mut report, &diff, json_changes.as_mut())?;
         } else {
-            if let Some(output) = output_spool {
-                if diff.printed_lines.is_empty() && output.stream_position()? > 0 {
-                    output.rewind()?;
-                    if preview_header {
-                        let mut reader = BufReader::new(&mut *output);
-                        let mut record = Vec::new();
-                        while reader.read_until(b'\n', &mut record)? != 0 {
-                            write_visible_records(&mut report, &record)?;
-                            record.clear();
-                        }
-                    } else {
-                        io::copy(output, &mut report)?;
-                    }
-                    writeln!(report)?;
-                }
-                output.set_len(0)?;
-                output.rewind()?;
-            }
             if preview_header && report_changes && !diff.changes.is_empty() {
                 for line in &diff.printed_lines {
                     writeln!(report, "{line}")?;
@@ -493,10 +468,9 @@ fn execute_command(
                     use_streaming(size),
                     &PreviousRegex::default(),
                     &write_outputs,
-                    &mut None,
                 )
             },
-            |index, preview| append_report(index, Ok(preview), &mut None).map(|_| ()),
+            |index, preview| append_report(index, Ok(preview)).map(|_| ()),
         );
         if let Err((path, error)) = result {
             return report_processing_error(path, &error, expression, json);
@@ -522,14 +496,9 @@ fn execute_command(
             };
             let use_streaming = use_streaming(metadata.len());
 
-            let preview = preparation.file(
-                file_path,
-                use_streaming,
-                &previous_regex,
-                &write_outputs,
-                &mut output_spool,
-            );
-            quit_status = match append_report(index, preview, &mut output_spool) {
+            let preview =
+                preparation.file(file_path, use_streaming, &previous_regex, &write_outputs);
+            quit_status = match append_report(index, preview) {
                 Ok(status) => status,
                 Err(error) => return report_processing_error(file_path, &error, expression, json),
             };
@@ -559,7 +528,6 @@ fn execute_command(
     } else {
         input_status
     };
-    drop(output_spool);
     let has_changes = !files_to_apply.is_empty();
     let has_pending_work = has_changes || write_outputs.has_staged_outputs();
     let finish_report = || -> io::Result<_> {
@@ -719,10 +687,8 @@ struct Preparation<'a> {
     report_changes: bool,
     preview_header: bool,
     can_rewrite: bool,
-    has_quit: bool,
     preview_selection: bool,
     scratch: &'a ScratchBudget,
-    temp_dir: &'a Path,
     bindings: &'a HashMap<&'a Path, Option<path_policy::OperandBinding>>,
 }
 
@@ -733,7 +699,6 @@ impl Preparation<'_> {
         use_streaming: bool,
         previous_regex: &PreviousRegex,
         write_outputs: &WriteOutputs,
-        output_spool: &mut Option<ScratchSpool>,
     ) -> Result<FilePreview> {
         let Self {
             commands,
@@ -745,23 +710,14 @@ impl Preparation<'_> {
             report_changes,
             preview_header,
             can_rewrite,
-            has_quit,
             preview_selection,
             scratch,
-            temp_dir,
             ..
         } = *self;
         let binding = self.bindings[file_path];
         if !report_changes {
             (|| {
-                if !json && has_quit && output_spool.is_none() {
-                    *output_spool = Some(ScratchSpool::spool(temp_dir, scratch, None)?);
-                }
-                let mut sink = io::sink();
-                let mut writer = BufWriter::new(match output_spool {
-                    Some(file) => file as &mut dyn Write,
-                    None => &mut sink,
-                });
+                let mut writer = io::sink();
                 let diff = if use_streaming {
                     file_processor::StreamProcessor::with_regex_flavor(
                         commands.to_vec(),
@@ -792,8 +748,6 @@ impl Preparation<'_> {
                     fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
                         .0
                 };
-                writer.flush()?;
-                drop(writer);
                 Ok((diff, false, None, None))
             })()
         } else if use_streaming {
@@ -1011,14 +965,6 @@ fn can_use_streaming(commands: &[Command]) -> bool {
         }
     }
     true
-}
-
-fn contains_quit(commands: &[Command]) -> bool {
-    commands.iter().any(|command| match command {
-        Command::Quit { .. } | Command::QuitWithoutPrint { .. } => true,
-        Command::Group { commands, .. } => contains_quit(commands),
-        _ => false,
-    })
 }
 
 fn rollback(bm: &BackupManager, id: Option<String>, allow_legacy: bool) -> Result<()> {
