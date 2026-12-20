@@ -377,7 +377,10 @@ fn rejects_links_before_edits_backups_or_script_output() {
                 &[mode, "--no-backup", "--force", "s/.*/changed/", path],
                 None,
             );
-            reject(&[mode, "--dry-run", "--json", "s/.*/changed/", path], None);
+            reject(
+                &[mode, "--dry-run", "--json", "s/.*/changed/", path],
+                Some("s/.*/changed/"),
+            );
         }
         for command in ["r", "R", "w", "W"] {
             let expr = format!("{{ {{ {command} {path}\n}} }}");
@@ -1024,14 +1027,18 @@ fn trailing_separator_on_input_operand_rejects_directories_and_links() {
             ("link/", "Expected a directory without symlinks"),
             ("dangling/", "Expected a directory without symlinks"),
         ] {
-            sedx_isolated(&root)
+            let result = sedx_isolated(&root)
                 .current_dir(&root)
                 .env("LC_ALL", "C")
                 .args(["-B", "--json", mode, "s/x/y/", operand, "input"])
                 .assert()
                 .code(1)
-                .stdout("")
                 .stderr(predicate::str::contains(diagnostic));
+            let report: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+            assert_eq!(
+                report,
+                serde_json::json!({"expression": "s/x/y/", "files": []})
+            );
             assert_eq!(fs::read(&input).unwrap(), b"x\n");
         }
     }

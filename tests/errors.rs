@@ -169,6 +169,113 @@ fn file_json_reports_configuration_and_script_validation_failures() {
 }
 
 #[test]
+fn file_json_reports_invalid_input_operands_before_writes() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let home = dir.join("home");
+    let f = write_file(dir, "f", "a\n");
+    let side = write_file(dir, "side", "keep\n");
+    std::fs::create_dir(dir.join("directory")).unwrap();
+    let expression = "s/a/b/w side";
+    for dialect in ["-B", "-E"] {
+        for processor in ["--streaming", "--no-streaming"] {
+            for jobs in [&[][..], &["--jobs", "1"], &["--jobs", "2"]] {
+                for mode in [&[][..], &["--dry-run"], &["--interactive"]] {
+                    for inputs in [&["directory"][..], &["f", "directory"]] {
+                        let result = sedx_isolated(&home)
+                            .current_dir(dir)
+                            .env("LC_ALL", "C")
+                            .args([dialect, processor, "--json"])
+                            .args(jobs)
+                            .args(mode)
+                            .arg(expression)
+                            .args(inputs)
+                            .write_stdin("y\n")
+                            .timeout(std::time::Duration::from_secs(5))
+                            .assert()
+                            .code(1)
+                            .stderr(predicate::str::contains("directory"))
+                            .stderr(predicate::str::contains("[y/N]").not());
+                        let report: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        assert_eq!(
+                            report,
+                            serde_json::json!({"expression": expression, "files": []})
+                        );
+                        assert_eq!(std::fs::read(&f).unwrap(), b"a\n");
+                        assert_eq!(std::fs::read(&side).unwrap(), b"keep\n");
+                        assert!(!home.exists());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_json_config_creation_failure_leaves_script_outputs_untouched() {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let home = dir.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
+    match fs::create_dir(home.join("probe")) {
+        Ok(()) => {
+            eprintln!("skipping: the process can write to a mode-0555 directory");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+    }
+    let f = write_file(dir, "f", "a\n");
+    let side = dir.join("side");
+    for expression in ["w side", "W side", "s/a/b/w side"] {
+        for processor in ["--streaming", "--no-streaming"] {
+            for jobs in [&[][..], &["--jobs", "1"], &["--jobs", "2"]] {
+                for mode in [&[][..], &["--dry-run"], &["--interactive"]] {
+                    for existing in [false, true] {
+                        if existing {
+                            fs::write(&side, b"keep\n").unwrap();
+                        }
+                        let result = sedx_isolated(&home)
+                            .current_dir(dir)
+                            .env("LC_ALL", "C")
+                            .args(["-B", processor, "--json", "--no-backup", "--force"])
+                            .args(jobs)
+                            .args(mode)
+                            .args([expression, "f"])
+                            .write_stdin("y\n")
+                            .timeout(std::time::Duration::from_secs(5))
+                            .assert()
+                            .code(1)
+                            .stderr(predicate::str::contains("Permission denied"))
+                            .stderr(predicate::str::contains("[y/N]").not());
+                        let report: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        assert_eq!(
+                            report,
+                            serde_json::json!({"expression": expression, "files": []})
+                        );
+                        assert_eq!(fs::read(&f).unwrap(), b"a\n");
+                        if existing {
+                            assert_eq!(fs::read(&side).unwrap(), b"keep\n");
+                            fs::remove_file(&side).unwrap();
+                        } else {
+                            assert!(!side.exists());
+                        }
+                        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn startup_failures_keep_text_only_for_stdin_and_without_json() {
     let root = TempDir::new().unwrap();
     write_file(root.path(), "f", "a\n");

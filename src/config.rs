@@ -546,7 +546,8 @@ pub fn load_config_at(state_dir: &Path) -> Result<Config> {
     read_config_file(&path)
 }
 
-pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
+/// Read an existing configuration without creating the directory or defaults.
+pub(crate) fn read_config_at(state_dir: &Path) -> Result<Option<Config>> {
     let directory = crate::path_policy::resolve_system_directory_alias(
         &std::path::absolute(state_dir)?.join(".sedx"),
     );
@@ -559,7 +560,7 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
     };
     #[cfg(unix)]
     if !crate::path_policy::trusted_store_path(&directory, false).with_context(recovery_hint)? {
-        return Ok(Config::default());
+        return Ok(None);
     }
 
     let path = directory.join("config.toml");
@@ -570,15 +571,15 @@ pub(crate) fn read_config_at(state_dir: &std::path::Path) -> Result<Config> {
                 .with_context(recovery_hint)?;
             #[cfg(not(unix))]
             let _ = metadata;
-            read_config_file(&path)
+            read_config_file(&path).map(Some)
         }
-        Ok(None) => Ok(Config::default()),
+        Ok(None) => Ok(None),
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
         {
-            Ok(Config::default())
+            Ok(None)
         }
         #[cfg(unix)]
         Err(error) => Err(error).with_context(recovery_hint),

@@ -82,24 +82,19 @@ fn run() -> Result<ExitCode> {
             list_width,
             json,
         } => {
-            let config = if files.is_empty() {
-                load_config()
-            } else {
-                backup_manager::sedx_home().and_then(|home| config::read_config_at(&home))
-            };
-            if let Ok(config) = &config {
-                if files.is_empty() {
-                    start_debug_logging(config)?;
-                }
-                emit_compatibility_warnings(&expression, regex_flavor, config);
-            }
             let parser = Parser::new(regex_flavor)
                 .with_list_width(list_width)
                 .with_script_sources(&expression, script_boundaries);
             if files.is_empty() {
+                if let Ok(config) = load_config() {
+                    start_debug_logging(&config)?;
+                    emit_compatibility_warnings(&expression, regex_flavor, &config);
+                }
                 return execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run);
             } else {
-                let config = match config {
+                let config = match backup_manager::sedx_home()
+                    .and_then(|home| config::read_config_at(&home))
+                {
                     Ok(config) => config,
                     Err(error) => {
                         return report_startup_error(error, &expression, json, jobs.is_some());
@@ -233,8 +228,11 @@ fn execute_command(
     backup_dir: Option<String>,
     quiet: bool,
     json: bool,
-    config: config::Config,
+    config: Option<config::Config>,
 ) -> Result<ExitCode> {
+    let create_config = no_backup && config.is_none();
+    let config = config.unwrap_or_default();
+    emit_compatibility_warnings(expression, regex_flavor, &config);
     let backup_dir = backup_dir.or_else(|| config.backup.backup_dir.clone());
     let commands = match parser
         .parse(expression)
@@ -295,7 +293,7 @@ fn execute_command(
                     input_error = Some((operand, error));
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return report_startup_error(error, expression, json, false),
             };
         if seen.insert(path.clone()) {
             // Reserve for the coordinator and the backup/restore metadata copies.
@@ -381,7 +379,9 @@ fn execute_command(
         }
     };
     write_outputs.set_script_parents(parents);
-    if (interactive || jobs.is_some())
+    // Configuration creation and debug logging can fail after preparation.
+    // Keep script writes private until those startup checks succeed.
+    if (interactive || jobs.is_some() || create_config || config.processing.debug.unwrap_or(false))
         && !dry_run
         && file_processor::common::contains_external_write(&commands)
     {
@@ -524,7 +524,7 @@ fn execute_command(
     if quit_status.is_none()
         && let Some((path, error)) = input_error
     {
-        if jobs.is_none() {
+        if jobs.is_none() && !json {
             return Err(error);
         }
         return report_processing_error(&path, &error, expression, json);
@@ -535,7 +535,6 @@ fn execute_command(
         input_status
     };
     let has_changes = !files_to_apply.is_empty();
-    let has_pending_work = has_changes || write_outputs.has_staged_outputs();
     let finish_report = || -> io::Result<_> {
         if json {
             report.write_all(if report_count == 0 { b"]}" } else { b"]}\n" })?;
@@ -553,10 +552,19 @@ fn execute_command(
     if let Err(error) = start_debug_logging(&config) {
         return report_startup_error(error, expression, json, jobs.is_some());
     }
-    if no_backup && let Err(error) = config::ensure_complete_config() {
+    if create_config && let Err(error) = config::ensure_complete_config() {
         return report_startup_error(error, expression, json, jobs.is_some());
     }
 
+    // Ordinary runs publish script output before applying input edits.
+    if !interactive
+        && jobs.is_none()
+        && let Err(error) = write_outputs.publish()
+    {
+        return report_startup_error(error, expression, json, false);
+    }
+
+    let has_pending_work = has_changes || write_outputs.has_staged_outputs();
     if dry_run || !has_pending_work || interactive {
         io::copy(&mut report, &mut io::stdout().lock())?;
     }

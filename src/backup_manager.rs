@@ -807,7 +807,7 @@ impl BackupManager {
     }
 
     pub fn configured_at(directory: Option<String>, state_dir: &Path) -> Result<Self> {
-        let config = crate::config::read_config_at(state_dir)?;
+        let config = crate::config::read_config_at(state_dir)?.unwrap_or_default();
         crate::config::validate_config(&config)?;
         let policy = config.backup;
         if let Some(directory) = directory.or_else(|| policy.backup_dir.clone()) {

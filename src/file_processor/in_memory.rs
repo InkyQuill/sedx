@@ -516,10 +516,11 @@ impl WriteOutputs {
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]
-    pub(crate) fn publish(&self) -> Result<()> {
+    pub(crate) fn publish(&mut self) -> Result<()> {
         if let Some(staged) = &self.staged {
             staged.lock().expect("staged outputs lock").publish()?;
         }
+        self.staged = None;
         Ok(())
     }
 
