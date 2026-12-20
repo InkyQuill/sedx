@@ -951,12 +951,18 @@ fn branch_ranges_reject_invalid_addresses_and_undefined_labels_before_editing() 
 #[cfg(target_os = "linux")]
 #[test]
 fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Result<()> {
-    use std::{fs, io, os::unix::process::CommandExt, process::Command};
+    use std::{
+        fs, io,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
+        process::Command,
+    };
 
     for (count, limit) in [(15, 32), (520, 1024)] {
         for mode in ["--streaming", "--no-streaming"] {
             for dialect in ["-B", "-E"] {
-                for existing in [false, true] {
+                for (existing, mask) in [false, true].into_iter().flat_map(|existing| {
+                    [0o0200, 0o0400, 0o0600, 0o0077].map(move |mask| (existing, mask))
+                }) {
                     let temp = TempDir::new()?;
                     let root = temp.path();
                     fs::write(root.join("f"), b"a\n")?;
@@ -970,7 +976,9 @@ fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Re
                         };
                         script.push_str(&format!("{template} out{i}\n"));
                         if existing {
-                            fs::write(root.join(format!("out{i}")), b"old\n")?;
+                            let path = root.join(format!("out{i}"));
+                            fs::write(&path, b"old\n")?;
+                            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
                         }
                     }
                     fs::write(root.join("outputs.sed"), &script)?;
@@ -981,9 +989,10 @@ fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Re
                         .env("SEDX_HOME", root.join("state"))
                         .env("TMPDIR", root)
                         .args([dialect, mode, "--json", "-f", "outputs.sed", "f"]);
-                    // SAFETY: The child hook only calls setrlimit and reads errno.
+                    // SAFETY: These calls affect only the forked child before exec.
                     unsafe {
                         command.pre_exec(move || {
+                            libc::umask(mask);
                             let limit = libc::rlimit {
                                 rlim_cur: limit,
                                 rlim_max: limit,
@@ -998,14 +1007,22 @@ fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Re
                     let output = command.output()?;
                     assert!(
                         output.status.success(),
-                        "{count} {mode} {dialect} {existing}: {output:?}"
+                        "{count} {mode} {dialect} {existing} umask {mask:04o}: {output:?}"
                     );
                     assert!(output.stderr.is_empty(), "{output:?}");
                     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
                     assert_eq!(report["expression"], script);
                     assert_eq!(report["files"].as_array().unwrap().len(), 1);
                     for i in 0..count {
-                        assert_eq!(fs::read(root.join(format!("out{i}")))?, b"a\n");
+                        let path = root.join(format!("out{i}"));
+                        let expected_mode = if existing { 0o600 } else { 0o666 & !mask };
+                        assert_eq!(
+                            fs::metadata(&path)?.permissions().mode() & 0o777,
+                            expected_mode
+                        );
+                        // The child umask can remove owner read access from a new output.
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                        assert_eq!(fs::read(path)?, b"a\n");
                     }
                     assert_eq!(fs::read(root.join("f"))?, b"a\n");
                     assert!(!fs::read_dir(root)?.any(|entry| {

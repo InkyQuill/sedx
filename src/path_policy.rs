@@ -955,15 +955,23 @@ impl ScratchPath {
     fn create_in(directory: &File, path: PathBuf, parent: ScratchParent) -> Result<(File, Self)> {
         let file = create_restore_file_in(directory, &path)?;
         let binding = operand_binding(directory, &file)?;
-        Ok((
-            file,
-            Self {
-                binding,
-                path,
-                cleanup: true,
-                parent,
-            },
-        ))
+        let scratch = Self {
+            binding,
+            path,
+            cleanup: true,
+            parent,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Staged data must stay private and be reopenable under any umask.
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!("Cannot set permissions on {}", visible_path(&scratch.path))
+                })?;
+        }
+        Ok((file, scratch))
     }
 
     fn open_parent(&self) -> Result<File> {
@@ -1038,10 +1046,34 @@ impl ScratchPath {
 
     fn remove(&self) -> Result<()> {
         let directory = self.open_parent()?;
-        let Some(file) = open_restore_stage(&directory, &self.path)? else {
-            return Ok(());
-        };
-        if operand_binding(&directory, &file)? == self.binding {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, statat};
+            use rustix::io::Errno;
+
+            if FileIdentity::of(&directory)? != self.binding.parent {
+                return Ok(());
+            }
+            let name = literal_file_name(&self.path).context("Expected a file name")?;
+            // An error setting permissions can leave the file unreadable.
+            match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(entry) => {
+                    // Unix stat field widths vary by platform.
+                    #[allow(clippy::unnecessary_cast)]
+                    let identity = FileIdentity(entry.st_dev as u64, entry.st_ino as u64);
+                    if identity != self.binding.file {
+                        return Ok(());
+                    }
+                    unlink_child(&directory, name, 0)?;
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(windows)]
+        if let Some(file) = open_restore_stage(&directory, &self.path)?
+            && operand_binding(&directory, &file)? == self.binding
+        {
             remove_file_in(&directory, &file, &self.path)?;
         }
         Ok(())
@@ -2107,6 +2139,29 @@ mod tests {
         assert!(scratch.reopen(false).is_ok());
         drop(scratch);
         assert_eq!(fs::read_dir(moved)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scratch_cleanup_checks_identity_without_reading_the_entry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let (file, scratch) = ScratchPath::create(temp.path(), None)?;
+        let path = scratch.path.clone();
+        file.set_permissions(fs::Permissions::from_mode(0o000))?;
+        drop(file);
+        drop(scratch);
+        assert!(!path.exists());
+
+        let (_file, scratch) = ScratchPath::create(temp.path(), None)?;
+        let moved = temp.path().join("moved");
+        fs::rename(&scratch.path, &moved)?;
+        fs::write(&scratch.path, b"replacement")?;
+        let path = scratch.path.clone();
+        drop(scratch);
+        assert_eq!(fs::read(path)?, b"replacement");
+        assert!(moved.is_file());
         Ok(())
     }
 
