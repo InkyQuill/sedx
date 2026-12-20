@@ -23,6 +23,36 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Native regex compilation under memory pressure
+
+On 64-bit glibc Linux, run `cargo test --locked --test native_regex_memory`.
+The test gives each SedX child five seconds and 96 MiB of virtual address
+space (`RLIMIT_AS`) in the `C` locale. It checks successful compilation,
+the native out-of-memory diagnostic on stdin and in both file processors,
+and file and backup preservation for apply and preview. Run it with an
+ordinary build. Instrumented builds that reserve large address ranges may
+fail to start within the test limit.
+
+The fixture comes from a comparison with GNU sed 4.10. On input bytes
+`61 0a` (an `a` followed by LF), the ERE substitution below replaces the
+first match with `X`. The two slashes delimit the pattern and the final
+slash ends the replacement. Each `+` repeats the preceding expression one
+or more times, starting with the literal `a`.
+
+```sh
+printf 'a\n' | LC_ALL=C timeout 5s prlimit --as=100663296 --core=0 -- sed -E 's/a++++++++++++++/X/'
+printf 'a\n' | LC_ALL=C timeout 5s prlimit --as=100663296 --core=0 -- sed -E 's/a++++++++++++++++++/X/'
+```
+
+In the recorded run, GNU sed and SedX both printed `X` followed by LF and
+returned 0 at 14 repetitions. At 18 both returned 1 with empty stdout and
+reported memory exhaustion. The resource threshold depends on the glibc
+version, architecture and build. The test limit applies only to its child
+processes. In production, a supervisor can impose a process-wide address-space
+limit and timeout when running scripts in a constrained environment. SedX
+can report a failed native allocation when glibc returns a compilation error
+and enough memory remains to emit the diagnostic.
+
 ## Interrupted rewrite integration
 
 On Linux, run `python3 scripts/check-abandoned-rewrites.py target/debug/sedx`

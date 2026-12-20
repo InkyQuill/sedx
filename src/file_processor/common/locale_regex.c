@@ -2,12 +2,14 @@
 #include <limits.h>
 #include <regex.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <wctype.h>
 
 /* GNU syntax flags and bitfields are defined by the target's regex.h. */
 const char *sedx_compile(regex_t *regex, const char *pattern, size_t length,
-                         int extended, int insensitive, int multiline, size_t *groups)
+                         int extended, int insensitive, int multiline, size_t *groups,
+                         int *out_of_memory)
 {
     reg_syntax_t syntax = extended ? RE_SYNTAX_POSIX_EXTENDED : RE_SYNTAX_POSIX_BASIC;
     syntax &= ~(RE_DOT_NOT_NULL | RE_UNMATCHED_RIGHT_PAREN_ORD);
@@ -24,9 +26,16 @@ const char *sedx_compile(regex_t *regex, const char *pattern, size_t length,
     reg_syntax_t previous = re_set_syntax(syntax);
     const char *error = re_compile_pattern(pattern, length, regex);
     re_set_syntax(previous);
+    *out_of_memory = 0;
     if (!error) {
         regex->newline_anchor = multiline;
         *groups = regex->re_nsub;
+    } else {
+        /* The GNU API returns only a string. Use the same locale and libc's
+           REG_ESPACE message instead of relying on English text or errno. */
+        char message[256];
+        size_t needed = regerror(REG_ESPACE, NULL, message, sizeof message);
+        *out_of_memory = needed <= sizeof message && strcmp(error, message) == 0;
     }
     return error;
 }

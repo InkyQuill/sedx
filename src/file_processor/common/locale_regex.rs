@@ -29,8 +29,20 @@ unsafe extern "C" {
         insensitive: i32,
         multiline: i32,
         groups: *mut usize,
+        out_of_memory: *mut libc::c_int,
     ) -> *const libc::c_char;
 }
+
+#[derive(Debug)]
+pub(super) struct CompileMemoryExhausted;
+
+impl std::fmt::Display for CompileMemoryExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memory exhausted during native regex compilation")
+    }
+}
+
+impl std::error::Error for CompileMemoryExhausted {}
 
 pub(super) struct LocaleRegex {
     regex: libc::regex_t,
@@ -46,6 +58,7 @@ impl LocaleRegex {
         multiline: bool,
     ) -> Result<Self> {
         let mut groups = 0;
+        let mut out_of_memory = 0;
         let locale = Locale::from_environment()?;
         let mut regex = MaybeUninit::uninit();
         let error = locale.with_active(|| {
@@ -65,9 +78,13 @@ impl LocaleRegex {
                     insensitive.into(),
                     multiline.into(),
                     &mut groups,
+                    &mut out_of_memory,
                 )
             }
         })?;
+        if out_of_memory != 0 {
+            return Err(CompileMemoryExhausted.into());
+        }
         if !error.is_null() {
             // SAFETY: glibc returns a NUL-terminated diagnostic.
             let message = unsafe { CStr::from_ptr(error) };
