@@ -19,17 +19,11 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
-enum RewriteDestination {
-    InPlace,
-    Replace,
-}
-
 /// A preview's source snapshot and the exact bytes selected for the rewrite.
 pub struct PreparedRewrite {
     original: ClosedScratch,
     rewritten: ClosedScratch,
     input_binding: path_policy::OperandBinding,
-    destination: RewriteDestination,
 }
 
 impl PreparedRewrite {
@@ -53,7 +47,6 @@ impl PreparedRewrite {
             original: original.seal()?,
             rewritten: rewritten.seal()?,
             input_binding,
-            destination: RewriteDestination::InPlace,
         })
     }
 
@@ -92,25 +85,19 @@ impl PreparedRewrite {
 
     pub(crate) fn verify_batch_target(&self, path: &Path, space: &mut ApplySpace) -> Result<()> {
         self.verify(path)?;
-        let in_place = matches!(self.destination, RewriteDestination::InPlace);
-        let uses_stage = self.needs_local_stage();
-        if in_place || uses_stage {
-            let cumulative =
-                in_place || self.rewritten.volume() != self.input_binding.parent.volume();
+        if self.needs_local_stage() {
             space.check(
                 rewrite_parent(path),
                 path,
                 self.rewritten.len(),
-                uses_stage,
-                cumulative,
+                self.rewritten.volume() != self.input_binding.parent.volume(),
             )?;
         }
         Ok(())
     }
 
     fn needs_local_stage(&self) -> bool {
-        matches!(self.destination, RewriteDestination::Replace)
-            && !self.rewritten.is_in_parent(self.input_binding.parent)
+        !self.rewritten.is_in_parent(self.input_binding.parent)
     }
 
     pub fn apply(self, path: &Path) -> Result<()> {
@@ -132,31 +119,19 @@ impl PreparedRewrite {
         } else {
             None
         };
-        let mut target = self.verified_target(&directory, path)?;
-        match self.destination {
-            RewriteDestination::Replace => {
-                let permissions = target.metadata()?.permissions();
-                // Windows may refuse to replace an open destination.
-                #[cfg(windows)]
-                drop(target);
-                if let Some(stage) = local_stage {
-                    stage.persist(permissions, &directory, path, |file| {
-                        self.rewritten.verify_contents(file)
-                    })
-                } else {
-                    self.rewritten.persist(permissions, &directory, path)
-                }
-            }
-            RewriteDestination::InPlace => {
-                let mut rewritten = self.rewritten.open()?;
-                path_policy::truncate_output(&target, path)?;
-                io::copy(&mut rewritten, &mut target)
-                    .with_context(|| format!("Failed to write file: {}", visible_path(path)))?;
-                Ok(())
-            }
+        let target = self.verified_target(&directory, path)?;
+        if let Some(stage) = local_stage {
+            stage.persist(target, &directory, path, |file| {
+                self.rewritten.verify_contents(file)
+            })
+        } else {
+            self.rewritten.persist(target, &directory, path)
         }
     }
 }
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
 
 fn rewrite_parent(path: &Path) -> &Path {
     path.parent()
@@ -184,18 +159,18 @@ fn persist_rewrite(
     stage: path_policy::ScratchPath,
     path: &Path,
     input_binding: path_policy::OperandBinding,
+    original: &mut impl BufRead,
 ) -> Result<()> {
     let directory = path_policy::open_output_parent(path)?;
     let target = path_policy::open_edit_target_in(&directory, path)?;
     anyhow::ensure!(
         path_policy::FileIdentity::of(&directory)? == input_binding.parent
-            && path_policy::FileIdentity::of(&target)? == input_binding.file,
+            && path_policy::FileIdentity::of(&target)? == input_binding.file
+            && same_bytes(original, &mut BufReader::new(&target))?,
         "{} changed while processing. Run sedx again.",
         visible_path(path)
     );
-    let permissions = target.metadata()?.permissions();
-    drop(target);
-    stage.persist(permissions, &directory, path, |_| Ok(()))
+    stage.persist(target, &directory, path, |_| Ok(()))
 }
 
 // Keep output positions independent of the input addresses used by commands.
@@ -570,7 +545,6 @@ impl StreamProcessor {
                 original: original.seal()?,
                 rewritten: rewritten.seal()?,
                 input_binding,
-                destination: RewriteDestination::Replace,
             })
         } else {
             None
@@ -694,7 +668,7 @@ impl StreamProcessor {
         file_path: &Path,
         on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     ) -> Result<(FileDiff, bool)> {
-        let (input_file, input_binding) =
+        let (mut input_file, input_binding) =
             path_policy::open_input_snapshot(file_path, self.input_binding)?;
         let input_identity = input_binding.file;
         let parent_dir = rewrite_parent(file_path);
@@ -714,7 +688,15 @@ impl StreamProcessor {
                 .with_context(|| {
                     format!("Failed to create temp file in {}", visible_path(parent_dir))
                 })?;
-        let mut reader = BufReader::new(input_file);
+        let mut original;
+        let mut reader: BufReader<&mut dyn ReadSeek> = if self.dry_run {
+            BufReader::new(&mut input_file)
+        } else {
+            original = ScratchSpool::spool(parent_dir, &self.scratch, Some(input_binding.parent))?;
+            io::copy(&mut input_file, &mut original)?;
+            original.rewind()?;
+            BufReader::new(&mut original)
+        };
         let writer = BufWriter::new(&temp_file);
         let source_name = file_path.to_string_lossy();
         let mut diff = self.process_stream(
@@ -763,7 +745,8 @@ impl StreamProcessor {
                 }
             } else if !self.dry_run {
                 drop(temp_file);
-                persist_rewrite(stage, file_path, input_binding)?;
+                reader.rewind()?;
+                persist_rewrite(stage, file_path, input_binding, &mut reader)?;
             }
         }
 

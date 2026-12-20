@@ -229,7 +229,7 @@ struct ConfigSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-mod linux_acl {
+pub(crate) mod linux_acl {
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
@@ -254,7 +254,7 @@ mod linux_acl {
         Ok(())
     }
 
-    pub(super) fn read(file: &File) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn read(file: &File) -> io::Result<Option<Vec<u8>>> {
         let fd = file.as_raw_fd();
         // SAFETY: the descriptor and name are valid. A null buffer asks for the size.
         let size = unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), std::ptr::null_mut(), 0) };
@@ -278,7 +278,7 @@ mod linux_acl {
         Ok(Some(acl))
     }
 
-    pub(super) fn replace(file: &File, acl: Option<&[u8]>) -> io::Result<()> {
+    pub(crate) fn replace(file: &File, acl: Option<&[u8]>) -> io::Result<()> {
         let fd = file.as_raw_fd();
         if let Some(acl) = acl {
             // SAFETY: the descriptor, name and input buffer are valid for the call.

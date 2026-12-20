@@ -114,3 +114,221 @@ fn edit_rejects_denied_access_on_second_input_before_rewriting_either() {
         }
     }
 }
+
+#[test]
+fn edit_replaces_each_changed_hard_link_operand_once() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    for processor in [None, Some("--streaming"), Some("--no-streaming")] {
+        for both_operands in [false, true] {
+            for jobs in [false, true] {
+                let home = TempDir::new().unwrap();
+                let dir = home.path();
+                fs::create_dir(dir.join("sub")).unwrap();
+                let input = write_file(dir, "f", "aa\nbb\n");
+                let alias = dir.join("sub/alias");
+                let other = dir.join("other");
+                fs::hard_link(&input, &alias).unwrap();
+                fs::hard_link(&input, &other).unwrap();
+                let original = fs::metadata(&input).unwrap();
+                let inode = |path| fs::metadata(path).unwrap().ino();
+
+                let mut cmd = sedx_isolated(dir);
+                cmd.current_dir(dir)
+                    .env("LC_ALL", "C")
+                    .args(processor)
+                    .args(jobs.then_some("--jobs=4"))
+                    .args([
+                        "--no-backup",
+                        "--force",
+                        "--json",
+                        "-B",
+                        "s/a/b/",
+                        "f",
+                        "./f",
+                    ])
+                    .args(both_operands.then_some("sub/alias"));
+                let result = cmd.assert().success().stderr("");
+                let report: serde_json::Value =
+                    serde_json::from_slice(&result.get_output().stdout).unwrap();
+                let files = report["files"].as_array().unwrap();
+                assert_eq!(files.len(), if both_operands { 2 } else { 1 });
+                assert_eq!(files[0]["changes"][0]["line_number"], 1);
+
+                assert_eq!(fs::read(&input).unwrap(), b"ba\nbb\n");
+                assert_ne!(inode(&input), original.ino());
+                let applied = fs::metadata(&input).unwrap();
+                assert_eq!(applied.nlink(), 1);
+                assert_eq!(applied.mode(), original.mode());
+                assert_eq!(applied.uid(), original.uid());
+                assert_eq!(applied.gid(), original.gid());
+                assert_eq!(fs::read(&other).unwrap(), b"aa\nbb\n");
+                assert_eq!(inode(&other), original.ino());
+                if both_operands {
+                    assert_eq!(fs::read(&alias).unwrap(), b"ba\nbb\n");
+                    assert_ne!(inode(&alias), original.ino());
+                    assert_ne!(inode(&alias), applied.ino());
+                    assert_eq!(fs::metadata(&alias).unwrap().nlink(), 1);
+                } else {
+                    assert_eq!(fs::read(&alias).unwrap(), b"aa\nbb\n");
+                    assert_eq!(inode(&alias), original.ino());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_op_and_declined_preview_keep_hard_links() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    for processor in ["--streaming", "--no-streaming"] {
+        for (contents, script, preview) in [
+            ("bb\n", "s/a/b/", None),
+            ("aa\nbb\n", "s/a/a/", None),
+            ("", "s/a/b/", None),
+            ("aa", "s/a/b/", Some("--dry-run")),
+            ("aa\nbb\n", "s/a/b/", Some("--interactive")),
+        ] {
+            let home = TempDir::new().unwrap();
+            let input = write_file(home.path(), "f", contents);
+            let alias = home.path().join("alias");
+            fs::hard_link(&input, &alias).unwrap();
+            let original = fs::metadata(&input).unwrap().ino();
+            let mut cmd = sedx_isolated(home.path());
+            cmd.args([processor, "-B"])
+                .args(preview)
+                .arg(script)
+                .arg(&input);
+            if preview == Some("--interactive") {
+                cmd.write_stdin("n\n");
+            }
+            cmd.assert().success();
+            for path in [&input, &alias] {
+                assert_eq!(fs::read(path).unwrap(), contents.as_bytes());
+                let metadata = fs::metadata(path).unwrap();
+                assert_eq!(metadata.ino(), original);
+                assert_eq!(metadata.nlink(), 2);
+            }
+            assert!(!home.path().join(".sedx/backups").exists());
+        }
+    }
+}
+
+#[test]
+fn direct_processors_replace_the_named_hard_link() {
+    use sedx::{FileProcessor, Parser, RegexFlavor, StreamProcessor};
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    for streaming in [false, true] {
+        let home = TempDir::new().unwrap();
+        let input = write_file(home.path(), "f", "aa");
+        let alias = home.path().join("alias");
+        fs::hard_link(&input, &alias).unwrap();
+        let old_inode = fs::metadata(&alias).unwrap().ino();
+        let commands = Parser::new(RegexFlavor::BRE).parse("s/a/b/").unwrap();
+        if streaming {
+            StreamProcessor::with_regex_flavor(commands, RegexFlavor::BRE)
+                .process_streaming_forced(&input)
+                .unwrap();
+        } else {
+            FileProcessor::with_regex_flavor(commands, RegexFlavor::BRE)
+                .apply_to_file(&input)
+                .unwrap();
+        }
+        assert_eq!(fs::read(&input).unwrap(), b"ba");
+        assert_eq!(fs::read(&alias).unwrap(), b"aa");
+        assert_ne!(fs::metadata(&input).unwrap().ino(), old_inode);
+        assert_eq!(fs::metadata(&alias).unwrap().ino(), old_inode);
+    }
+}
+
+#[test]
+fn empty_output_replaces_only_the_named_hard_link() {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    for processor in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        let input = write_file(home.path(), "f", "aa\nbb\n");
+        let alias = home.path().join("alias");
+        fs::hard_link(&input, &alias).unwrap();
+        sedx_isolated(home.path())
+            .env("LC_ALL", "C")
+            .args([processor, "--no-backup", "--force", "-B", "d"])
+            .arg(&input)
+            .assert()
+            .success();
+        assert_eq!(fs::read(&input).unwrap(), b"");
+        assert_eq!(fs::read(&alias).unwrap(), b"aa\nbb\n");
+        assert_ne!(
+            fs::metadata(&input).unwrap().ino(),
+            fs::metadata(&alias).unwrap().ino()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_or_interrupted_rewrite_does_not_partially_edit_hard_links() {
+    use std::fs;
+    use std::io;
+    use std::os::unix::{fs::MetadataExt, process::CommandExt, process::ExitStatusExt};
+
+    for processor in ["--streaming", "--no-streaming"] {
+        for interrupt in [false, true] {
+            let home = TempDir::new().unwrap();
+            let input = write_file(home.path(), "f", "aa\nbb\n");
+            let alias = home.path().join("alias");
+            fs::hard_link(&input, &alias).unwrap();
+            let original = fs::metadata(&input).unwrap().ino();
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sedx"));
+            cmd.env("SEDX_HOME", home.path())
+                .env("LC_ALL", "C")
+                .args([processor, "--no-backup", "--force", "-B"])
+                .arg(format!("s/a/{}/", "b".repeat(8192)))
+                .arg(&input);
+            // SAFETY: the child changes only its own signal disposition and file size limit.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let disposition = if interrupt {
+                        libc::SIG_DFL
+                    } else {
+                        libc::SIG_IGN
+                    };
+                    let limit = libc::rlimit {
+                        rlim_cur: 4096,
+                        rlim_max: 4096,
+                    };
+                    if libc::signal(libc::SIGXFSZ, disposition) == libc::SIG_ERR
+                        || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = cmd.output().unwrap();
+            if interrupt {
+                assert_eq!(output.status.signal(), Some(libc::SIGXFSZ), "{output:?}");
+            } else {
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains("File too large"));
+                assert!(fs::read_dir(home.path()).unwrap().all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".sedx-rewrite-")
+                }));
+            }
+            for path in [&input, &alias] {
+                assert_eq!(fs::read(path).unwrap(), b"aa\nbb\n");
+                let metadata = fs::metadata(path).unwrap();
+                assert_eq!(metadata.ino(), original);
+                assert_eq!(metadata.nlink(), 2);
+            }
+        }
+    }
+}

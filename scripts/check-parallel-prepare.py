@@ -306,55 +306,59 @@ def check(target, jobs):
 
         last = root / "last.rs"
         last.write_bytes(BEFORE[0])
-        if os.geteuid() != 0:
-            put()
-            previous_backups = published_backups()
-            path = inputs[1].parent
-            original_mode = path.stat().st_mode & 0o777
-            try:
-                code, err = interactive(
-                    (cli, "-B", "--streaming"), [*inputs, last], b"y\n",
-                    before_reply=lambda: path.chmod(0o555),
-                )
-                assert code == 1 and b"Permission denied" in err
-                expect([AFTER[0], BEFORE[1]])
-                assert last.read_bytes() == BEFORE[0]
-            finally:
-                path.chmod(original_mode)
-            # Revoking write access to the parent can leave an empty scratch directory.
-            for scratch in path.glob(".sedx-rewrite-*"):
-                scratch.rmdir()
-            manifest, = published_backups() - previous_backups
-            assert b"sedx rollback " + os.fsencode(manifest.parent.name) in err
-            assert all(os.fsencode(file) in err for file in (*inputs, last))
-            assert run(cli, "rollback", manifest.parent.name).returncode == 0
-            expect(BEFORE)
-            print("--streaming: second write fails, third untouched, rollback restores originals")
+        for processor in ("--streaming", "--no-streaming"):
+            if os.geteuid() != 0:
+                put()
+                previous_backups = published_backups()
+                path = inputs[1].parent
+                original_mode = path.stat().st_mode & 0o777
+                try:
+                    code, err = interactive(
+                        (cli, "-B", processor), [*inputs, last], b"y\n",
+                        before_reply=lambda: path.chmod(0o555),
+                    )
+                    assert code == 1 and b"Permission denied" in err
+                    expect([AFTER[0], BEFORE[1]])
+                    assert last.read_bytes() == BEFORE[0]
+                finally:
+                    path.chmod(original_mode)
+                # Revoking write access to the parent can leave an empty scratch directory.
+                for scratch in path.glob(".sedx-rewrite-*"):
+                    scratch.rmdir()
+                manifest, = published_backups() - previous_backups
+                assert b"sedx rollback " + os.fsencode(manifest.parent.name) in err
+                assert all(os.fsencode(file) in err for file in (*inputs, last))
+                assert run(cli, "rollback", manifest.parent.name).returncode == 0
+                expect(BEFORE)
+                print(f"{processor}: second write fails, third untouched, rollback restores originals")
 
-        put()
-        alias = root / "alias.rs"
-        alias.hardlink_to(inputs[0])
-        previous_backups = published_backups()
-        side = root / "side"
-        side.write_bytes(b"keep\n")
-        script = SCRIPT + f"\nw {side}" if jobs else SCRIPT
-        code, err = interactive(
-            (cli, "-B", "--no-streaming"), [inputs[0], alias, last], b"y\n",
-            script=script,
-        )
-        assert code == 1 and b"changed after preview" in err and os.fsencode(alias) in err
-        assert inputs[0].read_bytes() == alias.read_bytes() == AFTER[0]
-        assert last.read_bytes() == BEFORE[0]
-        if jobs:
-            assert b"Untouched script outputs: [" + os.fsencode(side) + b"]" in err
-            assert side.read_bytes() == b"keep\n"
-        manifest, = published_backups() - previous_backups
-        assert os.fsencode(manifest.parent.name) in err
-        assert run(cli, "rollback", manifest.parent.name).returncode == 0
-        assert inputs[0].read_bytes() == alias.read_bytes() == BEFORE[0]
-        assert last.read_bytes() == BEFORE[0]
-        alias.unlink()
-        print("--no-streaming: second snapshot becomes stale, third untouched, rollback restores originals")
+            put()
+            alias = root / "alias.rs"
+            alias.hardlink_to(inputs[0])
+            untouched = root / "untouched.rs"
+            untouched.hardlink_to(inputs[0])
+            inode = untouched.stat().st_ino
+            previous_backups = published_backups()
+            side = root / "side"
+            side.write_bytes(b"keep\n")
+            script = SCRIPT + f"\nw {side}" if jobs else SCRIPT
+            code, err = interactive(
+                (cli, "-B", processor), [inputs[0], alias, last], b"y\n",
+                script=script,
+            )
+            assert code == 0 and b"changed after preview" not in err, (code, err)
+            assert inputs[0].read_bytes() == alias.read_bytes() == last.read_bytes() == AFTER[0]
+            assert untouched.read_bytes() == BEFORE[0] and untouched.stat().st_ino == inode
+            assert len({path.stat().st_ino for path in (inputs[0], alias, untouched)}) == 3
+            if jobs:
+                assert side.read_bytes() == AFTER[0] * 3
+            manifest, = published_backups() - previous_backups
+            assert run(cli, "rollback", manifest.parent.name).returncode == 0
+            assert inputs[0].read_bytes() == alias.read_bytes() == last.read_bytes() == BEFORE[0]
+            assert untouched.read_bytes() == BEFORE[0] and untouched.stat().st_ino == inode
+            alias.unlink()
+            untouched.unlink()
+            print(f"{processor}: distinct hard-link operands, untouched alias, rollback")
 
         def fd_limit(limit):
             def lower():

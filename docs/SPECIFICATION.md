@@ -49,7 +49,29 @@ The threshold selects a processor. Memory also depends on line length, pattern a
 
 ## Apply and interruption
 
-SedX prepares edits before applying them. The streaming processor normally replaces each changed file by renaming a prepared temporary file into place. The in-memory processor can truncate and rewrite through the checked file handle, so interruption during a write can leave a partial file. A batch applies files in order, and interruption can leave earlier files updated and later files untouched. A saved backup lets you restore the original inputs by ID.
+Both processors publish a changed positional file by renaming a prepared
+file into its place. The edited path gets a new file identity. Other hard
+links and open handles still refer to the original file. Each distinct
+hard-link path given as an operand is edited independently. SedX applies
+canonical duplicate paths once and retains the original file and its links
+when the output bytes are unchanged. GNU sed's in-place mode can replace
+unchanged files and apply edits repeatedly to duplicate path operands.
+
+SedX checks the input snapshot and prepares the replacement before
+publication. The replacement preserves Unix owner, group and mode, Linux
+POSIX access ACLs, macOS extended ACLs, and the Windows read-only attribute,
+owner, group and discretionary ACL where the filesystem supports ACLs.
+Other metadata such as timestamps, general extended attributes and Windows
+audit rules may differ. The replacement needs permission to create
+and rename files in its parent directory as well as access to edit the input.
+
+SedX synchronizes the prepared file after setting its metadata and before
+the rename. Errors at those steps leave the original path intact. Each
+successful rename publishes the full replacement. A process interruption can
+leave earlier files in a batch updated and later files untouched. Ordinary
+edits do not synchronize the directory entries after the rename, so
+persistence of the new names after a system crash or power loss is not
+guaranteed. A saved backup lets you restore the original inputs by ID.
 
 An abrupt stop such as SIGKILL can leave edit scratch files beside inputs or under the system temporary directory. Rollback uses its own journal and recovery rules for restore staging. See [backup storage](#backup-storage) and [scratch file cleanup](BATCH_RESOURCES.md#verification-and-cleanup).
 

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -604,6 +604,8 @@ enum Access {
     #[cfg(windows)]
     Delete,
     #[cfg(windows)]
+    Publish,
+    #[cfg(windows)]
     DeleteDirectory,
 }
 
@@ -987,21 +989,37 @@ impl ScratchPath {
 
     pub(crate) fn persist(
         mut self,
-        permissions: fs::Permissions,
+        original: File,
         directory: &File,
         target: &Path,
         verify: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<()> {
         let source = self.open_parent()?;
-        let mut file = open_restore_stage(&source, &self.path)?
-            .with_context(|| format!("Prepared file missing: {}", visible_path(&self.path)))?;
+        #[cfg(unix)]
+        let access = Access::Edit;
+        #[cfg(windows)]
+        let access = Access::Publish;
+        let mut file = open_in(&source, &self.path, access)
+            .with_context(|| format!("Cannot open prepared file: {}", visible_path(&self.path)))?;
         ensure!(
             operand_binding(&source, &file)? == self.binding,
             "Temporary file was replaced: {}",
             visible_path(&self.path)
         );
         verify(&mut file)?;
-        file.set_permissions(permissions)?;
+        copy_rewrite_metadata(&original, &file)
+            .with_context(|| format!("Cannot preserve metadata of {}", visible_path(target)))?;
+        file.sync_all().with_context(|| {
+            format!("Cannot sync prepared rewrite for {}", visible_path(target))
+        })?;
+        ensure!(
+            FileIdentity::of(&open_in(directory, target, Access::Inspect)?)?
+                == FileIdentity::of(&original)?,
+            "{} changed before publication. Run sedx again.",
+            visible_path(target)
+        );
+        // Windows may refuse to replace an open destination.
+        drop(original);
         publish_file_in(&source, directory, &file, &self.path, target, true)
             .with_context(|| format!("Failed to persist temp file to {}", visible_path(target)))?;
         self.cleanup = false;
@@ -1053,6 +1071,199 @@ pub(crate) fn create_scratch_spool(parent: &Path, expected: Option<FileIdentity>
             Some(0o600),
         )?)
     }
+}
+
+fn copy_rewrite_metadata(original: &File, staged: &File) -> io::Result<()> {
+    let source = original.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let destination = staged.metadata()?;
+        if (source.uid(), source.gid()) != (destination.uid(), destination.gid()) {
+            // SAFETY: the descriptor refers to the open, verified scratch file.
+            if unsafe { libc::fchown(staged.as_raw_fd(), source.uid(), source.gid()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use crate::config::linux_acl;
+            linux_acl::replace(staged, linux_acl::read(original)?.as_deref())?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: both descriptors are live. Only the ACL is copied.
+            if unsafe {
+                libc::fcopyfile(
+                    original.as_raw_fd(),
+                    staged.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    libc::COPYFILE_ACL,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Ownership changes can clear special mode bits, so set the mode last.
+        staged.set_permissions(source.permissions())?;
+        if staged.metadata()?.mode() != source.mode() {
+            return Err(io::Error::other(
+                "Staged file mode differs from the original",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        copy_windows_rewrite_security(original, staged)?;
+        staged.set_permissions(source.permissions())?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_windows_rewrite_security(original: &File, staged: &File) -> io::Result<()> {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            ACL,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
+            DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION,
+            GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            UNPROTECTED_DACL_SECURITY_INFORMATION,
+        },
+        Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationByHandleW,
+            ReOpenFile, WRITE_DAC, WRITE_OWNER,
+        },
+        System::SystemServices::FILE_PERSISTENT_ACLS,
+    };
+
+    let mut flags = 0;
+    // SAFETY: the source handle is live and only filesystem flags are requested.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            original.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & FILE_PERSISTENT_ACLS == 0 {
+        return Ok(());
+    }
+
+    struct Security {
+        descriptor: PSECURITY_DESCRIPTOR,
+        owner: PSID,
+        group: PSID,
+        dacl: *mut ACL,
+    }
+
+    impl Security {
+        fn read(file: &File) -> io::Result<Self> {
+            let mut value = Self {
+                descriptor: null_mut(),
+                owner: null_mut(),
+                group: null_mut(),
+                dacl: null_mut(),
+            };
+            // SAFETY: the file and output pointers are live. The returned descriptor owns the SIDs and ACL.
+            let error = unsafe {
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION
+                        | GROUP_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION,
+                    &mut value.owner,
+                    &mut value.group,
+                    &mut value.dacl,
+                    null_mut(),
+                    &mut value.descriptor,
+                )
+            };
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            Ok(value)
+        }
+    }
+
+    impl Drop for Security {
+        fn drop(&mut self) {
+            // SAFETY: GetSecurityInfo allocates this descriptor with LocalAlloc.
+            unsafe { LocalFree(self.descriptor) };
+        }
+    }
+
+    let source = Security::read(original)?;
+    let destination = Security::read(staged)?;
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: both descriptors and their SIDs remain live until the call completes.
+    unsafe {
+        if GetSecurityDescriptorControl(source.descriptor, &mut control, &mut revision) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let protection = if control & SE_DACL_PROTECTED != 0 {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+        let mut information = DACL_SECURITY_INFORMATION | protection;
+        if EqualSid(source.owner, destination.owner) == 0 {
+            information |= OWNER_SECURITY_INFORMATION;
+        }
+        if EqualSid(source.group, destination.group) == 0 {
+            information |= GROUP_SECURITY_INFORMATION;
+        }
+        // An ordinary edit does not need WRITE_OWNER if the new file already
+        // belongs to the same owner and group.
+        let ownership_handle =
+            if information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION) != 0 {
+                let handle = ReOpenFile(
+                    staged.as_raw_handle(),
+                    WRITE_DAC | WRITE_OWNER,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    0,
+                );
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                Some(File::from_raw_handle(handle))
+            } else {
+                None
+            };
+        let error = SetSecurityInfo(
+            ownership_handle.as_ref().unwrap_or(staged).as_raw_handle(),
+            SE_FILE_OBJECT,
+            information,
+            source.owner,
+            source.group,
+            source.dacl,
+            std::ptr::null(),
+        );
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+    }
+    Ok(())
 }
 
 impl Drop for ScratchPath {
@@ -1668,6 +1879,10 @@ fn open_relative(
         Access::Edit => FILE_GENERIC_READ | FILE_GENERIC_WRITE,
         Access::Temporary => FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
         Access::Delete => FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES | DELETE,
+        Access::Publish => {
+            use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | WRITE_DAC
+        }
     };
     let disposition = match (access, create) {
         (_, None) => FILE_OPEN,

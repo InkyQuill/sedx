@@ -457,7 +457,7 @@ fn script_outputs_protect_inputs_during_preview_and_backup() {
                         serde_json::from_slice(&applied.get_output().stdout).unwrap();
                     assert_eq!(report["files"][0]["changes"][0]["line_number"], 1);
                     assert_eq!(read_file(&input), edited);
-                    assert_eq!(read_file(&alias), edited);
+                    assert_eq!(read_file(&alias), original);
                     assert_eq!(read_file(&later), later_text);
                     sedx_isolated(dir)
                         .args(["rollback", &newest_backup_id(dir)])
@@ -2225,5 +2225,43 @@ fn thousand_file_batches_remain_recoverable_in_both_processors() {
             assert!(!store.join(".restore").exists());
             assert!(!store.join(".restore-ready").exists());
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_and_restore_treat_hard_link_operands_as_independent_paths() {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    for processor in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        let first = write_file(home.path(), "f", "aa\nbb\n");
+        let second = home.path().join("alias");
+        let untouched = home.path().join("other");
+        fs::hard_link(&first, &second).unwrap();
+        fs::hard_link(&first, &untouched).unwrap();
+        let old_inode = fs::metadata(&untouched).unwrap().ino();
+
+        sedx_isolated(home.path())
+            .env("LC_ALL", "C")
+            .args([processor, "--jobs=4", "-B", "s/a/b/", "--json"])
+            .args([&first, &second])
+            .assert()
+            .success();
+        assert_eq!(fs::read(&first).unwrap(), b"ba\nbb\n");
+        assert_eq!(fs::read(&second).unwrap(), b"ba\nbb\n");
+        assert_eq!(fs::read(&untouched).unwrap(), b"aa\nbb\n");
+
+        // A subsequent write to the original inode must not invalidate either snapshot.
+        fs::write(&untouched, b"later\n").unwrap();
+        let id = newest_backup_id(home.path());
+        sedx_isolated(home.path())
+            .args(["backup", "restore", &id])
+            .assert()
+            .success();
+        assert_eq!(fs::read(&first).unwrap(), b"aa\nbb\n");
+        assert_eq!(fs::read(&second).unwrap(), b"aa\nbb\n");
+        assert_eq!(fs::read(&untouched).unwrap(), b"later\n");
+        assert_eq!(fs::metadata(&untouched).unwrap().ino(), old_inode);
     }
 }
