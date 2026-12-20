@@ -214,6 +214,101 @@ fn file_json_reports_invalid_input_operands_before_writes() {
 
 #[cfg(unix)]
 #[test]
+fn file_json_leaves_earlier_outputs_untouched_until_preparation_succeeds() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    for dialect in ["-B", "-E"] {
+        for processor in ["--streaming", "--no-streaming"] {
+            for (write, expected) in [
+                ("w side", b"a\n"),
+                ("W side", b"a\n"),
+                ("s/a/b/w side", b"b\n"),
+            ] {
+                for existing in [false, true] {
+                    let root = TempDir::new().unwrap();
+                    let dir = root.path();
+                    let home = dir.join("home");
+                    let f = write_file(dir, "f", "a\n");
+                    let side = dir.join("side");
+                    if existing {
+                        fs::write(&side, b"keep\n").unwrap();
+                    }
+                    let readonly = write_file(dir, "readonly", "old\n");
+                    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o444)).unwrap();
+                    fs::create_dir(dir.join("directory")).unwrap();
+                    let command = || {
+                        let mut cmd = sedx_isolated(&home);
+                        cmd.current_dir(dir)
+                            .env("LC_ALL", "C")
+                            .args([dialect, processor, "--json"])
+                            .timeout(Duration::from_secs(5));
+                        cmd
+                    };
+
+                    // Privileged runs can still exercise the rejected-input case.
+                    let second_write = if write.starts_with('s') {
+                        "s/a/b/w readonly"
+                    } else {
+                        "w readonly"
+                    };
+                    let cases: &[(&[&str], &str)] = &[
+                        (&["-e", write, "-e", second_write, "f"], "readonly"),
+                        (&["-e", "2q", "-e", write, "f", "directory"], "directory"),
+                    ];
+                    for &(args, diagnostic) in cases {
+                        if diagnostic == "readonly"
+                            && fs::OpenOptions::new().write(true).open(&readonly).is_ok()
+                        {
+                            continue;
+                        }
+                        let result = command()
+                            .args(args)
+                            .assert()
+                            .code(1)
+                            .stderr(predicate::str::contains(diagnostic))
+                            .stderr(predicate::str::contains("[y/N]").not());
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&result.get_output().stdout).unwrap();
+                        assert_eq!(
+                            json,
+                            serde_json::json!({
+                                "expression": format!("{}\n{}", args[1], args[3]),
+                                "files": [],
+                            }),
+                        );
+                        assert_eq!(fs::read(&f).unwrap(), b"a\n");
+                        assert_eq!(fs::read(&readonly).unwrap(), b"old\n");
+                        if existing {
+                            assert_eq!(fs::read(&side).unwrap(), b"keep\n");
+                        } else {
+                            assert!(!side.exists());
+                        }
+                        assert!(!home.exists());
+                    }
+
+                    let result = command()
+                        .args(["-e", write, "-e", "1q5", "f", "directory"])
+                        .assert()
+                        .code(5)
+                        .stderr(predicate::str::is_empty());
+                    let report: serde_json::Value =
+                        serde_json::from_slice(&result.get_output().stdout).unwrap();
+                    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+                    assert_eq!(fs::read(&side).unwrap(), expected);
+                    let expected_input = if write.starts_with('s') {
+                        expected
+                    } else {
+                        b"a\n"
+                    };
+                    assert_eq!(fs::read(&f).unwrap(), expected_input);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn file_json_config_creation_failure_leaves_script_outputs_untouched() {
     use std::fs;
     use std::io::ErrorKind;
@@ -508,13 +603,23 @@ fn assert_script_output_size_failure(line_len: usize, diagnostic: &str) {
                     assert!(stdout.is_empty(), "{case}: stdout={stdout:?}");
                 }
                 assert_eq!(fs::read(input).unwrap(), original.as_bytes(), "{case}");
+                // In file JSON mode the size limit is hit on staged output
+                // during preparation, before the destination is published.
+                if json {
+                    assert!(!dir.join("box/side").exists(), "{case}");
+                } else {
+                    assert_eq!(
+                        fs::read(dir.join("box/side")).unwrap(),
+                        "x".repeat(LIMIT as usize).as_bytes(),
+                        "{case}"
+                    );
+                }
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 3, "{case}");
                 assert_eq!(
-                    fs::read(dir.join("box/side")).unwrap(),
-                    "x".repeat(LIMIT as usize).as_bytes(),
+                    fs::read_dir(dir.join("box")).unwrap().count(),
+                    usize::from(!json),
                     "{case}"
                 );
-                assert_eq!(fs::read_dir(dir).unwrap().count(), 3, "{case}");
-                assert_eq!(fs::read_dir(dir.join("box")).unwrap().count(), 1, "{case}");
                 assert_eq!(
                     fs::read_dir(home.join(".sedx")).unwrap().count(),
                     1,

@@ -379,9 +379,13 @@ fn execute_command(
         }
     };
     write_outputs.set_script_parents(parents);
-    // Configuration creation and debug logging can fail after preparation.
-    // Keep script writes private until those startup checks succeed.
-    if (interactive || jobs.is_some() || create_config || config.processing.debug.unwrap_or(false))
+    // A file JSON startup failure must leave script outputs untouched, even
+    // when an invalid input can only be reported after checking for quit.
+    if (json
+        || interactive
+        || jobs.is_some()
+        || create_config
+        || config.processing.debug.unwrap_or(false))
         && !dry_run
         && file_processor::common::contains_external_write(&commands)
     {
