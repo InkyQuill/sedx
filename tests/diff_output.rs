@@ -778,7 +778,7 @@ fn json_file_print_keeps_stdout_machine_readable_in_both_modes() {
 }
 
 #[test]
-fn json_filename_print_reports_each_input_path_in_memory_mode() {
+fn json_filename_print_reports_each_operand_spelling_in_memory_mode() {
     let home = TempDir::new().unwrap();
     let dir = home.path();
     let content = "a\nb\n";
@@ -799,16 +799,13 @@ fn json_filename_print_reports_each_input_path_in_memory_mode() {
         let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
         let files = json["files"].as_array().unwrap();
         assert_eq!(files.len(), paths.len());
-        for (file, path) in files.iter().zip(paths) {
+        for ((file, path), operand) in files.iter().zip(paths).zip(args) {
             assert_eq!(
                 file["path"],
                 path.canonicalize().unwrap().to_string_lossy().as_ref()
             );
             assert_eq!(file["is_streaming"], false);
-            assert_eq!(
-                file["printed_lines"],
-                serde_json::json!([file["path"], file["path"]])
-            );
+            assert_eq!(file["printed_lines"], serde_json::json!([operand, operand]));
             assert_eq!(read_file(path), content);
         }
     }
@@ -841,8 +838,8 @@ fn json_filename_print_keeps_paths_out_of_file_rewrites() {
         let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
         let file = &json["files"][0];
         let expected_prints = match printed_text {
-            Some(line) => serde_json::json!([file["path"], line]),
-            None => serde_json::json!([file["path"]]),
+            Some(line) => serde_json::json!(["input.txt", line]),
+            None => serde_json::json!(["input.txt"]),
         };
         assert_eq!(file["printed_lines"], expected_prints);
         if expected == "(stdin)\n" {
@@ -861,7 +858,7 @@ fn filename_print_reports_stdin_for_piped_input() {
         .write_stdin("a\nb\n")
         .assert()
         .success()
-        .stdout("(stdin)\n(stdin)\n");
+        .stdout("-\n-\n");
 }
 
 #[test]
@@ -877,6 +874,7 @@ fn cycle_based_library_api_defaults_to_stdin() {
         .unwrap();
 
     assert_eq!(lines, ["(stdin)"]);
+    assert_eq!(processor.apply_stdin_bytes(b"a\n").unwrap(), b"(stdin)\n");
 }
 
 #[test]

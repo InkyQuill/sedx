@@ -344,6 +344,7 @@ fn record_selected_pattern(
 }
 
 pub struct StreamProcessor {
+    input_display_name: Option<String>,
     input_binding: Option<path_policy::OperandBinding>,
     commands: Vec<Command>,
     hold_space: String,
@@ -379,6 +380,7 @@ pub struct StreamProcessor {
 impl StreamProcessor {
     pub fn new(commands: Vec<Command>) -> Self {
         Self {
+            input_display_name: None,
             input_binding: None,
             commands,
             hold_space: String::new(),
@@ -575,6 +577,12 @@ impl StreamProcessor {
             None
         };
         Ok((diff, prepared))
+    }
+
+    #[allow(dead_code, reason = "used by the CLI build of this module")]
+    pub(crate) fn with_input_display_name(mut self, name: &str) -> Self {
+        self.input_display_name = Some(name.to_owned());
+        self
     }
 
     #[allow(dead_code, reason = "used by the CLI build of this module")]
@@ -1126,10 +1134,12 @@ impl StreamProcessor {
                     Command::PrintFilename { .. } => {
                         self.effects.metadata = true;
                         reported_filename = true;
+                        let display_name =
+                            self.input_display_name.as_deref().unwrap_or(source_name);
                         let name = if byte_mode {
-                            sed_regex::store(source_name.as_bytes())
+                            sed_regex::store(display_name.as_bytes())
                         } else {
-                            source_name.to_owned()
+                            display_name.to_owned()
                         };
                         self.record_print(&mut printed_lines, &name, false);
                     }

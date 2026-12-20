@@ -19,7 +19,7 @@ pub fn is_inside_pattern_address(cmd: &str, pos: usize) -> bool {
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_file(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
+    let cmd = cmd.trim_start();
     let r_pos = super::commands::find_command_char(cmd)
         .filter(|&(_, ch)| ch == 'r')
         .map(|(pos, _)| pos)
@@ -33,12 +33,7 @@ pub(super) fn parse_read_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Com
     let rest_part = &cmd[pos..];
     let range = parse_address_field(address_part, sed, true)?;
 
-    let filename_part = &rest_part[1..];
-    let filename = if sed {
-        line_filename(filename_part)
-    } else {
-        filename_part.trim()
-    };
+    let filename = line_filename(&rest_part[1..]);
     if filename.is_empty() {
         bail!(
             "{}",
@@ -98,7 +93,7 @@ pub(super) fn parse_write_file_at(cmd: &str, pos: usize, sed: bool) -> Result<Co
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_read_line(cmd: &str) -> Result<Command> {
-    let cmd = cmd.trim();
+    let cmd = cmd.trim_start();
     let r_pos = super::commands::find_command_char(cmd)
         .filter(|&(_, ch)| ch == 'R')
         .map(|(pos, _)| pos)
@@ -112,12 +107,7 @@ pub(super) fn parse_read_line_at(cmd: &str, pos: usize, sed: bool) -> Result<Com
     let rest_part = &cmd[pos..];
     let range = parse_address_field(address_part, sed, false)?;
 
-    let filename_part = &rest_part[1..];
-    let filename = if sed {
-        line_filename(filename_part)
-    } else {
-        filename_part.trim()
-    };
+    let filename = line_filename(&rest_part[1..]);
     if filename.is_empty() {
         bail!(
             "{}",
