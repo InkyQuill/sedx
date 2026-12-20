@@ -1654,16 +1654,32 @@ pub(crate) fn open_untruncated_output_in(directory: &File, path: &Path) -> Resul
     )
 }
 
-pub(crate) fn probe_output_parent(directory: &File, path: &Path) -> Result<()> {
+pub(crate) fn probe_output_parent(directory: &File, path: &Path) -> Result<bool> {
     let name = format!(".sedx-output-probe-{}", uuid::Uuid::new_v4());
     let name = OsStr::new(&name);
-    let file = open_relative(directory, name, Access::Probe, Some(0o600))
+    // The empty probe inherits the same umask and directory ACL as the final output.
+    let file = open_relative(directory, name, Access::Probe, Some(0o666))
         .with_context(|| format!("Cannot create script output: {}", visible_path(path)))?;
     #[cfg(unix)]
-    unlink_owned_child(directory, name, &file)
-        .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))?;
-    drop(file);
-    Ok(())
+    {
+        use rustix::fs::{Access, AtFlags, accessat};
+
+        // Check read permission without using another descriptor at the file limit.
+        let access = accessat(directory, name, Access::READ_OK, AtFlags::EACCESS);
+        unlink_owned_child(directory, name, &file)
+            .with_context(|| format!("Cannot remove output probe for {}", visible_path(path)))?;
+        match access {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::ACCESS) => Ok(false),
+            Err(error) => Err(error)
+                .with_context(|| format!("Cannot check read access for {}", visible_path(path))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        drop(file);
+        Ok(true)
+    }
 }
 
 #[cfg(unix)]

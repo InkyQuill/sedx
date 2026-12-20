@@ -47,12 +47,18 @@ enum DestinationSnapshot {
     },
     Missing {
         parent: FileIdentity,
+        readable: bool,
     },
+}
+
+struct StagedFile {
+    scratch: ScratchOutput,
+    readable: bool,
 }
 
 pub(super) struct StagedOutputs {
     budget: ScratchBudget,
-    files: Vec<ScratchOutput>,
+    files: Vec<StagedFile>,
     by_key: HashMap<OutputKey, usize>,
     destinations: Vec<(PathBuf, DestinationSnapshot, usize)>,
 }
@@ -90,20 +96,29 @@ impl StagedOutputs {
                 },
             )
         } else {
-            path_policy::probe_output_parent(directory, path)?;
             (
                 OutputKey::New(path_policy::verified_output_location(directory, path)?),
                 DestinationSnapshot::Missing {
                     parent: FileIdentity::of(directory)?,
+                    readable: path_policy::probe_output_parent(directory, path)?,
                 },
             )
         };
         let (scratch, index) = if let Some(&index) = self.by_key.get(&key) {
-            (self.files[index].reopen()?, index)
+            (self.files[index].scratch.reopen()?, index)
         } else {
             let index = self.files.len();
             let (output, writer) = ScratchOutput::new(&std::env::temp_dir(), &self.budget)?;
-            self.files.push(output);
+            self.files.push(StagedFile {
+                scratch: output,
+                readable: !matches!(
+                    snapshot,
+                    DestinationSnapshot::Missing {
+                        readable: false,
+                        ..
+                    }
+                ),
+            });
             self.by_key.insert(key, index);
             (writer, index)
         };
@@ -122,14 +137,17 @@ impl StagedOutputs {
         } else {
             return Ok(None);
         };
+        // Private scratch is readable even when a new destination would not be.
         self.by_key
             .get(&key)
-            .map(|&index| self.files[index].reopen().map_err(Into::into))
+            .map(|&index| &self.files[index])
+            .filter(|file| file.readable)
+            .map(|file| file.scratch.reopen().map_err(Into::into))
             .transpose()
     }
 
     pub(super) fn reserve_through(&mut self, index: usize, length: u64) -> io::Result<()> {
-        self.files[index].reserve_through(length)
+        self.files[index].scratch.reserve_through(length)
     }
 
     pub(super) fn verify(&self) -> Result<()> {
@@ -144,14 +162,18 @@ impl StagedOutputs {
             DestinationSnapshot::Existing { file, parent } => {
                 Self::reopen_target(path, file, *parent)?;
             }
-            DestinationSnapshot::Missing { parent } => {
+            DestinationSnapshot::Missing { parent, readable } => {
                 let directory = Self::reopen_parent(path, *parent)?;
                 ensure!(
                     path_policy::inspect_output_in(&directory, path)?.is_none(),
                     "Script output appeared after preparation: {}",
                     visible_path(path)
                 );
-                path_policy::probe_output_parent(&directory, path)?;
+                ensure!(
+                    path_policy::probe_output_parent(&directory, path)? == *readable,
+                    "Script output read access changed after preparation: {}",
+                    visible_path(path)
+                );
             }
         }
         Ok(())
@@ -207,14 +229,14 @@ impl StagedOutputs {
                 continue;
             }
             let result = (|| -> Result<()> {
-                let mut source = self.files[*index].reopen()?;
+                let mut source = self.files[*index].scratch.reopen()?;
                 let mut destination = match snapshot {
                     DestinationSnapshot::Existing { file, parent } => {
                         let file = Self::reopen_target(path, file, *parent)?;
                         path_policy::truncate_output(&file, path)?;
                         file
                     }
-                    DestinationSnapshot::Missing { parent } => {
+                    DestinationSnapshot::Missing { parent, .. } => {
                         let directory = Self::reopen_parent(path, *parent)?;
                         path_policy::create_output_in(&directory, path)?
                     }

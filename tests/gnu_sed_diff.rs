@@ -2538,6 +2538,129 @@ fn side_reads_observe_buffered_script_outputs() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn file_json_respects_side_output_read_access_and_source_order() -> anyhow::Result<()> {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_none() {
+        return Ok(());
+    }
+    let gnu = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        for mode in ["--streaming", "--no-streaming"] {
+            for (mask, existing_mode) in [
+                (0o0400, None),
+                (0o0600, None),
+                (0o0200, Some(0o200)),
+                (0o0400, Some(0o200)),
+                (0o0600, Some(0o200)),
+                (0o0077, None),
+                (0o0077, Some(0o600)),
+                (0o0077, Some(0o200)),
+            ] {
+                for size in [1, 4096] {
+                    for writer in ["w side", "W side", "s/a/a/w side"] {
+                        for reader in ["r side", "R side"] {
+                            for read_first in [false, true] {
+                                let mut parts = [writer, reader];
+                                if read_first {
+                                    parts.swap(0, 1);
+                                }
+                                let script = ["-e", parts[0], "-e", parts[1], "f"];
+                                let input = [vec![b'a'; size], vec![b'\n']].concat();
+                                let temp = tempdir()?;
+                                let run_side =
+                                    |program: &Path,
+                                     flags: &[&str],
+                                     directory: &str|
+                                     -> anyhow::Result<_> {
+                                        let root = temp.path().join(directory);
+                                        fs::create_dir(&root)?;
+                                        fs::write(root.join("f"), &input)?;
+                                        let side = root.join("side");
+                                        if let Some(permissions) = existing_mode {
+                                            fs::write(&side, b"old\n")?;
+                                            fs::set_permissions(
+                                                &side,
+                                                fs::Permissions::from_mode(permissions),
+                                            )?;
+                                        }
+                                        let mut child = std::process::Command::new(program);
+                                        child
+                                            .env("SEDX_HOME", root.join("home"))
+                                            .env("TMPDIR", &root)
+                                            .args(flags)
+                                            .args(script);
+                                        // SAFETY: umask only changes the forked child.
+                                        unsafe {
+                                            child.pre_exec(move || {
+                                                libc::umask(mask);
+                                                Ok(())
+                                            });
+                                        }
+                                        let output =
+                                            run(&mut Command::from_std(child), &root, "C", b"")?;
+                                        assert_eq!(
+                                            output.status.code(),
+                                            Some(0),
+                                            "{program:?} {script:?} {mask:04o} {existing_mode:?} {size}: {output:?}"
+                                        );
+                                        assert!(output.stderr.is_empty(), "{output:?}");
+                                        let permissions =
+                                            fs::metadata(&side)?.permissions().mode() & 0o777;
+                                        fs::set_permissions(
+                                            &side,
+                                            fs::Permissions::from_mode(0o600),
+                                        )?;
+                                        assert!(!fs::read_dir(&root)?.any(|entry| {
+                                            entry
+                                                .unwrap()
+                                                .file_name()
+                                                .to_string_lossy()
+                                                .starts_with(".sedx-")
+                                        }));
+                                        Ok((
+                                            output.stdout,
+                                            fs::read(root.join("f"))?,
+                                            fs::read(side)?,
+                                            permissions,
+                                        ))
+                                    };
+                                let mut gnu_flags: Vec<_> =
+                                    dialect.gnu_flag().into_iter().collect();
+                                gnu_flags.push("-i");
+                                let (stdout, expected, reference_side, reference_mode) =
+                                    run_side(Path::new(&gnu), &gnu_flags, "gnu")?;
+                                assert!(stdout.is_empty());
+                                let (stdout, actual, side, permissions) = run_side(
+                                    Path::new(env!("CARGO_BIN_EXE_sedx")),
+                                    &[dialect.sedx_flag(), mode, "--json"],
+                                    "sedx",
+                                )?;
+                                let report: Value = serde_json::from_slice(&stdout)?;
+                                assert_eq!(report["expression"], parts.join("\n"));
+                                assert_eq!(report["files"].as_array().unwrap().len(), 1);
+                                assert!(
+                                    actual == expected,
+                                    "{script:?} {mask:04o} {existing_mode:?} {size}: input length {} vs {}",
+                                    actual.len(),
+                                    expected.len()
+                                );
+                                assert_eq!(reference_side, input);
+                                assert_eq!(side, input);
+                                assert_eq!(permissions, reference_mode);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn side_write_buffer_survives_between_file_operands() {
     let dir = tempdir().unwrap();
