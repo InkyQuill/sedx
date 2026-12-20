@@ -369,7 +369,7 @@ fn file_commands_preserve_braces_in_filenames() {
     for mode in [None, Some("--streaming"), Some("--no-streaming")] {
         for (script, expected) in [
             ("r {source;two}.txt", "foo\nextra\nsecond\n"),
-            ("{R {source;two}.txt};:done", "foo\nextra\n"),
+            ("{R {source;two}.txt\n};:done", "foo\nextra\n"),
             ("w {one;two}.txt", "foo\n"),
             ("w {written}.txt", "foo\n"),
             ("W {first}.txt\n:done", "foo\n"),
@@ -980,5 +980,61 @@ fn public_quit_parsers_validate_and_carry_the_status() {
             commands::parse_quit_without_print(script).is_err(),
             "{script}"
         );
+    }
+}
+
+#[test]
+fn read_filename_parser_entry_points_preserve_trailing_bytes() {
+    use sedx::parser::io::{parse_read_file, parse_read_line};
+
+    let name = "side;p \t\r\\";
+    let script = format!("  r \t{name}\np");
+    assert_eq!(
+        parse_read_file(&script).unwrap(),
+        Command::ReadFile {
+            filename: name.into(),
+            range: None
+        },
+    );
+    let script = format!("  R \t{name}\np");
+    assert_eq!(
+        parse_read_line(&script).unwrap(),
+        Command::ReadLine {
+            filename: name.into(),
+            range: None
+        },
+    );
+}
+
+#[test]
+fn read_filenames_require_an_operand_and_a_separate_group_closer() {
+    for command in ['r', 'R'] {
+        for (script, message) in [
+            (format!("{command}"), "requires a filename"),
+            (format!("{command} \t\np"), "requires a filename"),
+            (
+                format!("{{{command} {{source;two}}.txt}};:done"),
+                "missing closing",
+            ),
+        ] {
+            assert!(
+                parse_sed_expression(&script)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message)
+            );
+            let home = TempDir::new().unwrap();
+            for dialect in [None, Some("-B"), Some("-E")] {
+                common::sedx_isolated(home.path())
+                    .env("LC_ALL", "C")
+                    .args(dialect)
+                    .args(["-e", &script])
+                    .write_stdin("a\n")
+                    .assert()
+                    .code(1)
+                    .stdout("")
+                    .stderr(predicate::str::contains(message));
+            }
+        }
     }
 }
