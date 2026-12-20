@@ -437,6 +437,17 @@ fn parse_commands<'a>(
                         .unwrap_or(name.len())
                 });
                 let end = source.len() - name.len() + name_end;
+                let rest = &source[end..];
+                // The command loop accepts Unicode whitespace in PCRE mode.
+                // GNU label operands end at a blank, after which only ASCII
+                // whitespace can separate the operand from the next command.
+                if !sed
+                    && rest
+                        .trim_start_matches(|ch| ch != '\n' && script_space(ch, true))
+                        .starts_with(|ch: char| !ch.is_ascii() && ch.is_whitespace())
+                {
+                    bail!("unexpected whitespace after label operand");
+                }
                 commands.push(parse_command_at(&source[..end], pos, ch, parser, false)?);
                 input = &input[end..];
                 continue;

@@ -5475,6 +5475,32 @@ fn inline_comments_preserve_literal_label_bytes() {
 }
 
 #[test]
+fn inline_comments_reject_non_gnu_space_after_label_operands() {
+    for (branch, prefix, expected) in [
+        ("b", "s/a/b/;", "b\n"),
+        ("t", "s/a/b/;", "b\n"),
+        ("T", "", "a\n"),
+    ] {
+        for separator in [' ', '\t'] {
+            for space in ['\u{a0}', '\u{2003}'] {
+                for script in [
+                    format!("{prefix}{branch} x{separator}{space}#c\nd;:x"),
+                    format!("{prefix}{branch} x;:x{separator}{space}#c"),
+                    format!("{prefix}1{{{branch} x;:x{separator}{space}#c\n}}"),
+                ] {
+                    check_rejected_inline_comment(&script, 1);
+                }
+            }
+        }
+
+        for space in ['\r', '\u{b}', '\u{c}'] {
+            let script = format!("{prefix}{branch} x {space}#c\nd;:x\t{space}#c");
+            check_inline_comment_sources(&["-e", &script], "a\n", expected, expected, &[], true);
+        }
+    }
+}
+
+#[test]
 fn inline_comments_respect_label_and_branch_boundaries() {
     for (branch, prefix, expected) in [("b", "", "a\n"), ("t", "s/a/b/;", "b\n"), ("T", "", "a\n")]
     {
