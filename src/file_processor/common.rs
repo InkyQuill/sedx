@@ -567,7 +567,7 @@ pub(super) struct FileEffects {
     pub metadata: bool,
     pub listed: bool,
     pub input_read: bool,
-    pub quit: bool,
+    pub quit_status: Option<u8>,
     pub quit_added_lf: bool,
 }
 
@@ -575,14 +575,15 @@ impl FileEffects {
     pub fn preserves_input(self, quiet: bool, commands: &[Command]) -> bool {
         // A list display cannot suppress a rewrite to an empty selection.
         !(self.edited || quiet && self.selected)
-            && (self.quit
+            && (self.quit_status.is_some()
                 || quiet && (self.metadata || self.listed && !can_rewrite_files(commands, quiet)))
     }
 
     pub fn reports_selection(self, preview_selection: bool) -> bool {
         // Metadata alone has no selection. Reads and exits can suppress
         // physical input records even when the script also prints metadata.
-        preview_selection && (!(self.metadata || self.listed) || self.input_read || self.quit)
+        preview_selection
+            && (!(self.metadata || self.listed) || self.input_read || self.quit_status.is_some())
     }
 }
 
@@ -700,6 +701,8 @@ pub struct FileDiff {
     pub changes: Vec<LineChange>,
     pub all_lines: Vec<(usize, String, ChangeType)>, // (line_number, content, change_type)
     pub printed_lines: Vec<String>,                  // Lines from print commands
+    /// Process status requested by an executed quit command.
+    pub quit_status: Option<u8>,
     pub is_streaming: bool, // True if processed in streaming mode (all_lines may be empty)
 }
 

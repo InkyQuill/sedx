@@ -107,13 +107,22 @@ Unix opens use `O_NOFOLLOW` for the final component. Windows opens use `FILE_FLA
 | Substitution | `s/pattern/replacement/flags`, with flags such as `g`, a match number, `i` and `p` |
 | Character translation | `y/source/destination/` |
 | Delete, print, quit | `d`, `p`, `q`, `Q` |
-| Insert, append, change | `i text`, `a text`, `c\text` |
+| Insert, append, change | `i text`, `a text`, `c text` or `c\text` |
 | Escaped listing | `l`, `l N` |
 | Hold space | `h`, `H`, `g`, `G`, `x` |
 | Multiline pattern space | `n`, `N`, `P`, `D` |
 | Group and branch | `{…}`, `:label`, `b`, `t`, `T` |
 | File I/O | `r`, `R`, `w`, `W` |
 | Line number, filename, clear pattern space | `=`, `F`, `z` |
+
+The `c` command replaces each selected line, or an entire addressed range, with
+the supplied text. For example, `2,4c Replacement` replaces lines 2 through 4
+with one line. The command accepts text immediately after `c` or after spaces
+and tabs. Use `c\text` to preserve leading spaces in the replacement. Semicolons,
+hash signs and braces inside the replacement are literal. A physical newline
+ends the replacement unless escaped with a backslash. A physical newline
+immediately after `c` supplies an empty replacement. Ending the script source
+after `c` and optional spaces or tabs reports missing text.
 
 `y` maps each source character to the destination character at the same position in one pass. For example, `y/ab/bc/` changes `ab` to `bc`. The two fields must contain the same number of characters after decoding escapes such as `\n` and `\x41`. Use an alternate single-byte delimiter or escape it with a backslash inside either field. The fields are literal and the command takes no flags. In the `C` locale it maps individual bytes and the last pairing wins for repeated source bytes. On glibc, multibyte locales use the system locale to determine character boundaries in both fields and in the input. On other builds, multibyte translation uses UTF-8 boundaries. The first pairing wins for repeated source characters in multibyte mode. Use BRE or ERE when the transformation needs to preserve non-UTF-8 bytes.
 
@@ -126,6 +135,10 @@ On input `a\n`, `s/a/b/;t next;:next;t end;s/b/c/;:end` prints `c\n`. The first 
 Addresses include one-based line numbers, the last-line address `$`, regular expressions delimited by slashes, inclusive ranges such as `2,5` and `/start/,/end/`, stepping such as `1~2`, relative ranges such as `/start/,+2`, and negation via `!`. Validate the address with the intended command and processing mode when migrating scripts. The [command tests](../tests/command_coverage.rs) and [streaming tests](../tests/streaming.rs) show exercised combinations.
 
 On stdin and in both file processing modes, a regex end address is first checked on the visit after the range opens. The special range `0,/MARK/` starts open and can close on the first input line. A second visit on the same input line can close a range when a branch or `D` restarts execution. When the second line number precedes the first, as in `4,2p`, the range selects line four. Each command and each group maintains its own range state. Commands skipped by a branch or group address do not update their ranges. Range state starts fresh for each input file.
+
+The GNU quit commands accept an optional decimal status. `q` finishes the current line's normal output before stopping. `Q` suppresses its automatic output. Both default to status 0. For example, with input `a\n`, `q5` writes `a\n` and returns 5, and `Q5` returns 5 with empty output. Here `\n` denotes a line feed. A command that is never reached does not set a status.
+
+For positional files, an executed quit stops the batch after the current file, including with status 0. SedX finalizes reports and any permitted edits or backups for the processed files before returning the status. A quit-only script leaves positional files intact. Dry-run returns the same requested status with its preview and leaves the input files intact. Processing and output errors take precedence over a requested status.
 
 In both file processors, `d` and `c` end the cycle, `q` stops input processing, and `n` or `N` stops the script when there is no next line. These exits also stop execution outside an enclosing group. At EOF, default output emits the current pattern space once, and `-n` keeps only output already selected or explicitly written. JSON reports each omitted trailing input line after `q` as a deletion. With `-n`, it also accounts for unprinted input at the point where `q` stops. A quiet script consisting only of reading or reporting commands, without a pattern-space print, leaves the input file intact. For such a script with `n` or `N`, JSON lists the suppressed physical input lines as deletions in both dry-run and apply. When the script selects output, JSON attributes suppressed lines to their original input positions, including repeated text. When `N` has joined input lines, `d` reports each discarded source line separately. For `c`, the first line of replacement text replaces the first discarded line of the pattern space, and the report lists additional replacement lines as additions and the remaining discarded source lines as deletions.
 

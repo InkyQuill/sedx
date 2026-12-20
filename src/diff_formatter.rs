@@ -1,4 +1,4 @@
-use crate::batch_resources::{ScratchBudget, ScratchFile};
+use crate::batch_resources::{ScratchBudget, ScratchSpool};
 use crate::file_processor::{ChangeType, FileDiff, FileReport, LineChange};
 use crate::terminal_text::{visible, visible_lines};
 use colored::*;
@@ -27,7 +27,7 @@ impl ChangeSummary {
 
 /// Buffer change records on disk until the command can emit its JSON report.
 pub struct JsonChanges {
-    records: BufWriter<ScratchFile>,
+    records: BufWriter<ScratchSpool>,
     summary: ChangeSummary,
 }
 
@@ -39,7 +39,7 @@ impl JsonChanges {
 
     pub(crate) fn with_budget(budget: &ScratchBudget) -> anyhow::Result<Self> {
         Ok(Self {
-            records: BufWriter::new(ScratchFile::new(&std::env::temp_dir(), budget)?),
+            records: BufWriter::new(ScratchSpool::spool(&std::env::temp_dir(), budget, None)?),
             summary: ChangeSummary::default(),
         })
     }
@@ -535,6 +535,7 @@ mod tests {
             changes,
             all_lines,
             printed_lines: Vec::new(),
+            quit_status: None,
             is_streaming: false,
         }
     }
@@ -682,6 +683,7 @@ mod tests {
             changes,
             all_lines: vec![], // Empty for streaming mode
             printed_lines: vec![],
+            quit_status: None,
             is_streaming: true, // Streaming mode
         };
 
@@ -700,6 +702,7 @@ mod tests {
             changes: vec![],
             all_lines: vec![],
             printed_lines: vec!["printed line 1".to_string(), "printed line 2".to_string()],
+            quit_status: None,
             is_streaming: false,
         };
 

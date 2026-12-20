@@ -382,6 +382,7 @@ fn existing_file_diff_literal_still_formats() {
         changes: vec![],
         all_lines: vec![],
         printed_lines: vec!["example\nnext".into()],
+        quit_status: None,
         is_streaming: false,
     };
     assert_eq!(

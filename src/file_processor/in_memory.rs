@@ -96,9 +96,8 @@ pub enum CycleResult {
     /// Contains the target program counter (command index)
     Branch(usize),
 
-    /// Quit processing immediately (q/Q commands)
-    /// Returns exit code (0 for q, N for Q)
-    Quit(i32),
+    /// Stop the input loop, with a process status only for q or Q.
+    Quit(Option<u8>),
 }
 
 /// State for a single sed cycle
@@ -455,6 +454,8 @@ impl WriteOutputs {
     pub(crate) fn for_files<'a>(
         commands: &[Command],
         paths: &'a [PathBuf],
+        later_operands: impl Iterator<Item = PathBuf>,
+        has_quit: bool,
     ) -> Result<Self, (&'a Path, anyhow::Error)> {
         let mut outputs = Self::default();
         if super::common::contains_external_write(commands) {
@@ -465,12 +466,33 @@ impl WriteOutputs {
                 if let Some(location) = path_policy::file_location(path).map_err(with_path)? {
                     input_locations.insert(location);
                 }
-                if path_policy::validate_operand(path)
+                let identity = if has_quit {
+                    path_policy::inspect_operand_identity(path).map_err(with_path)?
+                } else if path_policy::validate_operand(path)
                     .map_err(with_path)?
                     .is_some()
                 {
                     let input = path_policy::open_input(path).map_err(with_path)?;
-                    inputs.insert(path_policy::FileIdentity::of(&input).map_err(with_path)?);
+                    Some(path_policy::FileIdentity::of(&input).map_err(with_path)?)
+                } else {
+                    None
+                };
+                inputs.extend(identity);
+            }
+            // An earlier invalid operand can stop the batch, but must not
+            // remove later inputs from auxiliary-output protection.
+            for operand in later_operands {
+                match path_policy::resolve_operand(&operand, false) {
+                    Ok(Some((path, binding, _))) => {
+                        input_locations.insert(path);
+                        inputs.insert(binding.file);
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(location)) = path_policy::file_location(&operand) {
+                            input_locations.insert(location);
+                        }
+                    }
+                    Err(_) => {} // This operand also failed the input path policy.
                 }
             }
             outputs.inputs = Arc::new(inputs);
@@ -843,6 +865,7 @@ impl FileProcessor {
             all_lines: Vec::new(),
             printed_lines: self.printed_lines.clone(),
             is_streaming: false,
+            quit_status: effects.quit_status,
         };
         let mut new_text = render_records(&output)?;
         if let Some(writer) = read_only_output {
@@ -950,10 +973,17 @@ impl FileProcessor {
     }
 
     pub fn apply_stdin_bytes(&mut self, input: &[u8]) -> Result<Vec<u8>> {
+        self.apply_stdin_with_status(input)
+            .map(|(output, _)| output)
+    }
+
+    /// Apply a script to stdin bytes and return any requested process status.
+    pub fn apply_stdin_with_status(&mut self, input: &[u8]) -> Result<(Vec<u8>, Option<u8>)> {
         let content = self.read_input(input)?;
-        let result = render_records(&self.apply_source(&content, None, None)?.0)?;
+        let (output, effects) = self.apply_source(&content, None, None)?;
+        let result = render_records(&output)?;
         self.write_outputs.flush()?;
-        Ok(self.output_bytes(result))
+        Ok((self.output_bytes(result), effects.quit_status))
     }
 
     fn apply_source(
@@ -1183,7 +1213,8 @@ impl FileProcessor {
                     CycleResult::RestartCycle => {
                         pc = 0;
                     }
-                    CycleResult::Quit(_code) => {
+                    CycleResult::Quit(status) => {
+                        ranges.effects.quit_status = status;
                         quit = true;
                         break;
                     }
@@ -1569,18 +1600,16 @@ impl FileProcessor {
                 std::mem::swap(&mut state.pattern_terminated, &mut state.hold_terminated);
                 Ok(CycleResult::Continue)
             }
-            Command::Quit { .. } => {
-                ranges.effects.quit = true;
+            Command::Quit { status, .. } => {
                 ranges.flush_on_quit = true;
-                Ok(CycleResult::Quit(0))
+                Ok(CycleResult::Quit(Some(*status)))
             }
-            Command::QuitWithoutPrint { .. } => {
-                ranges.effects.quit = true;
+            Command::QuitWithoutPrint { status, .. } => {
                 ranges.effects.edited |= pattern_changed(state, ranges.pattern_start);
                 state.deleted = true;
                 ranges.discards_pattern = true;
                 state.appended_after.clear();
-                Ok(CycleResult::Quit(0))
+                Ok(CycleResult::Quit(Some(*status)))
             }
             Command::EmptyInsertion { .. }
             | Command::Label { .. }
@@ -1716,7 +1745,7 @@ impl FileProcessor {
             Ok(CycleResult::Continue)
         } else {
             state.deleted = true;
-            Ok(CycleResult::Quit(0))
+            Ok(CycleResult::Quit(None))
         }
     }
 
@@ -1749,7 +1778,7 @@ impl FileProcessor {
                 state.emit_pattern(false);
             }
             state.deleted = true;
-            Ok(CycleResult::Quit(0))
+            Ok(CycleResult::Quit(None))
         }
     }
 

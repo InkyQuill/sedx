@@ -11,7 +11,6 @@ use crate::command::{Address, Command, CommandText};
 use crate::terminal_text::visible;
 use anyhow::{Result, anyhow, bail};
 pub use errors::format_parse_error;
-use std::ops::Range;
 
 pub(crate) const DEFAULT_LIST_WIDTH: usize = 70;
 
@@ -19,7 +18,6 @@ pub(crate) const DEFAULT_LIST_WIDTH: usize = 70;
 pub struct Parser {
     regex_flavor: RegexFlavor,
     list_width: usize,
-    script_file_ranges_from_tail: Vec<Range<usize>>,
     script_boundaries_from_tail: Vec<usize>,
 }
 
@@ -30,7 +28,6 @@ impl Parser {
         Self {
             regex_flavor,
             list_width: DEFAULT_LIST_WIDTH,
-            script_file_ranges_from_tail: Vec::new(),
             script_boundaries_from_tail: Vec::new(),
         }
     }
@@ -46,27 +43,13 @@ impl Parser {
         mut self,
         expression: &str,
         mut boundaries: Vec<usize>,
-        mut file_ranges: Vec<Range<usize>>,
     ) -> Self {
         // Lookahead and nested groups parse suffixes of the same script.
         for offset in &mut boundaries {
             *offset = expression.len() - *offset;
         }
-        for range in &mut file_ranges {
-            *range = expression.len() - range.end..expression.len() - range.start;
-        }
-        file_ranges.reverse();
         self.script_boundaries_from_tail = boundaries;
-        self.script_file_ranges_from_tail = file_ranges;
         self
-    }
-
-    fn is_script_file_byte(&self, offset_from_tail: usize) -> bool {
-        let ranges = &self.script_file_ranges_from_tail;
-        let index = ranges.partition_point(|range| range.end <= offset_from_tail);
-        ranges
-            .get(index)
-            .is_some_and(|range| range.contains(&offset_from_tail))
     }
 
     fn current_script_source<'a>(&self, input: &'a str) -> &'a str {
@@ -361,28 +344,18 @@ fn parse_commands<'a>(
         } else {
             let args_start = pos + ch.len_utf8();
             let args = &input[args_start..];
-            // The parser and group lookahead always visit suffixes of the script.
-            let in_script_file =
-                parser.is_some_and(|parser| parser.is_script_file_byte(input.len() - args_start));
-            // Only a physical LF can supply empty text at the end of a script file.
-            if in_script_file
-                && matches!(ch, 'a' | 'i' | 'c')
-                && source[args_start..]
+            if matches!(ch, 'a' | 'i' | 'c') {
+                // A physical LF supplies empty text. The synthetic LF
+                // between sources only separates commands.
+                if source[args_start..]
                     .trim_start_matches([' ', '\t'])
                     .is_empty()
-            {
-                bail!("missing text for '{ch}' command");
-            }
-            let text_args = args.trim_start_matches([' ', '\t']);
-            let insertion = matches!(ch, 'a' | 'i');
-            if insertion || ch == 'c' && (sed || in_script_file || text_args.starts_with('\\')) {
-                let boundaries =
-                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
-                // A physical LF supplies an empty argument, while the
-                // synthetic LF joining script sources stands for source EOF.
-                if text_args.is_empty() || boundaries.contains(&text_args.len()) {
+                {
                     bail!("missing text for '{ch}' command");
                 }
+                let text_args = args.trim_start_matches([' ', '\t']);
+                let boundaries =
+                    parser.map_or(&[][..], |p| p.script_boundaries_from_tail.as_slice());
                 let addr_part = &input[..pos];
                 if text_args == "\\" {
                     // The introducer reached EOF before any text was supplied.
@@ -436,7 +409,7 @@ fn parse_commands<'a>(
                 // GNU reads the filename to LF or the end of the source.
                 let operand = &source[args_start..];
                 let end = args_start + operand.find('\n').unwrap_or(operand.len());
-                commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
+                commands.push(parse_command_at(&input[..end], pos, ch, parser, false)?);
                 input = &input[end..];
                 continue;
             }
@@ -447,21 +420,28 @@ fn parse_commands<'a>(
                 input = &args[source_args.len() - rest.len()..];
                 continue;
             }
-            let is_flow = matches!(ch, ':' | 'b' | 't' | 'T');
-            if sed && is_flow {
-                let operand = &source[args_start..];
-                let name = operand.trim_start_matches([' ', '\t']);
+            if matches!(ch, ':' | 'b' | 't' | 'T') {
+                let name = source[args_start..].trim_start_matches([' ', '\t']);
+                // Keep existing top-level braced labels in PCRE mode when
+                // the operand does not end at an inline comment.
+                let legacy_end = if !sed && depth == 0 && name.starts_with('{') {
+                    let end = argument_separator(name, true, false, true).unwrap_or(name.len());
+                    (!name[..end].contains('#') && !name[end..].starts_with('#')).then_some(end)
+                } else {
+                    None
+                };
                 // GNU label names have no escape syntax. Leave the delimiter
                 // for the command loop, including a brace or the next command.
-                let name_end = name
-                    .find([' ', '\t', '\n', ';', '}', '#'])
-                    .unwrap_or(name.len());
+                let name_end = legacy_end.unwrap_or_else(|| {
+                    name.find([' ', '\t', '\n', ';', '}', '#'])
+                        .unwrap_or(name.len())
+                });
                 let end = source.len() - name.len() + name_end;
-                commands.push(parse_command_at(&source[..end], pos, ch, parser)?);
+                commands.push(parse_command_at(&source[..end], pos, ch, parser, false)?);
                 input = &input[end..];
                 continue;
             }
-            let has_literal_braces = is_flow || matches!(ch, 'r' | 'R');
+            let has_literal_braces = matches!(ch, 'r' | 'R');
             // A trailing backslash in a label or filename cannot escape
             // the synthetic LF and absorb the next source's command.
             let trailing_end = if has_literal_braces {
@@ -476,7 +456,7 @@ fn parse_commands<'a>(
                     let tail_start = source.len() - field_tail.len();
                     if substitution::write_flag_offset(field_tail).is_some() {
                         let end = tail_start + field_tail.find('\n').unwrap_or(field_tail.len());
-                        commands.push(parse_command_at(&input[..end], pos, ch, parser)?);
+                        commands.push(parse_command_at(&input[..end], pos, ch, parser, false)?);
                         input = &input[end..];
                         continue;
                     }
@@ -491,39 +471,53 @@ fn parse_commands<'a>(
                 }
                 _ => &input[args_start..trailing_end],
             };
-            // Braced arguments can contain semicolons and can nest inside groups.
-            let mut argument_depth = 0;
-            // Label names do not use backslash quoting. Keep the comment
-            // marker visible even when the name ends in a backslash.
-            let flow_end = if is_flow {
-                trailing.find(['#', '\n']).unwrap_or(trailing.len())
-            } else {
-                trailing.len()
-            };
-            let allows_comment = !matches!(ch, 'r' | 'R' | 'c');
-            let separator = find_unescaped(&trailing[..flow_end], |ch| {
-                match ch {
-                    '{' if has_literal_braces => argument_depth += 1,
-                    '}' if argument_depth > 0 => argument_depth -= 1,
-                    '}' => return depth != 0 || !has_literal_braces,
-                    '#' if allows_comment => return true,
-                    ';' => return argument_depth == 0,
-                    '\n' => return true,
-                    _ => {}
-                }
-                false
-            });
-            let end = trailing_end - trailing.len() + separator.unwrap_or(flow_end);
+            let separator = argument_separator(
+                trailing,
+                has_literal_braces,
+                depth != 0,
+                !has_literal_braces,
+            );
+            let end = trailing_end - trailing.len() + separator.unwrap_or(trailing.len());
             let rest = &input[end..];
             let has_substitution_crlf = ch == 's'
                 && input[..end].ends_with('\r')
                 && rest.starts_with('\n')
                 && !parser.is_some_and(|p| p.script_boundaries_from_tail.contains(&rest.len()));
-            let command_end = end + usize::from(has_substitution_crlf);
-            commands.push(parse_command_at(&input[..command_end], pos, ch, parser)?);
+            let inline_comment = rest.starts_with('#');
+            let command_end =
+                end + usize::from(has_substitution_crlf || ch == 's' && inline_comment);
+            commands.push(parse_command_at(
+                &input[..command_end],
+                pos,
+                ch,
+                parser,
+                inline_comment,
+            )?);
             input = rest;
         }
     }
+}
+
+fn argument_separator(
+    args: &str,
+    literal_braces: bool,
+    in_group: bool,
+    allows_comment: bool,
+) -> Option<usize> {
+    // Braced arguments can contain semicolons and can nest inside groups.
+    let mut depth = 0;
+    find_unescaped(args, |ch| {
+        match ch {
+            '{' if literal_braces => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            '}' => return in_group || !literal_braces,
+            '#' if allows_comment => return true,
+            ';' => return depth == 0,
+            '\n' => return true,
+            _ => {}
+        }
+        false
+    })
 }
 
 fn is_group_boundary(rest: &str) -> bool {
@@ -570,12 +564,13 @@ fn parse_command_at(
     pos: usize,
     char_at_pos: char,
     parser: Option<&Parser>,
+    inline_comment: bool,
 ) -> Result<Command> {
     let sed = uses_sed_regex(parser);
-    if "dpqQhHgGxnNPD=Fz".contains(char_at_pos)
+    if "dphHgGxnNPD=Fz".contains(char_at_pos)
         && !cmd[pos + 1..]
             .trim_matches(|ch: char| {
-                if sed {
+                if sed || inline_comment {
                     matches!(ch, ' ' | '\t' | '\n')
                 } else {
                     ch.is_whitespace()
@@ -586,8 +581,10 @@ fn parse_command_at(
         bail!("unexpected content after '{char_at_pos}' command (expected ';')");
     }
     // Whitespace can be a delimiter or part of a filename or label.
-    let cmd = if matches!(char_at_pos, 's' | 'l' | 'w' | 'W')
-        || sed && matches!(char_at_pos, 'r' | 'R' | ':' | 'b' | 't' | 'T')
+    let cmd = if matches!(
+        char_at_pos,
+        's' | 'l' | 'q' | 'Q' | 'w' | 'W' | ':' | 'b' | 't' | 'T'
+    ) || sed && matches!(char_at_pos, 'r' | 'R')
     {
         cmd
     } else {
@@ -597,7 +594,6 @@ fn parse_command_at(
         's' => substitution::parse_substitution_at(cmd, pos, parser),
         'i' => commands::parse_insert_at(cmd, pos, sed),
         'a' => commands::parse_append_at(cmd, pos, sed),
-        'c' => commands::parse_change_at(cmd, pos, sed),
         'd' => commands::parse_delete_at(cmd, pos, sed),
         'p' => commands::parse_print_at(cmd, pos, sed),
         'q' => commands::parse_quit_at(cmd, pos, sed),
@@ -611,7 +607,7 @@ fn parse_command_at(
         'N' => commands::parse_next_append_at(cmd, pos, sed),
         'P' => commands::parse_print_first_line_at(cmd, pos, sed),
         'D' => commands::parse_delete_first_line_at(cmd, pos, sed),
-        ':' if pos == 0 => flow::parse_label_with_dialect(cmd, sed),
+        ':' if pos == 0 => flow::parse_label_at(cmd),
         'b' | 't' | 'T' => flow::parse_flow(cmd, pos, char_at_pos, sed),
         '=' => commands::parse_print_line_number_at(cmd, pos, sed),
         'l' => commands::parse_list_at(

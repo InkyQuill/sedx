@@ -53,6 +53,7 @@ EXAMPLES:
   sedx '/error/s/test/fix/' file.txt       Only in lines matching 'error'
   sedx 'y/abc/ABC/' file.txt              Translate characters
   sedx '5,10d' file.txt                    Delete lines 5-10
+  sedx '5c new text' file.txt             Replace the fifth line
   sedx '1i heading' file.txt             Insert text before the first line
   sedx '$a footer' file.txt              Append text after the last line
   sedx '{s/a/A/g; s/b/B/g}' file.txt      Multiple commands
@@ -623,6 +624,7 @@ pub enum RegexFlavor {
 pub enum Args {
     Execute {
         expression: String,
+        #[allow(dead_code, reason = "retained for library callers")]
         script_file_ranges: Vec<Range<usize>>,
         script_boundaries: Vec<usize>,
         files: Vec<String>,

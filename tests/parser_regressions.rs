@@ -400,21 +400,14 @@ fn file_commands_preserve_braces_in_filenames() {
 #[test]
 fn top_level_flow_commands_preserve_braces_in_labels() {
     let home = TempDir::new().unwrap();
-    for script in [
-        "b {done};d;:{done}",
-        "T {done};d;:{done}",
-        "s/foo/bar/;t {done};d;:{done}",
-        "b {x;:y};d;:{x;:y}",
+    for (script, command_count, expected) in [
+        ("b {done};d;:{done}", 3, "foo\n"),
+        ("T {done};d;:{done}", 3, "foo\n"),
+        ("s/foo/bar/;t {done};d;:{done}", 4, "bar\n"),
+        ("b {x;:y};d;:{x;:y}", 3, "foo\n"),
+        ("b {done};s/foo/#/;:{done}", 3, "foo\n"),
     ] {
-        let expected = if script.starts_with('s') {
-            "bar\n"
-        } else {
-            "foo\n"
-        };
-        assert_eq!(
-            parse_sed_expression(script).unwrap().len(),
-            if script.starts_with('s') { 4 } else { 3 }
-        );
+        assert_eq!(parse_sed_expression(script).unwrap().len(), command_count);
         common::sedx_isolated(home.path())
             .arg(script)
             .write_stdin("foo\n")
@@ -871,6 +864,7 @@ fn whitespace_address_delimiters_survive_command_dispatch() {
             commands::parse_quit(&format!("{address_text}q")).unwrap(),
             Command::Quit {
                 address: Some(pattern.clone()),
+                status: 0,
             }
         );
         assert_eq!(
@@ -958,4 +952,33 @@ fn public_parser_entry_points_share_delimiter_rules() {
     }
     assert!(io::is_inside_pattern_address(branch, 4));
     assert!(!io::is_inside_pattern_address(branch, 7));
+}
+
+#[test]
+fn public_quit_parsers_validate_and_carry_the_status() {
+    use sedx::parser::commands;
+
+    assert!(matches!(
+        commands::parse_quit("2q 005"),
+        Ok(Command::Quit {
+            address: Some(Address::LineNumber(2)),
+            status: 5
+        })
+    ));
+    assert!(matches!(
+        commands::parse_quit_without_print("Q257 # comment"),
+        Ok(Command::QuitWithoutPrint {
+            address: None,
+            status: 1
+        })
+    ));
+    for script in ["q-5", "q5 7", "1,2q5", "Q5", "q5;p"] {
+        assert!(commands::parse_quit(script).is_err(), "{script}");
+    }
+    for script in ["Q+5", "Q5x", "1,2Q5", "q5", "Q5;p"] {
+        assert!(
+            commands::parse_quit_without_print(script).is_err(),
+            "{script}"
+        );
+    }
 }

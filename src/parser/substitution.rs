@@ -110,7 +110,7 @@ pub(super) fn check_substitution_tail(
         return Ok(());
     }
     let sed = super::uses_sed_regex(parser);
-    if sed && tail.trim_start_matches(is_flag_or_blank).starts_with('#') {
+    if tail.trim_start_matches(is_flag_or_blank).starts_with('#') {
         return Ok(());
     }
     let after_flags = tail.trim_start_matches(is_substitution_flag);
@@ -198,13 +198,17 @@ pub(super) fn parse_substitution_at(
     let (address, fields) = super::split_at_command(cmd, pos, 's')?;
     let sed = super::uses_sed_regex(parser);
     let (pattern, replacement, flags) = substitution_fields(fields, sed)?;
-    let (flags, options) = if let Some(write) = write_flag_offset(flags) {
+    let (flags, options, allow_blanks) = if let Some(write) = write_flag_offset(flags) {
         (
             flags.split('\n').next().unwrap_or_default(),
             &flags[..write],
+            sed,
         )
     } else {
-        let flags = flags.split_once('#').map_or(flags, |(flags, _)| flags);
+        let (flags, inline_comment) = flags
+            .split_once('#')
+            .map_or((flags, false), |(flags, _)| (flags, true));
+        let allow_blanks = sed || inline_comment;
         // The CR in a physical CRLF can also be the closing delimiter.
         let flags = flags
             .strip_suffix("\r\n")
@@ -213,13 +217,19 @@ pub(super) fn parse_substitution_at(
         if flags.contains('\r') {
             bail!("unknown substitution flag '\\r' (expected LF immediately after CR)");
         }
-        let flags = if sed { flags } else { flags.trim_end() };
-        if flags.contains(|ch: char| ch.is_whitespace() && !(sed && matches!(ch, ' ' | '\t'))) {
+        let flags = if allow_blanks {
+            flags
+        } else {
+            flags.trim_end()
+        };
+        if flags
+            .contains(|ch: char| ch.is_whitespace() && !(allow_blanks && matches!(ch, ' ' | '\t')))
+        {
             bail!("unexpected content after substitution command (expected ';')");
         }
-        (flags, flags)
+        (flags, flags, allow_blanks)
     };
-    let parsed_flags = if sed {
+    let parsed_flags = if allow_blanks {
         fold_flags(flags, true)?
     } else {
         fold_substitution_flags(flags)?

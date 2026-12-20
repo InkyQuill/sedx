@@ -5,16 +5,15 @@ use anyhow::{Result, anyhow};
 
 #[allow(dead_code, reason = "public library API also compiled into the CLI")]
 pub fn parse_label(cmd: &str) -> Result<Command> {
-    parse_label_with_dialect(cmd.trim(), false)
+    parse_label_at(cmd.trim())
 }
 
-pub(super) fn parse_label_with_dialect(cmd: &str, sed: bool) -> Result<Command> {
+pub(super) fn parse_label_at(cmd: &str) -> Result<Command> {
     // Remove the leading ':'
-    let label_name = trim_label(
-        cmd.strip_prefix(':')
-            .ok_or_else(|| anyhow!("Label command missing ':'"))?,
-        sed,
-    );
+    let label_name = cmd
+        .strip_prefix(':')
+        .ok_or_else(|| anyhow!("Label command missing ':'"))?
+        .trim_matches([' ', '\t']);
 
     if label_name.is_empty() {
         return Err(anyhow!(
@@ -79,7 +78,7 @@ fn flow_position(cmd: &str, expected: char) -> Result<usize> {
 pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char, sed: bool) -> Result<Command> {
     let (address, label) = super::split_at_command(cmd, pos, expected)?;
     let range = parse_range(address, sed)?;
-    let label = Some(trim_label(label, sed))
+    let label = Some(label.trim_matches([' ', '\t']))
         .filter(|label| !label.is_empty())
         .map(str::to_owned);
     match expected {
@@ -87,14 +86,6 @@ pub(super) fn parse_flow(cmd: &str, pos: usize, expected: char, sed: bool) -> Re
         't' => Ok(Command::Test { label, range }),
         'T' => Ok(Command::TestFalse { label, range }),
         _ => Err(anyhow!("Invalid flow command '{expected}'")),
-    }
-}
-
-fn trim_label(label: &str, sed: bool) -> &str {
-    if sed {
-        label.trim_matches([' ', '\t'])
-    } else {
-        label.trim()
     }
 }
 
