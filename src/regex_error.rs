@@ -506,12 +506,28 @@ fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
         let (position, ch) = chars.next()?;
         match ch {
             '\\' => {
-                let escape = chars.next().map(|(_, ch)| ch);
-                let braced_escape = matches!(escape, Some('p' | 'P' | 'x' | 'u' | 'U'))
-                    || (escape == Some('b')
-                        && matches!(chars.clone().nth(1), Some((_, 'a'..='z' | 'A'..='Z' | '-'))));
-                if braced_escape && chars.next_if(|&(_, ch)| ch == '{').is_some() {
-                    chars.by_ref().find(|&(_, ch)| ch == '}');
+                match chars.next()?.1 {
+                    'p' | 'P' | 'x' | 'u' | 'U' => {
+                        skip_regex_whitespace(&mut chars, verbose, false);
+                        if chars.next_if(|&(_, ch)| ch == '{').is_some() {
+                            skip_braced_escape(&mut chars, verbose)?;
+                        }
+                    }
+                    'b' => {
+                        // Only an adjacent brace can start a special word boundary.
+                        // Its first significant character distinguishes it from a repeat.
+                        if let Some((brace, _)) = chars.next_if(|&(_, ch)| ch == '{') {
+                            skip_regex_whitespace(&mut chars, verbose, false);
+                            if matches!(chars.peek(), Some((_, 'a'..='z' | 'A'..='Z' | '-'))) {
+                                skip_braced_escape(&mut chars, verbose)?;
+                            } else if class_depth == 0
+                                && !consume_counted_repeat(&mut chars, verbose)
+                            {
+                                return Some(brace);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             '[' => {
@@ -561,26 +577,41 @@ fn find_invalid_quantifier(pattern: &str) -> Option<usize> {
                 continue;
             }
             '*' | '+' | '?' | '{' if needs_operand => return Some(position),
-            '{' => {
-                let Some(min) = consume_repeat_count(&mut chars, verbose) else {
-                    return Some(position);
-                };
-                if chars.next_if(|&(_, ch)| ch == ',').is_some() {
-                    skip_regex_whitespace(&mut chars, verbose, true);
-                    if !matches!(chars.peek(), Some((_, '}')))
-                        && consume_repeat_count(&mut chars, verbose).is_none_or(|max| max < min)
-                    {
-                        return Some(position);
-                    }
-                }
-                if chars.next_if(|&(_, ch)| ch == '}').is_none() {
-                    return Some(position);
-                }
-            }
+            '{' if !consume_counted_repeat(&mut chars, verbose) => return Some(position),
             _ => {}
         }
         needs_operand = false;
     }
+}
+
+fn skip_braced_escape(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    verbose: bool,
+) -> Option<()> {
+    loop {
+        skip_regex_whitespace(chars, verbose, false);
+        if chars.next()?.1 == '}' {
+            return Some(());
+        }
+    }
+}
+
+fn consume_counted_repeat(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = (usize, char)>>,
+    verbose: bool,
+) -> bool {
+    let Some(min) = consume_repeat_count(chars, verbose) else {
+        return false;
+    };
+    if chars.next_if(|&(_, ch)| ch == ',').is_some() {
+        skip_regex_whitespace(chars, verbose, true);
+        if !matches!(chars.peek(), Some((_, '}')))
+            && consume_repeat_count(chars, verbose).is_none_or(|max| max < min)
+        {
+            return false;
+        }
+    }
+    chars.next_if(|&(_, ch)| ch == '}').is_some()
 }
 
 fn consume_repeat_count(
@@ -767,6 +798,41 @@ mod tests {
                 "{pattern}: {:?}",
                 enhanced.error_type,
             );
+        }
+    }
+
+    #[test]
+    fn counted_repeat_errors_follow_verbose_escapes_and_word_boundaries() {
+        for prefix in [
+            r"(?x)\p {Greek}猫",
+            r"(?x)\P {Greek}猫",
+            r"(?x)\x {AF}猫",
+            r"(?x)\u {00AF}猫",
+            r"(?x)\U {000000AF}猫",
+            r"(?x)\b{ start}猫",
+            "(?x)\\p # before {\n{Gr # ignore } and {\neek}猫",
+            "(?x)\\x{A # ignore } and {\nF}猫",
+            "(?x)\\b{ # ignore } and {\nstart-half}猫",
+            r"(?x:\p {Greek}[\u {AF}])😀猫",
+            r"(?x)\b {2}猫",
+            r"(?x)\b{ 2}猫",
+            r"\b{start}\p{Greek}\x{AF}猫",
+            r"(?x)(?-x:\p{Greek}\x{AF} #)猫",
+        ] {
+            assert!(regex::Regex::new(prefix).is_ok(), "{prefix:?}");
+            for suffix in ["{}", "{2,", "{5,2}"] {
+                let pattern = format!("{prefix}{suffix}");
+                let error = regex::Regex::new(&pattern).unwrap_err();
+                let enhanced =
+                    EnhancedRegexError::from_regex_error(&error, &pattern, RegexFlavor::PCRE);
+                assert!(
+                    matches!(enhanced.error_type, RegexErrorType::InvalidQuantifier {
+                        position: Some(actual), ..
+                    } if actual == prefix.chars().count()),
+                    "{pattern:?}: {:?}",
+                    enhanced.error_type,
+                );
+            }
         }
     }
 
