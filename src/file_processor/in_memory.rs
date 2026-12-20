@@ -691,6 +691,10 @@ enum Emission {
 }
 
 impl Emission {
+    fn is_empty_raw(&self) -> bool {
+        matches!(self, Self::Raw(text) if text.is_empty())
+    }
+
     fn line_count(&self) -> usize {
         match self {
             Self::Line(record) => output_line_count(&record.text, CycleOutput::Insert),
@@ -929,7 +933,10 @@ impl FileProcessor {
             )?
             .apply(file_path)?;
         }
-        Ok(result.len())
+        Ok(result
+            .iter()
+            .filter(|record| !record.is_empty_raw())
+            .count())
     }
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -946,6 +953,7 @@ impl FileProcessor {
         self.write_outputs.flush()?;
         output
             .into_iter()
+            .filter(|record| !record.is_empty_raw())
             .map(|record| Ok(String::from_utf8(self.output_bytes(record.text()))?))
             .collect()
     }
@@ -1260,7 +1268,8 @@ impl FileProcessor {
                             }]),
                         });
                         input = end;
-                    } else if matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert)
+                    } else if count != 0
+                        && matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert)
                         && (!ranges.discards_pattern || index < ranges.output_start)
                     {
                         // The discard edit already includes insertions emitted
@@ -1273,10 +1282,17 @@ impl FileProcessor {
                 }
             }
             let appends = self.resolve_appends(&mut state)?;
-            ranges.effects.edited |= !appends.is_empty()
-                || output_kinds
+            ranges.effects.edited |= appends
+                .iter()
+                .any(|(text, kind)| !matches!(kind, CycleOutput::RawInsert) || !text.is_empty())
+                || state
+                    .output_lines
                     .iter()
-                    .any(|kind| matches!(kind, CycleOutput::Insert | CycleOutput::RawInsert))
+                    .zip(&output_kinds)
+                    .any(|(text, kind)| {
+                        matches!(kind, CycleOutput::Insert)
+                            || matches!(kind, CycleOutput::RawInsert) && !text.is_empty()
+                    })
                 || (state.deleted && !quit)
                 || (!state.deleted && pattern_changed(&state, ranges.pattern_start));
             ranges.effects.selected |= output_kinds
@@ -1692,9 +1708,10 @@ impl FileProcessor {
             match append {
                 Append::Text(text, kind) => appends.push((text, kind)),
                 Append::File(filename) => {
-                    if let Some(text) = self.read_side_file(&filename)? {
-                        appends.push((text, CycleOutput::RawInsert));
-                    }
+                    // GNU sed flushes a pending LF before attempting a deferred
+                    // read. Keep the emission even if the read yields no bytes.
+                    let text = self.read_side_file(&filename)?.unwrap_or_default();
+                    appends.push((text, CycleOutput::RawInsert));
                 }
             }
         }

@@ -6131,6 +6131,264 @@ fn check_read_filename(dir: &Path, sources: &[&str], input: &str, expected: &str
 }
 
 #[test]
+fn deferred_reads_flush_only_pending_record_endings() {
+    let scratch = tempdir().unwrap();
+    let dir = scratch.path();
+    for (name, data) in [
+        ("empty", ""),
+        ("data", "X"),
+        ("full", "X\n"),
+        ("multi", "X\r\nY"),
+    ] {
+        fs::write(dir.join(name), data).unwrap();
+    }
+
+    for (input, sources, expected) in [
+        ("a\nb", &["-e", "2r empty"][..], "a\nb\n"),
+        ("a\nb", &["-e", "2r missing"][..], "a\nb\n"),
+        ("a\nb", &["-e", "2r data"][..], "a\nb\nX"),
+        ("a\nb", &["-e", "2r full"][..], "a\nb\nX\n"),
+        ("a\nb", &["-e", "2r multi"][..], "a\nb\nX\r\nY"),
+        ("a\nb", &["-e", "1r empty"][..], "a\nb"),
+        ("a\nb", &["-e", "3r empty"][..], "a\nb"),
+        ("a\nb", &["-e", "2R empty"][..], "a\nb"),
+        ("a\nb", &["-e", "2R missing"][..], "a\nb"),
+        ("a\nb", &["-e", "2R data"][..], "a\nb\nX"),
+        ("a\nb", &["-e", "R data"][..], "a\nXb"),
+        ("a\nb", &["-n", "-e", "2r empty"][..], ""),
+        ("a\nb", &["-n", "-e", "2r missing"][..], ""),
+        ("a\nb", &["-n", "-e", "2r data"][..], "X"),
+        ("a\nb", &["-n", "-e", "2p", "-e", "2r empty"][..], "b\n"),
+        ("a\nb", &["-e", "2r data", "-e", "2r empty"][..], "a\nb\nX"),
+        ("a\nb", &["-e", "2r empty", "-e", "2r data"][..], "a\nb\nX"),
+        (
+            "a\nb",
+            &["-e", "2r empty", "-e", "2r missing"][..],
+            "a\nb\n",
+        ),
+        (
+            "a\nb",
+            &["-e", "1r data", "-e", "1n", "-e", "2r empty"][..],
+            "a\nXb\n",
+        ),
+        (
+            "a\nb",
+            &["-e", "1r data", "-e", "1N", "-e", "2r empty"][..],
+            "Xa\nb\n",
+        ),
+        ("a\nb", &["-e", "0r empty", "-e", "2r empty"][..], "a\nb\n"),
+        ("a\nb", &["-e", "0r empty"][..], "a\nb"),
+        ("a\nb\n", &["-e", "2r empty"][..], "a\nb\n"),
+        ("b", &["-e", "1r empty"][..], "b\n"),
+        ("", &["-e", "1r empty"][..], ""),
+    ] {
+        for dialect in ["-B", "-E"] {
+            let args = [&[dialect], sources].concat();
+            let label = format!("{args:?} {input:?}");
+            check_gnu_side_effect_script(
+                dir,
+                dialect,
+                sources,
+                input.as_bytes(),
+                expected.as_bytes(),
+            );
+            assert_eq!(
+                contract_command_with_input(dir, &args, input.as_bytes()).stdout,
+                expected.as_bytes(),
+                "{label}"
+            );
+            for mode in ["--streaming", "--no-streaming"] {
+                let path = dir.join("input");
+                fs::write(&path, input).unwrap();
+                let expected_file = if sources.contains(&"-n") && expected.is_empty() {
+                    input
+                } else {
+                    expected
+                };
+                let args = [
+                    &args[..],
+                    &[mode, "--force", "--no-backup", "--json", "input"],
+                ]
+                .concat();
+                let preview = contract_command(dir, &[&["--dry-run"][..], &args].concat());
+                assert_eq!(fs::read(&path).unwrap(), input.as_bytes(), "{label}");
+                let applied = contract_command(dir, &args);
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    expected_file.as_bytes(),
+                    "{label} {mode}"
+                );
+                assert_eq!(preview.stdout, applied.stdout, "{label} {mode}");
+                let report: Value = serde_json::from_slice(&applied.stdout).unwrap();
+                assert_eq!(report["files"][0]["is_streaming"], false, "{label} {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quiet_auxiliary_reads_only_rewrite_when_output_is_selected() {
+    let input = b"a\nb";
+    for (sources, stdout, expected_file) in [
+        (&["-e", "2r empty"][..], &b""[..], &input[..]),
+        (&["-e", "2r missing"][..], &b""[..], &input[..]),
+        (&["-e", "2R empty"][..], &b""[..], &input[..]),
+        (&["-e", "2R missing"][..], &b""[..], &input[..]),
+        (&["-e", "3r data"][..], &b""[..], &input[..]),
+        (
+            &["-e", "2{", "-e", "r empty", "-e", "}"][..],
+            &b""[..],
+            &input[..],
+        ),
+        (&["-e", "2r data"][..], &b"X"[..], &b"X"[..]),
+        (
+            &["-e", "2p", "-e", "2r empty"][..],
+            &b"b\n"[..],
+            &b"b\n"[..],
+        ),
+        (&["-e", "3p", "-e", "2r empty"][..], &b""[..], &b""[..]),
+        (&["-e", "2d", "-e", "1r empty"][..], &b""[..], &b""[..]),
+    ] {
+        for dialect in ["-B", "-E"] {
+            for mode in ["--streaming", "--no-streaming"] {
+                let scratch = tempdir().unwrap();
+                let dir = scratch.path();
+                let path = dir.join("input");
+                fs::write(dir.join("empty"), b"").unwrap();
+                fs::write(dir.join("data"), b"X").unwrap();
+                fs::write(&path, input).unwrap();
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(
+                        FileTimes::new()
+                            .set_modified(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+                    )
+                    .unwrap();
+                let original = path.metadata().unwrap();
+
+                let script = [&["-n"][..], sources].concat();
+                check_gnu_side_effect_script(dir, dialect, &script, input, stdout);
+                let stdin_args = [&[dialect][..], &script].concat();
+                assert_eq!(
+                    contract_command_with_input(dir, &stdin_args, input).stdout,
+                    stdout
+                );
+
+                let args = [&[dialect, mode, "--json"][..], &script, &["input"]].concat();
+                let preview = contract_command(dir, &[&["--dry-run"][..], &args].concat());
+                assert_eq!(fs::read(&path).unwrap(), input);
+                assert!(contract_command(dir, &["backup", "list"]).stdout.is_empty());
+                let applied = contract_command(dir, &args);
+                assert_eq!(preview.stdout, applied.stdout, "{args:?}");
+                assert_eq!(fs::read(&path).unwrap(), expected_file, "{args:?}");
+                let report: Value = serde_json::from_slice(&applied.stdout).unwrap();
+                let file = &report["files"][0];
+                assert_eq!(file["is_streaming"], false, "{args:?}");
+                let backups = contract_command(dir, &["backup", "list"]).stdout;
+                if expected_file == input {
+                    assert_eq!(file["changes"], json!([]), "{args:?}");
+                    assert_eq!(file["summary"]["total"], 0, "{args:?}");
+                    let current = path.metadata().unwrap();
+                    assert_eq!(current.modified().unwrap(), original.modified().unwrap());
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        assert_eq!(current.ino(), original.ino());
+                    }
+                    assert!(backups.is_empty(), "{args:?}");
+                } else {
+                    assert!(!backups.is_empty(), "{args:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_empty_read_reports_and_backs_up_a_final_lf_change() {
+    for dialect in ["-B", "-E"] {
+        for mode in ["--streaming", "--no-streaming"] {
+            let scratch = tempdir().unwrap();
+            let dir = scratch.path();
+            let path = dir.join("input");
+            let backups = dir.join("state/.sedx/backups");
+            fs::write(dir.join("empty"), b"").unwrap();
+            for script in ["2r empty", "2r missing", "3r empty", "2R empty"] {
+                fs::write(&path, b"a\nb").unwrap();
+                let changes_lf = matches!(script, "2r empty" | "2r missing");
+                let args = [dialect, mode, "-e", script, "input"];
+                let json_args = [&["--json"][..], &args].concat();
+                let timestamp = UNIX_EPOCH + Duration::from_secs(946_684_800);
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(FileTimes::new().set_modified(timestamp))
+                    .unwrap();
+                let original_mtime = path.metadata().unwrap().modified().unwrap();
+                let preview = contract_command(dir, &[&["--dry-run"][..], &json_args].concat());
+                assert_eq!(fs::read(&path).unwrap(), b"a\nb");
+                assert_eq!(path.metadata().unwrap().modified().unwrap(), original_mtime);
+                assert!(contract_command(dir, &["backup", "list"]).stdout.is_empty());
+                let text =
+                    contract_command(dir, &[&["--dry-run", "--no-context"][..], &args].concat());
+                let text = String::from_utf8(text.stdout).unwrap();
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| line.starts_with("L"))
+                        .collect::<Vec<_>>(),
+                    if changes_lf { vec!["L2: ~ b"] } else { vec![] },
+                    "{text:?}"
+                );
+                let applied = contract_command(dir, &json_args);
+                assert_eq!(preview.stdout, applied.stdout);
+                let report: Value = serde_json::from_slice(&applied.stdout).unwrap();
+                let file = &report["files"][0];
+                let changed = usize::from(changes_lf);
+                assert_eq!(
+                    file["summary"],
+                    json!({"total": changed, "modified": changed, "added": 0, "deleted": 0})
+                );
+                let expected_changes = if changes_lf {
+                    json!([{"line_number": 2, "change_type": "modified", "content": "b", "old_content": "b"}])
+                } else {
+                    json!([])
+                };
+                assert_eq!(file["changes"], expected_changes);
+                if changes_lf {
+                    assert_eq!(fs::read(&path).unwrap(), b"a\nb\n");
+                    let list = contract_command(dir, &["backup", "list"]).stdout;
+                    let repeated = contract_command(dir, &json_args);
+                    let repeated: Value = serde_json::from_slice(&repeated.stdout).unwrap();
+                    assert_eq!(repeated["files"][0]["changes"], json!([]));
+                    assert_eq!(fs::read(&path).unwrap(), b"a\nb\n");
+                    assert_eq!(contract_command(dir, &["backup", "list"]).stdout, list);
+                    let operations: Vec<_> = fs::read_dir(&backups)
+                        .unwrap()
+                        .map(Result::unwrap)
+                        .filter(|entry| entry.path().is_dir())
+                        .collect();
+                    assert_eq!(operations.len(), 1);
+                    let metadata: Value = serde_json::from_slice(
+                        &fs::read(operations[0].path().join("operation.json")).unwrap(),
+                    )
+                    .unwrap();
+                    contract_command(dir, &["rollback", metadata["id"].as_str().unwrap()]);
+                } else {
+                    assert_eq!(path.metadata().unwrap().modified().unwrap(), original_mtime);
+                }
+                assert_eq!(fs::read(&path).unwrap(), b"a\nb");
+                assert!(contract_command(dir, &["backup", "list"]).stdout.is_empty());
+                assert_eq!(fs::read(dir.join("empty")).unwrap(), b"");
+                assert!(!dir.join("missing").exists());
+            }
+        }
+    }
+}
+
+#[test]
 fn cli_filename_print_matches_gnu_sed_on_stdin() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
