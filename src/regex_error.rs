@@ -587,14 +587,20 @@ fn skip_regex_class(
                 if matches!(chars.peek(), Some((_, '-'))) {
                     let mut endpoint = chars.clone();
                     endpoint.next();
-                    skip_regex_whitespace(&mut endpoint, verbose, false);
                     // A single range separator makes '[' a literal endpoint.
-                    // A trailing '-' or a set difference leaves the next token
-                    // for the class loop.
-                    if let Some((_, member)) = endpoint.next()
-                        && !matches!(member, ']' | '-')
-                    {
-                        *chars = endpoint;
+                    // The parser's lookahead skips whitespace and a leading '#',
+                    // but can still see the first non-space character in the
+                    // comment. Consuming the endpoint skips the entire comment.
+                    if verbose {
+                        skip_regex_whitespace(&mut endpoint, false, true);
+                        if endpoint.next_if(|&(_, ch)| ch == '#').is_some() {
+                            skip_regex_whitespace(&mut endpoint, false, true);
+                        }
+                    }
+                    if !matches!(endpoint.peek(), Some((_, ']' | '-'))) {
+                        chars.next();
+                        skip_regex_whitespace(chars, verbose, false);
+                        let (_, member) = chars.next()?;
                         skip_class_member(chars, member, verbose)?;
                     }
                 }
@@ -679,7 +685,7 @@ fn consume_counted_repeat(
         return false;
     };
     if chars.next_if(|&(_, ch)| ch == ',').is_some() {
-        skip_regex_whitespace(chars, verbose, true);
+        skip_regex_whitespace(chars, verbose, false);
         if !matches!(chars.peek(), Some((_, '}')))
             && consume_repeat_count(chars, verbose).is_none_or(|max| max < min)
         {
@@ -912,6 +918,37 @@ mod tests {
     }
 
     #[test]
+    fn open_repeat_after_comma_requires_immediate_brace_without_verbose_mode() {
+        for space in [" ", "\t", "\u{2003}"] {
+            for suffix in ["", "😀{}", "😀{5,2}", "😀{2,"] {
+                for (prefix, position) in [("", 1), ("(?x)(?-x:", 10)] {
+                    let end = if prefix.is_empty() { "" } else { ")" };
+                    let pattern = format!("{prefix}猫{{2,{space}}}{end}{suffix}");
+                    let error = regex::Regex::new(&pattern).unwrap_err();
+                    let enhanced =
+                        EnhancedRegexError::from_regex_error(&error, &pattern, RegexFlavor::PCRE);
+                    assert!(
+                        matches!(enhanced.error_type, RegexErrorType::InvalidQuantifier {
+                            position: Some(actual), ..
+                        } if actual == position),
+                        "{pattern:?}: {:?}",
+                        enhanced.error_type,
+                    );
+                }
+            }
+        }
+        for prefix in ["a{2,}", "a{2, 3}", "(?x)a{2, }", "(?x:a{2,#c\n})"] {
+            assert!(regex::Regex::new(prefix).is_ok(), "{prefix:?}");
+            assert_eq!(find_invalid_quantifier(prefix), None, "{prefix:?}");
+            assert_eq!(
+                find_invalid_quantifier(&format!("{prefix}猫{{}}")),
+                Some(prefix.chars().count() + 1),
+                "{prefix:?}",
+            );
+        }
+    }
+
+    #[test]
     fn counted_repeat_errors_follow_class_ranges_and_nested_classes() {
         for prefix in [
             "[A-[]",
@@ -923,6 +960,11 @@ mod tests {
             "(?x)[A - []猫",
             "(?x:[A - [])猫",
             "(?x)[A- # ignored [ ]\n[]猫",
+            "(?x)[A-#c\n]{}]猫",
+            "(?x:[[A- # c\n]{}]])😀",
+            "(?x)[A- ]猫",
+            "(?x)[A- # ]\n]猫",
+            "(?x)[!-#c\n-{}]猫",
             r"[\x41-[]",
             r"[\u{41}-[]",
             r"(?x)[\x 4 1 - []",
