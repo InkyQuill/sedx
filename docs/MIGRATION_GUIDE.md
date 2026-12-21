@@ -45,9 +45,33 @@ Put a literal hyphen first or last in the class, as in `[-az]` or `[az-]`.
 
 Older SedX releases could treat bare BRE punctuation as operators. Update affected substitutions to use escaped BRE operators or select `-E` for ERE syntax. ERE and the default mode use unescaped groups and alternation. In default mode use `$1`, `${name}` and `$0` for numbered captures, named captures and the full match. Quote expressions to protect dollar signs from the shell.
 
+### Replacement case conversion
+
+Use BRE (`-B`) or ERE (`-E`) for GNU sed's replacement case directives.
+On glibc Linux with the `C.UTF-8` locale, these commands produce `ÉЯA`
+and `éяa` respectively, each followed by a newline.
+
+```bash
+printf 'éяa\n' | LC_ALL=C.UTF-8 sedx -B 's/.*/\U&/'
+printf 'ÉЯA\n' | LC_ALL=C.UTF-8 sedx -E 's/(ÉЯA)/\L\1/'
+```
+
+In the first command, `.*` matches the whole line and `\U` uppercases the
+text inserted by `&`. In the second, the ERE parentheses capture `ÉЯA` and
+`\L` lowercases the text inserted by `\1`. The single quotes preserve the
+backslashes for SedX.
+
+Use an installed UTF-8 locale for UTF-8 input on glibc Linux. The `C` locale
+processes bytes and can produce invalid UTF-8 when converting non-ASCII input.
+An unavailable locale falls back to `C` on this backend. Other builds use
+ASCII-only case conversion in BRE and ERE. In the default PCRE-style mode,
+`\U` and `\L` are literal text. For example, omitting `-B` from the first
+command produces `\Uéяa` followed by a newline.
+See [substitution flags and replacement text](SPECIFICATION.md#substitution-flags-and-replacement-text).
+
 ## Compatibility limits
 
-SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), `-s` (separate inputs), or full Unicode replacement case conversion such as `\U` and `\L`. Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
+SedX does not implement `e` (run a shell command), `-z` (NUL-separated input), or `-s` (separate inputs). Keep GNU sed for scripts that rely on these features or require exact GNU behavior. In PCRE-style expressions, use `\b` for a word boundary and test the behavior on your inputs.
 
 Use `s/pattern/replacement/w file` to also write the result of each successful substitution to a separate file. Put the next command on a new script line.
 
