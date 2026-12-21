@@ -248,14 +248,30 @@ fn update_crontab(label: &str, invocation: Option<(&Path, &[&str])>) -> Result<O
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .context("Cannot open crontab input")?
-        .write_all(new.as_bytes());
-    let output = child.wait_with_output()?;
-    written?;
-    Ok(output)
+    let mut input = child.stdin.take().context("Cannot open crontab input")?;
+    std::thread::scope(|scope| {
+        // Crontab can fill either output pipe before reading the table.
+        let writer = match std::thread::Builder::new()
+            .spawn_scoped(scope, move || input.write_all(new.as_bytes()))
+        {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = child.kill();
+                child.wait().context("Cannot reap crontab")?;
+                return Err(error).context("Cannot start crontab input writer");
+            }
+        };
+        let output = child.wait_with_output();
+        let written = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("Crontab input writer panicked"))?;
+        let output = output?;
+        // On rejection, the caller reports the scheduler's status and stderr.
+        if output.status.success() {
+            written.context("Cannot send the complete crontab")?;
+        }
+        Ok(output)
+    })
 }
 
 #[cfg(target_os = "macos")]
