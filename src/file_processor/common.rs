@@ -98,7 +98,14 @@ fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> R
                         pattern.multiline,
                         None,
                     )
-                    .with_context(|| format!("Invalid regex address /{}/", pattern.source))?;
+                    .or_else(|error| {
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        if error.is::<locale_regex::CompileMemoryExhausted>() {
+                            return Err(error);
+                        }
+                        Err(error)
+                            .with_context(|| format!("Invalid regex address /{}/", pattern.source))
+                    })?;
             } else {
                 engine.address_regex(pattern.source)?;
             }
@@ -991,6 +998,10 @@ impl SubstitutionEngine {
                         flags.multiline,
                         Some(replacement),
                     ) {
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        if error.is::<locale_regex::CompileMemoryExhausted>() {
+                            return Err(error);
+                        }
                         // The generic Rust parser can mistake a literal BRE
                         // '[' for an unclosed nested class and hide the BRE error.
                         let bre_class_error = self.regex_flavor == RegexFlavor::BRE
