@@ -2,6 +2,9 @@
 
 This reference describes the current CLI. See the [user guide](USER_GUIDE.md) for workflows and [architecture](ARCHITECTURE.md) for implementation details.
 
+Shell execution through the GNU sed command or substitution flag is
+unsupported. See the [shell execution decision](SHELL_EXECUTION_DECISION.md).
+
 ## CLI
 
 ```text
