@@ -53,8 +53,10 @@ install_bash() {
         local guard="(\[\[[[:blank:]]+$read_test\]\]|\[[[:blank:]]+$read_test\])"
         local load_completion="(source|\.)[[:blank:]]+$source_path"
         local direct_load="(${guard}[[:blank:]]*&&[[:blank:]]*)?$load_completion"
-        local conditional_load="if[[:blank:]]+${guard}[[:blank:]]*;[[:blank:]]*then[[:blank:]]+${load_completion}[[:blank:]]*;[[:blank:]]*fi"
-        local source_pattern="^[[:blank:]]*($direct_load|$conditional_load)([[:blank:]]+#.*)?[[:blank:]]*$"
+        # A load can share a line with then, fi, or both.
+        local then_prefix="(if[[:blank:]]+${guard}[[:blank:]]*;[[:blank:]]*)?then[[:blank:]]+"
+        local fi_suffix='[[:blank:]]*;([[:blank:]]*fi)?'
+        local source_pattern="^[[:blank:]]*($direct_load|${then_prefix}$load_completion)($fi_suffix)?([[:blank:]]+#.*)?[[:blank:]]*$"
 
         if ! grep -Eq "$source_pattern" "$BASHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"

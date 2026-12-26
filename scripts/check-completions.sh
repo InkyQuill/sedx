@@ -72,6 +72,22 @@ chmod +x "$scratch/bin/"{sudo,pwsh}
 command -v zsh
 command -v fish
 
+# Load the test profiles using the real shells and their standard data files.
+check_registration() {
+    bwrap --die-with-parent --ro-bind / / --dev /dev --bind "$scratch" "$scratch" \
+        --setenv HOME "$user_home" --setenv ZDOTDIR "$user_home" \
+        --setenv XDG_CONFIG_HOME "$user_home/.config" --setenv XDG_DATA_HOME "$user_home/.local/share" \
+        --setenv XDG_CACHE_HOME "$user_home/.cache" --setenv PATH "$scratch/bin:/usr/bin:/bin" "$@"
+}
+
+# Fish needs an executable on PATH to discover completions by command name.
+printf '#!/bin/sh\nexit 0\n' > "$scratch/bin/sedx"
+chmod +x "$scratch/bin/sedx"
+check_fish_registration() {
+    check_registration fish -c 'complete -C "sedx --he"; and functions -q __fish_sedx_backup_ids' |
+        grep -E '^--help([[:blank:]]|$)'
+}
+
 user_home="$scratch/user home"
 mkdir -p "$user_home"
 user_install() {
@@ -83,6 +99,8 @@ fish_user=.config/fish/completions/sedx.fish
 user_install
 user_install zsh
 user_install fish
+cmp completions/sedx.fish "$user_home/$fish_user"
+check_fish_registration
 cp "$user_home/.bashrc" "$scratch/expected-bashrc"
 cp "$user_home/.zshrc" "$scratch/expected-zshrc"
 for rc in .bashrc .zshrc; do
@@ -105,19 +123,12 @@ test "$(grep -Fxc 'fpath=("$HOME/.zsh/completions" $fpath)' "$user_home/.zshrc")
 test "$(grep -Fxc 'autoload -U compinit && compinit' "$user_home/.zshrc")" = 1
 test ! -e "$user_home/.config/fish/config.fish"
 
-# Load only the profiles written by this test, using the real shell runtimes
-# and their standard data files.
-check_registration() {
-    bwrap --die-with-parent --ro-bind / / --dev /dev --bind "$scratch" "$scratch" \
-        --setenv HOME "$user_home" --setenv ZDOTDIR "$user_home" \
-        --setenv XDG_CONFIG_HOME "$user_home/.config" --setenv PATH /usr/bin:/bin "$@"
-}
-
 check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p sedx'
 check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
-check_registration fish --no-config -c 'source "$HOME/.config/fish/completions/sedx.fish"; and test (count (complete -c sedx)) -gt 0'
+check_fish_registration
 
-for profile in active alternate guarded multiline inline inline_multiline commented; do
+for profile in active alternate guarded multiline inline inline_multiline \
+    bash_split_before_fi bash_split_after_then bash_split_before_then bash_block bash_continued_guard commented; do
     user_home="$scratch/$profile home"
     mkdir -p "$user_home"
     if [[ "$profile" == active ]]; then
@@ -144,9 +155,31 @@ for profile in active alternate guarded multiline inline inline_multiline commen
         printf '%s\n' 'if [ -r "${HOME}/.local/share/bash-completion/completions/sedx" ]; then . "${HOME}/.local/share/bash-completion/completions/sedx"; fi # Existing completion' > "$user_home/.bashrc"
         printf '%s\n' 'typeset -U fpath; fpath+=(' '  "${HOME}/.zsh/completions/"' ')' \
             'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == bash_* ]]; then
+        bash_path='$HOME/.local/share/bash-completion/completions/sedx'
+        case "$profile" in
+            bash_split_before_fi)
+                printf '%s\n' "if [[ -r \"$bash_path\" ]]; then source \"$bash_path\"" 'fi'
+                ;;
+            bash_split_after_then)
+                printf '%s\n' "if [ -r \"$bash_path\" ]; then" "  . \"$bash_path\"; fi"
+                ;;
+            bash_split_before_then)
+                printf '%s\n' "if [[ -r \"$bash_path\" ]]" "then source \"$bash_path\"; fi"
+                ;;
+            bash_block)
+                printf '%s\n' "if [ -r \"$bash_path\" ]; then" "  . \"$bash_path\" # Existing completion" 'fi'
+                ;;
+            bash_continued_guard)
+                printf '%s\n' "[[ -r \"$bash_path\" ]] && \\" "  source \"$bash_path\""
+                ;;
+        esac > "$user_home/.bashrc"
+        printf '%s\n' 'fpath=(~/.zsh/completions $fpath)' 'autoload -U compinit && compinit' > "$user_home/.zshrc"
     else
         printf '%s\n' '# source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
         printf '%s\n' '# if [[ -r "$HOME/.local/share/bash-completion/completions/sedx" ]]; then source "$HOME/.local/share/bash-completion/completions/sedx"; fi' >> "$user_home/.bashrc"
+        printf '%s\n' '# then source "$HOME/.local/share/bash-completion/completions/sedx"' \
+            '# . "$HOME/.local/share/bash-completion/completions/sedx"; fi' >> "$user_home/.bashrc"
         printf '%s\n' '  # fpath=("$HOME/.zsh/completions" $fpath)' \
             '  # typeset -U fpath; fpath=("$HOME/.zsh/completions" $fpath)' \
             'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' \
