@@ -1015,7 +1015,7 @@ impl FileProcessor {
         } else {
             lines
         };
-        let (output, _) = self.apply_cycles(LineIterator::new(lines), None, None)?;
+        let (output, _) = self.apply_cycles(LineIterator::new(lines), None, None, None)?;
         self.write_outputs.flush()?;
         output
             .into_iter()
@@ -1037,16 +1037,48 @@ impl FileProcessor {
     }
 
     /// Validate the script before consuming stdin, then apply the buffered filter.
+    #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_stdin_reader_with_status(
         &mut self,
         reader: impl Read,
     ) -> Result<(Vec<u8>, Option<u8>)> {
+        let mut output = Vec::new();
+        let status = self.apply_stdin_reader_with_output(reader, &mut output)?;
+        Ok((output, status))
+    }
+
+    /// Apply the buffered filter, retaining stdout before a missing-regex error.
+    pub fn apply_stdin_reader_with_output(
+        &mut self,
+        reader: impl Read,
+        output: &mut Vec<u8>,
+    ) -> Result<Option<u8>> {
+        output.clear();
         self.sub_engine.validate_patterns(self.script.commands())?;
         let mut entries = Vec::new();
         flatten_commands(self.script.commands(), &mut entries);
         Self::branch_targets(&entries)?;
         let content = Arc::new(self.read_input(reader)?);
-        self.apply_stdin_content(&content)
+        let mut partial = Vec::new();
+        match self.apply_cycles(
+            LineIterator::from_source(&content),
+            None,
+            None,
+            Some(&mut partial),
+        ) {
+            Ok((records, effects)) => {
+                let result = render_records(records)?;
+                self.write_outputs.flush()?;
+                *output = self.output_bytes(result);
+                Ok(effects.quit_status)
+            }
+            Err(error) => {
+                if !partial.is_empty() {
+                    *output = self.output_bytes(render_records(partial)?);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn branch_targets(entries: &[(&Command, usize)]) -> Result<Vec<usize>> {
@@ -1095,7 +1127,7 @@ impl FileProcessor {
         input: Option<(&Path, &File)>,
         edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
-        self.apply_cycles(LineIterator::from_source(content), input, edits)
+        self.apply_cycles(LineIterator::from_source(content), input, edits, None)
     }
 
     fn apply_cycles(
@@ -1103,6 +1135,7 @@ impl FileProcessor {
         lines: LineIterator,
         input: Option<(&Path, &File)>,
         mut edits: Option<&mut Vec<PatternEdit>>,
+        mut partial_output: Option<&mut Vec<Emission>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
         self.write_outputs
             .bind_script_if_needed(self.script.commands())?;
@@ -1231,49 +1264,72 @@ impl FileProcessor {
                     states[pc].visit(cmd.address(), context.line_number, |address| {
                         Ok(self.sub_engine.matches_address(address, &context))
                     })?;
-                self.sub_engine.check_search()?;
+                let result = self.sub_engine.check_search().and_then(|()| {
+                    if selection == RangeMatch::Outside {
+                        return Ok(CycleResult::Continue);
+                    }
+                    Ok(match cmd {
+                        Command::Branch { .. } => CycleResult::Branch(branch_targets[pc]),
+                        Command::Test { .. } if std::mem::take(&mut state.substitution_made) => {
+                            CycleResult::Branch(branch_targets[pc])
+                        }
+                        Command::TestFalse { .. }
+                            if !std::mem::take(&mut state.substitution_made) =>
+                        {
+                            CycleResult::Branch(branch_targets[pc])
+                        }
+                        Command::ReadLine { filename, .. } => {
+                            let reader = readers
+                                .get_mut(filename.as_str())
+                                .expect("prepared script reader");
+                            if let Some(source) = reader {
+                                let mut bytes = Vec::new();
+                                source.read_until(b'\n', &mut bytes)?;
+                                if !bytes.ends_with(b"\n") {
+                                    // Like stdio EOF, this remains set through this input.
+                                    *reader = None;
+                                }
+                                if !bytes.is_empty() {
+                                    let text = self.read_input(bytes.as_slice())?;
+                                    state
+                                        .appended_after
+                                        .push(Append::Text(text, CycleOutput::RawInsert));
+                                }
+                            }
+                            CycleResult::Continue
+                        }
+                        _ => self.apply_command_to_cycle(
+                            cmd,
+                            &mut state,
+                            &mut ranges,
+                            selection,
+                            &mut output_kinds,
+                            &input_outputs,
+                        )?,
+                    })
+                });
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if error.is::<sed_regex::MissingPreviousRegex>()
+                            && let Some(partial_output) = partial_output.take()
+                        {
+                            // The current pattern and pending appends have not been emitted.
+                            self.collect_cycle_output(
+                                &mut state,
+                                &mut output_kinds,
+                                &mut full_output,
+                                true,
+                            );
+                            *partial_output = full_output;
+                        }
+                        return Err(error);
+                    }
+                };
                 if selection == RangeMatch::Outside {
                     pc = end_index;
                     continue;
                 }
-
-                let result = match cmd {
-                    Command::Branch { .. } => CycleResult::Branch(branch_targets[pc]),
-                    Command::Test { .. } if std::mem::take(&mut state.substitution_made) => {
-                        CycleResult::Branch(branch_targets[pc])
-                    }
-                    Command::TestFalse { .. } if !std::mem::take(&mut state.substitution_made) => {
-                        CycleResult::Branch(branch_targets[pc])
-                    }
-                    Command::ReadLine { filename, .. } => {
-                        let reader = readers
-                            .get_mut(filename.as_str())
-                            .expect("prepared script reader");
-                        if let Some(source) = reader {
-                            let mut bytes = Vec::new();
-                            source.read_until(b'\n', &mut bytes)?;
-                            if !bytes.ends_with(b"\n") {
-                                // Like stdio EOF, this remains set through this input.
-                                *reader = None;
-                            }
-                            if !bytes.is_empty() {
-                                let text = self.read_input(bytes.as_slice())?;
-                                state
-                                    .appended_after
-                                    .push(Append::Text(text, CycleOutput::RawInsert));
-                            }
-                        }
-                        CycleResult::Continue
-                    }
-                    _ => self.apply_command_to_cycle(
-                        cmd,
-                        &mut state,
-                        &mut ranges,
-                        selection,
-                        &mut output_kinds,
-                        &input_outputs,
-                    )?,
-                };
 
                 match result {
                     CycleResult::Continue => {

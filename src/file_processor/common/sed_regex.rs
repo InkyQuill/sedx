@@ -11,6 +11,17 @@ use super::locale_regex::LocaleRegex as Backend;
 
 pub(super) type Captures = [Option<Range<usize>>; 10];
 
+#[derive(Debug)]
+pub(crate) struct MissingPreviousRegex;
+
+impl std::fmt::Display for MissingPreviousRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no previous regular expression")
+    }
+}
+
+impl std::error::Error for MissingPreviousRegex {}
+
 // The cycle and origin model stores strings. One scalar per byte makes
 // concatenation and LF splitting lossless even across partial UTF-8 edits.
 // This representation must never be passed to a regex engine.
@@ -200,10 +211,7 @@ impl Patterns {
         extended: bool,
     ) -> Result<(&Compiled, Option<AddressOccurrence>)> {
         if source.is_empty() {
-            let previous = history
-                .last
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))?;
+            let previous = history.last.as_ref().ok_or(MissingPreviousRegex)?;
             return Ok((
                 self.compile(&previous.source, previous.flags, extended)?,
                 previous.address,
@@ -260,7 +268,7 @@ impl Engine {
             .lock()
             .modern
             .clone()
-            .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))
+            .ok_or_else(|| MissingPreviousRegex.into())
     }
 
     pub(super) fn remember_modern_pattern(&self, regex: Arc<regex::Regex>) {
