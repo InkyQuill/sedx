@@ -204,10 +204,15 @@ fn execute_stdin(
         .context("Failed to parse expression")?;
 
     let mut outputs = WriteOutputs::default();
-    outputs.set_script_parents(path_policy::validate_script(&commands)?);
-    let status = if !no_streaming && can_use_streaming(&commands) {
+    let parents = path_policy::validate_script(&commands)?;
+    let external_writes = !dry_run && file_processor::common::contains_external_write(&commands);
+    let stream = !no_streaming
+        && can_use_streaming(&commands)
+        && !(external_writes && stdin_output_aliases_stdout(&commands, &parents)?);
+    outputs.set_script_parents(parents);
+    let status = if stream {
         // A later stdin read can fail after substitutions have already run.
-        if !dry_run && file_processor::common::contains_external_write(&commands) {
+        if external_writes {
             outputs.defer(ScratchBudget::default());
         }
         let status = file_processor::StreamProcessor::with_regex_flavor(commands, regex_flavor)
@@ -232,6 +237,61 @@ fn execute_stdin(
         status
     };
     Ok(ExitCode::from(status.unwrap_or_default()))
+}
+
+fn stdin_output_aliases_stdout(
+    commands: &[Command],
+    parents: &path_policy::ScriptParents,
+) -> Result<bool> {
+    #[cfg(unix)]
+    let stdout = {
+        use std::os::fd::AsFd;
+        io::stdout()
+            .as_fd()
+            .try_clone_to_owned()
+            .map(fs::File::from)
+    };
+    #[cfg(windows)]
+    let stdout = {
+        use std::os::windows::io::AsHandle;
+        io::stdout()
+            .as_handle()
+            .try_clone_to_owned()
+            .map(fs::File::from)
+    };
+    let Ok(stdout) = stdout else {
+        return Ok(false);
+    };
+    if !stdout.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(false);
+    }
+
+    // Publishing staged writes after streaming stdout changes both the
+    // destination snapshot and the order of writes through the two handles.
+    script_outputs_contain(commands, parents, path_policy::FileIdentity::of(&stdout)?)
+}
+
+fn script_outputs_contain(
+    commands: &[Command],
+    parents: &path_policy::ScriptParents,
+    identity: path_policy::FileIdentity,
+) -> Result<bool> {
+    for command in commands {
+        if let Command::Group { commands, .. } = command
+            && script_outputs_contain(commands, parents, identity)?
+        {
+            return Ok(true);
+        }
+        if let Some(filename) = command.output_filename() {
+            let directory = parents.directory(filename)?;
+            if let Some(file) = path_policy::inspect_output_in(&directory, Path::new(filename))?
+                && path_policy::FileIdentity::of(&file)? == identity
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]

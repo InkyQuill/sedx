@@ -380,3 +380,66 @@ fn streaming_stdin_commits_empty_outputs_on_success() {
         );
     }
 }
+
+#[test]
+fn stdin_stdout_aliases_script_output_by_file_identity() {
+    use std::fs::{File, hard_link, read};
+    use std::process::Command;
+
+    for destination in ["out", "alias"] {
+        let cases = [
+            (vec!["-B", "-e", "s/a/X/"], "X\nb\n", 0, None),
+            (vec!["-B", "-e", "s/z/X/"], "a\nb\n", 0, None),
+            (
+                vec!["-B", "-n", "-e", "s/a/LONG/"],
+                "X\nNG\n",
+                0,
+                Some("1s/LONG/X/p"),
+            ),
+            (vec!["-B", "-e", "s/a/X/"], "X\n", 7, Some("1q7")),
+            (
+                vec!["-E", "-e", "1{s/a+/X/"],
+                "Y\nb\n",
+                0,
+                Some("s/X/Y/w other\n}"),
+            ),
+        ];
+        for (mut args, expected, code, next) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let input = common::write_file(dir.path(), "input", "a\nb\n");
+            let out = dir.path().join("out");
+            let stdout = File::create(&out).unwrap();
+            if destination == "alias" {
+                hard_link(&out, dir.path().join(destination)).unwrap();
+            }
+
+            let script = format!("{}w {destination}", args.pop().unwrap());
+            args.push(&script);
+            if let Some(next) = next {
+                args.extend(["-e", next]);
+            }
+            let result = Command::new(env!("CARGO_BIN_EXE_sedx"))
+                .args(&args)
+                .current_dir(dir.path())
+                .env("SEDX_HOME", dir.path())
+                .env("LC_ALL", "C")
+                .stdin(File::open(input).unwrap())
+                .stdout(stdout)
+                .output()
+                .unwrap();
+
+            assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
+            assert!(result.stderr.is_empty(), "{args:?}: {result:?}");
+            assert_eq!(read(&out).unwrap(), expected.as_bytes(), "{args:?}");
+            if destination == "alias" {
+                assert_eq!(
+                    read(dir.path().join(destination)).unwrap(),
+                    expected.as_bytes()
+                );
+            }
+            if args[0] == "-E" {
+                assert_eq!(read(dir.path().join("other")).unwrap(), b"Y\n");
+            }
+        }
+    }
+}
