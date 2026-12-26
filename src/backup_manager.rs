@@ -789,12 +789,23 @@ fn inventory_summary(
 }
 
 impl StoreInventory {
+    fn insert_published(&mut self, metadata: BackupMetadata, bytes: u64) {
+        let index = self
+            .snapshots
+            .partition_point(|(existing, _)| snapshot_order(existing, &metadata).is_lt());
+        self.snapshots.insert(index, (metadata, bytes));
+    }
+
     #[allow(dead_code, reason = "used by the CLI")]
     pub(crate) fn summarize(self) -> (Vec<BackupMetadata>, usize, u64, Option<anyhow::Error>) {
         let (metadata, count, bytes) =
             inventory_summary(self.snapshots, self.reserved_slots, self.reserved_bytes);
         (metadata, count, bytes, self.limit_error)
     }
+}
+
+fn snapshot_order(a: &BackupMetadata, b: &BackupMetadata) -> std::cmp::Ordering {
+    a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id))
 }
 
 pub struct BackupManager {
@@ -917,8 +928,8 @@ impl BackupManager {
                 }
             }
         }
-        let id = self.publish_snapshot(
-            &lock.directory,
+        let (id, inventory) = self.publish_snapshot(
+            &lock,
             expression,
             &order,
             |path| path_policy::open_bound_input(path, sources.get(path).copied()),
@@ -943,7 +954,7 @@ impl BackupManager {
                 Ok(())
             },
         )?;
-        match self.cleanup_old_backups(&lock.directory) {
+        match self.prune_inventory(&lock.directory, inventory, Timestamp::now()) {
             Err(error) if error.is::<MetadataLimit>() => warn_cleanup(&error),
             result => {
                 result?;
@@ -961,8 +972,8 @@ impl BackupManager {
     ) -> Result<String> {
         self.ensure_store()?;
         let lock = self.lock()?;
-        let id = self.publish_snapshot(
-            &lock.directory,
+        let (id, inventory) = self.publish_snapshot(
+            &lock,
             expression,
             paths,
             |path| {
@@ -983,7 +994,7 @@ impl BackupManager {
             },
         )?;
         apply_prepared(paths, rewrites, Some(&id))?;
-        if let Err(error) = self.cleanup_old_backups(&lock.directory) {
+        if let Err(error) = self.prune_inventory(&lock.directory, inventory, Timestamp::now()) {
             warn_cleanup(&error);
         }
         Ok(id)
@@ -991,12 +1002,13 @@ impl BackupManager {
 
     fn publish_snapshot<'a>(
         &self,
-        directory: &fs::File,
+        lock: &LockedStore,
         expression: &str,
         sources: impl IntoIterator<Item = &'a PathBuf>,
         open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         verify_sources: impl FnOnce(&fs::File, &Path, &str) -> Result<()>,
-    ) -> Result<String> {
+    ) -> Result<(String, StoreInventory)> {
+        let directory = &lock.directory;
         let store = &self.backups_dir;
         let mut originals = Vec::new();
         let mut seen = HashSet::new();
@@ -1037,7 +1049,7 @@ impl BackupManager {
         let identity = FileIdentity::of(&archive)?;
         let retry = "Check available space or raise [backup].max_size_gb / keep_operations. To skip the backup explicitly, retry with --no-backup --force.";
         let outcome = (|| {
-            Self::write_archive(
+            let metadata = Self::write_archive(
                 &id,
                 expression,
                 &archive,
@@ -1048,27 +1060,30 @@ impl BackupManager {
             )
             .context(retry)?;
             let bytes = archive_size(&archive, &staging)?;
+            let mut inventory = self.inventory_in(directory)?;
             let StoreInventory {
                 snapshots,
                 reserved_slots,
                 reserved_bytes,
                 limit_error,
-            } = self.inventory_in(directory)?;
-            if let Some(error) = limit_error {
-                let total_bytes = snapshots.iter().fold(reserved_bytes, |total, (_, bytes)| {
+            } = &mut inventory;
+            if let Some(error) = limit_error.take() {
+                let total_bytes = snapshots.iter().fold(*reserved_bytes, |total, (_, bytes)| {
                     total.saturating_add(*bytes)
                 });
                 if total_bytes.saturating_add(bytes) > self.policy.max_bytes()
-                    || snapshots.len().saturating_add(reserved_slots) >= self.policy.keep_operations
+                    || snapshots.len().saturating_add(*reserved_slots)
+                        >= self.policy.keep_operations
                 {
                     return Err(error).context(
                         "The snapshot cannot fit without pruning the incomplete backup inventory",
                     );
                 }
+                *limit_error = Some(error);
             }
             ensure!(
-                bytes.saturating_add(reserved_bytes) <= self.policy.max_bytes()
-                    && reserved_slots < self.policy.keep_operations,
+                bytes.saturating_add(*reserved_bytes) <= self.policy.max_bytes()
+                    && *reserved_slots < self.policy.keep_operations,
                 "Snapshot needs {bytes} bytes and one operation slot. Unreadable or unsupported snapshots reserve {reserved_bytes} bytes and {reserved_slots} slots. The configured limits cannot fit the operation. {retry}"
             );
             verify_sources(&archive, &staging, &id)?;
@@ -1077,14 +1092,17 @@ impl BackupManager {
                 .with_context(|| {
                     format!("Failed to publish backup: {}", visible_path(&backup_dir))
                 })?;
-            path_policy::sync_open_directory(directory)
+            path_policy::sync_open_directory(directory)?;
+            // The staging directory was excluded from the scan. Count it only
+            // after publication, while the same store lock still protects it.
+            inventory.insert_published(metadata, bytes);
+            Ok(inventory)
         })();
         drop(archive);
         if outcome.is_err() && path_policy::directory_in(directory, &staging)?.is_some() {
             path_policy::remove_directory_tree_in(directory, &staging, Some(identity))?;
         }
-        outcome?;
-        Ok(id)
+        Ok((id, outcome?))
     }
 
     fn write_archive(
@@ -1095,7 +1113,7 @@ impl BackupManager {
         original_paths: Vec<(PathBuf, &PathBuf)>,
         open_source: impl Fn(&PathBuf) -> Result<fs::File>,
         mut remaining: u64,
-    ) -> Result<()> {
+    ) -> Result<BackupMetadata> {
         let payloads =
             path_policy::create_private_directory_in(directory, &backup_dir.join(PAYLOADS_DIR))?;
         let mut files = Vec::with_capacity(original_paths.len());
@@ -1152,7 +1170,7 @@ impl BackupManager {
             output.flush().context("Failed to serialize metadata")?;
         }
         file.sync_all()?;
-        Ok(())
+        Ok(metadata)
     }
 
     fn ensure_store(&self) -> Result<()> {
@@ -2085,8 +2103,7 @@ impl BackupManager {
                 }
             }
         }
-        snapshots
-            .sort_by(|(a, _), (b, _)| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        snapshots.sort_by(|(a, _), (b, _)| snapshot_order(a, b));
         Ok(StoreInventory {
             snapshots,
             reserved_slots: unclassified_count,
@@ -2100,13 +2117,22 @@ impl BackupManager {
     }
 
     fn cleanup_old_backups_at(&self, store: &fs::File, now: Timestamp) -> Result<usize> {
+        self.prune_inventory(store, self.inventory_in(store)?, now)
+    }
+
+    fn prune_inventory(
+        &self,
+        store: &fs::File,
+        inventory: StoreInventory,
+        now: Timestamp,
+    ) -> Result<usize> {
         let age = SignedDuration::from_secs(i64::from(self.policy.keep_days) * 86_400);
         let StoreInventory {
             snapshots,
             reserved_slots,
             reserved_bytes,
             limit_error,
-        } = self.inventory_in(store)?;
+        } = inventory;
         reject_incomplete(limit_error).context("Cannot prune backups")?;
         let mut retained = Vec::new();
         let mut removed = 0;
@@ -2305,6 +2331,87 @@ mod tests {
             manager.get_last_backup_id().unwrap().as_deref(),
             Some("newest")
         );
+    }
+
+    #[test]
+    fn published_inventory_matches_a_fresh_scan_and_preserves_retention_boundaries() -> Result<()> {
+        for (extra_bytes, extra_operations, removed) in [(0, 0, 1), (1, 0, 2), (0, 1, 2)] {
+            let (mut manager, temp) = create_test_manager();
+            let input = create_test_file(temp.path(), "input", "original\r\n");
+            let now = Timestamp::now();
+            for (id, timestamp, format_version) in [
+                ("expired", now - SignedDuration::from_secs(8 * 86_400), 0),
+                ("a", now - SignedDuration::from_secs(1), 0),
+                ("b", now - SignedDuration::from_secs(1), 0),
+                ("future", now, ZSTD_FORMAT + 1),
+                ("broken", now, 0),
+            ] {
+                let path = manager.backups_dir.join(id);
+                fs::create_dir(&path)?;
+                let record = BackupMetadata {
+                    id: id.into(),
+                    format_version,
+                    timestamp,
+                    expression: String::new(),
+                    files: vec![],
+                };
+                let json = if id == "broken" {
+                    b"{broken".to_vec()
+                } else {
+                    serde_json::to_vec(&record)?
+                };
+                fs::write(path.join("operation.json"), json)?;
+            }
+
+            let lock = manager.lock()?;
+            let (id, published) = manager.publish_snapshot(
+                &lock,
+                "",
+                std::slice::from_ref(&input),
+                |path| path_policy::open_input(path),
+                |_, _, _| Ok(()),
+            )?;
+            let fresh = manager.inventory_in(&lock.directory)?;
+            assert!(published.limit_error.is_none() && fresh.limit_error.is_none());
+            assert_eq!(published.reserved_slots, 2);
+            assert_eq!(published.reserved_slots, fresh.reserved_slots);
+            assert_eq!(published.reserved_bytes, fresh.reserved_bytes);
+            assert_eq!(
+                serde_json::to_value(&published.snapshots)?,
+                serde_json::to_value(&fresh.snapshots)?
+            );
+            assert_eq!(
+                published
+                    .snapshots
+                    .iter()
+                    .map(|(record, _)| record.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["expired", "a", "b", &id]
+            );
+            let retained_bytes = fresh.snapshots[1..]
+                .iter()
+                .map(|(_, size)| size)
+                .sum::<u64>()
+                + fresh.reserved_bytes;
+            manager.policy.max_size_gb = Some(((retained_bytes - extra_bytes) as f64 + 0.5) / 1e9);
+            assert_eq!(manager.policy.max_bytes(), retained_bytes - extra_bytes);
+            manager.policy.keep_operations = 5 - extra_operations;
+            assert_eq!(
+                manager.prune_inventory(&lock.directory, published, now)?,
+                removed
+            );
+            for kept in ["b", "broken", "future", &id] {
+                assert!(manager.backups_dir.join(kept).is_dir(), "{kept}");
+            }
+            assert!(!manager.backups_dir.join("expired").exists());
+            assert_eq!(manager.backups_dir.join("a").exists(), removed == 1);
+            drop(lock);
+
+            fs::write(&input, b"edited")?;
+            manager.restore_backup(&id)?;
+            assert_eq!(fs::read(&input)?, b"original\r\n");
+        }
+        Ok(())
     }
 
     #[test]
@@ -2544,8 +2651,8 @@ mod tests {
         let input = root.join("input");
         fs::write(&input, b"record\n")?;
 
-        let id = manager.publish_snapshot(
-            &lock.directory,
+        let (id, _) = manager.publish_snapshot(
+            &lock,
             "test",
             &[input],
             |path| path_policy::open_input(path),
@@ -3478,34 +3585,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&original).unwrap(), "pre-upgrade");
     }
 
-    // ============================================================================
-    // cleanup_old_backups() behavior via MAX_BACKUPS
-    // ============================================================================
-
     #[test]
-    fn test_auto_cleanup_on_create_backup() {
+    fn create_backup_prunes_to_the_configured_operation_limit() {
         let (mut manager, temp_dir) = create_test_manager();
         let test_file = create_test_file(temp_dir.path(), "test.txt", "content");
+        let files = std::slice::from_ref(&test_file);
+        manager.policy.keep_operations = 1;
+        let old = manager.create_backup("", files).unwrap();
+        let metadata_path = manager.backups_dir.join(&old).join("operation.json");
+        let mut metadata: BackupMetadata =
+            serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+        metadata.timestamp -= SignedDuration::from_secs(60);
+        fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
-        // Create more than MAX_BACKUPS (50) backups
-        // For testing efficiency, we'll create just a few and verify the mechanism works
-        let mut backup_ids = Vec::new();
-
-        for i in 0..5 {
-            backup_ids.push(
-                manager
-                    .create_backup(&format!("s/test{}/", i), std::slice::from_ref(&test_file))
-                    .unwrap(),
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        // All backups should still exist (less than MAX_BACKUPS)
+        let new = manager.create_backup("", files).unwrap();
         let backups = manager.list_backups().unwrap();
-        assert_eq!(backups.len(), 5);
-
-        // The oldest backup should still be the first one created
-        assert_eq!(backups[0].id, backup_ids[0]);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].id, new);
+        assert!(!manager.backups_dir.join(old).exists());
     }
 
     // ============================================================================
