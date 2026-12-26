@@ -511,9 +511,19 @@ fn live_regex_matrix() {
         (r"\c\cccd", r"\c\cccd", b"c\ncc\n"),
         (r"s/\c//Y/", r"s/\c//Y/", b"o\nx\n"),
         (r"N;s/^b/X/m", r"N;s/^b/X/m", b"a\nb\n"),
+        (
+            r"N;s/^b/X/;s/^b/Y/m",
+            r"N;s/^b/X/;s/^b/Y/m",
+            b"a\nb\nc\nb\n",
+        ),
         (r"N;/^b/Ms/b/X/", r"N;/^b/Ms/b/X/", b"a\nb\n"),
         (r"s/a/X/; /X/d", r"s/a/X/; /X/d", b"a\nb\n"),
         (r"s/[\xff]/X/g", r"s/[\xff]/X/g", b"a\xffb\n"),
+        (
+            r"s/a/X/I;s/a/Y/;s//Z/g",
+            r"s/a/X/I;s/a/Y/;s//Z/g",
+            b"AAaaa\xff\0\n\nAa\n\xffa",
+        ),
         (r"/^[\xc3\xa9]$/d", r"/^[\xc3\xa9]$/d", "é\nz\n".as_bytes()),
         (r"/^[\c]\x61]$/d", r"/^[\c]\x61]$/d", b"a\n]\n\x1d\nz\n"),
         (r"s/./X/g", r"s/./X/g", b""),
@@ -717,6 +727,60 @@ fn rejected_regex_fields_and_reused_captures_preserve_files() {
                 assert_eq!(fs::read(&path).unwrap(), input, "{script:?}");
                 assert!(!state.join(".sedx/backups").exists(), "{script:?}");
             }
+        }
+    }
+}
+
+#[test]
+fn modern_alternating_replacements_keep_captures_and_print_order() {
+    let dir = tempdir().unwrap();
+    let config_dir = dir.path().join("state/.sedx");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[compatibility]\nshow_warnings = false\n",
+    )
+    .unwrap();
+    let path = dir.path().join("input");
+    let input = b"aa\nb\na\n";
+    let printed = b"a[a]\n<a>[a]\n<a>\n";
+    let script = "s/(a)/[${1}]/2p;s/(a)/<${1}>/p";
+    if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+        let gnu = std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into());
+        let mut command = Command::new(gnu);
+        command.args(["-E", "-n", r"s/(a)/[\1]/2p;s/(a)/<\1>/p"]);
+        let output = run(&mut command, dir.path(), "C", input).unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, printed);
+    }
+
+    for mode in MODES {
+        if let Some(flag) = mode.flag() {
+            fs::write(&path, input).unwrap();
+            let result = contract_command(
+                dir.path(),
+                &[
+                    "-n",
+                    "-e",
+                    script,
+                    flag,
+                    "--force",
+                    "--no-backup",
+                    "--json",
+                    "input",
+                ],
+            );
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(report["files"][0]["is_streaming"], flag == "--streaming");
+            assert_eq!(
+                report["files"][0]["printed_lines"],
+                json!(["a[a]", "<a>[a]", "<a>"])
+            );
+            assert_eq!(fs::read(&path).unwrap(), printed);
+        } else {
+            let result = contract_command_with_input(dir.path(), &["-n", "-e", script], input);
+            assert_eq!(result.stdout, printed);
         }
     }
 }
