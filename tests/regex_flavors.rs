@@ -970,3 +970,41 @@ fn backslash_range_endpoint_depends_on_collation() {
         assert_eq!(std::fs::read(&file).unwrap(), b"-\n5\n");
     }
 }
+
+#[test]
+fn modern_previous_regex_keeps_unicode_classes_and_named_captures() {
+    // The address matches a run of Unicode decimal digits and names its capture.
+    // The substitution reuses that pattern and prefixes each captured run with X.
+    let script = r"/(?P<digit>\d+)/s//X${digit}/g";
+    let input = "١٢a3";
+    let expected = "X١٢aX3";
+    let dir = TempDir::new().unwrap();
+    let config_dir = dir.path().join(".sedx");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[compatibility]\nshow_warnings = false\n",
+    )
+    .unwrap();
+    let file = dir.path().join("input");
+    for mode in ["--streaming", "--no-streaming"] {
+        common::sedx_isolated(dir.path())
+            .args([mode, "-e", script])
+            .write_stdin(input)
+            .assert()
+            .code(0)
+            .stdout(expected)
+            .stderr("");
+        std::fs::write(&file, input).unwrap();
+        let result = common::sedx_isolated(dir.path())
+            .args([mode, "--force", "--no-backup", "--json", "-e", script])
+            .arg(&file)
+            .assert()
+            .code(0)
+            .stderr("");
+        let report: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(report["files"][0]["is_streaming"], mode == "--streaming");
+        assert_eq!(std::fs::read(&file).unwrap(), expected.as_bytes());
+    }
+}

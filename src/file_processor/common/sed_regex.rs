@@ -1,4 +1,4 @@
-//! BRE and ERE operate on original bytes, including embedded NUL.
+//! Regex history and byte-oriented BRE and ERE execution.
 use super::Origins;
 use crate::command::{AddressOccurrence, AddressPattern, SubstitutionFlags};
 use anyhow::{Result, ensure};
@@ -129,6 +129,7 @@ pub struct PreviousRegex(Arc<Mutex<History>>);
 #[derive(Default)]
 struct History {
     last: Option<Selected>,
+    modern: Option<Arc<regex::Regex>>,
     prepared_addresses: HashSet<AddressOccurrence>,
     registers: usize,
 }
@@ -252,6 +253,18 @@ impl Engine {
             *self.previous.lock() = History::default();
         }
         state.error = None;
+    }
+
+    pub(super) fn previous_modern_pattern(&self) -> Result<Arc<regex::Regex>> {
+        self.previous
+            .lock()
+            .modern
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))
+    }
+
+    pub(super) fn remember_modern_pattern(&self, regex: Arc<regex::Regex>) {
+        self.previous.lock().modern = Some(regex);
     }
 
     pub(super) fn check(&self) -> Result<()> {

@@ -243,6 +243,13 @@ For an alternative address delimiter, write `\XpatternX` with `X` replaced by th
 
 The default mode uses PCRE-style syntax and dollar-sign replacement captures. It uses Rust’s regex engine, which does not support lookaround or backreferences inside the pattern. Replacement capture references work independently of that limitation. BRE and ERE use [byte-oriented matching](ARCHITECTURE.md#regular-expressions-in-scripts) with traditional numbered replacement references. Regex address modifiers I and M select case-insensitive and multiline matching. For equivalent expressions and unsupported GNU sed features see the [migration guide](MIGRATION_GUIDE.md#regex-syntax).
 
+An empty regex in an address or substitution reuses the most recently
+evaluated regex, including its matching options. A search updates that
+history even if it finds no match. The history is shared by addresses
+and substitutions across lines and files in one run. Using an empty
+regex before any regex has been evaluated is an error. Specify matching
+modifiers on the original regex.
+
 ### Substitution flags and replacement text
 
 Without flags, only the first match on each line changes. Use `g` for all matches. A single number selects the occurrence, so `s/a/X/10` changes only the tenth match. Adding `g` changes that match and all later matches on the same line. For example, `s/a/X/2g` turns `aaa` into `aXX`. Default mode treats zero as global. BRE and ERE require a positive occurrence number. A missing occurrence leaves the line unchanged.
