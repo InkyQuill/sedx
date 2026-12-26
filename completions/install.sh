@@ -49,7 +49,9 @@ install_bash() {
         local path_suffix='/\.local/share/bash-completion/completions/sedx'
         local home_var='(\$HOME|\$\{HOME\})'
         local source_path="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
-        local source_pattern="^[[:blank:]]*(source|\.)[[:blank:]]+$source_path([[:blank:]]+#.*)?[[:blank:]]*$"
+        local read_test="-r[[:blank:]]+${source_path}[[:blank:]]+"
+        local guard="(\[\[[[:blank:]]+$read_test\]\]|\[[[:blank:]]+$read_test\])"
+        local source_pattern="^[[:blank:]]*(${guard}[[:blank:]]*&&[[:blank:]]*)?(source|\.)[[:blank:]]+$source_path([[:blank:]]+#.*)?[[:blank:]]*$"
 
         if ! grep -Eq "$source_pattern" "$BASHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
@@ -85,11 +87,35 @@ install_zsh() {
         local path_suffix='/\.zsh/completions/?'
         local home_var='(\$HOME|\$\{HOME\})'
         local fpath_entry="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
-        local other_entry="([^[:blank:]()\"'#]+|\"[^\"]*\"|'[^']*')"
-        local fpath_pattern="^[[:blank:]]*fpath\+?=\([[:blank:]]*(${other_entry}[[:blank:]]+)*$fpath_entry([[:blank:]]|\))"
 
-        # Match a directory entry in an fpath assignment, ignoring commented lines.
-        if ! grep -Eq "$fpath_pattern" "$ZSHRC" 2>/dev/null; then
+        # Scan entries across lines without sourcing the user's profile.
+        if ! SEDX_FPATH_ENTRY="^$fpath_entry$" awk '
+            /^[[:blank:]]*fpath\+?=\(/ {
+                in_fpath = 1
+                sub(/^[[:blank:]]*fpath\+?=\(/, "")
+            }
+            in_fpath {
+                while (1) {
+                    sub(/^[[:blank:]]+/, "")
+                    if ($0 == "" || /^#/) break
+                    if (!match($0, /^([^[:blank:]()"\047#]+|"[^"]*"|\047[^\047]*\047)/)) {
+                        in_fpath = 0
+                        break
+                    }
+                    entry = substr($0, 1, RLENGTH)
+                    $0 = substr($0, RLENGTH + 1)
+                    if ($0 !~ /^([[:blank:]]|\)|$)/) {
+                        in_fpath = 0
+                        break
+                    }
+                    if (entry ~ ENVIRON["SEDX_FPATH_ENTRY"]) {
+                        found = 1
+                        exit
+                    }
+                }
+            }
+            END { exit !found }
+        ' "$ZSHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\nautoload -U compinit && compinit\n' "$FPATH_LINE" >> "$ZSHRC"
             print_info "Added fpath line to $ZSHRC"
         fi

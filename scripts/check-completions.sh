@@ -117,7 +117,7 @@ check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p 
 check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
 check_registration fish --no-config -c 'source "$HOME/.config/fish/completions/sedx.fish"; and test (count (complete -c sedx)) -gt 0'
 
-for profile in active alternate commented; do
+for profile in active alternate guarded multiline commented; do
     user_home="$scratch/$profile home"
     mkdir -p "$user_home"
     if [[ "$profile" == active ]]; then
@@ -127,10 +127,20 @@ for profile in active alternate commented; do
         printf '%s\n' '. ~/.local/share/bash-completion/completions/sedx' > "$user_home/.bashrc"
         printf '%s\n' 'fpath=("$HOME/other completions" "${HOME}/.zsh/completions/" $fpath)' \
             'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == guarded ]]; then
+        printf '%s\n' '[[ -r "$HOME/.local/share/bash-completion/completions/sedx" ]] && source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
+        printf '%s\n' 'fpath=(' '  "$HOME/.zsh/completions"' '  $fpath' ')' \
+            'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == multiline ]]; then
+        printf '%s\n' '[ -r "${HOME}/.local/share/bash-completion/completions/sedx" ] && . "${HOME}/.local/share/bash-completion/completions/sedx" # Existing completion' > "$user_home/.bashrc"
+        printf '%s\n' 'fpath+=(' '  # ~/.zsh/completions' '  "$HOME/other completions"' \
+            '  "${HOME}/.zsh/completions/" # Existing completion' ')' \
+            'autoload -U compinit && compinit' > "$user_home/.zshrc"
     else
         printf '%s\n' '# source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
         printf '%s\n' '  # fpath=("$HOME/.zsh/completions" $fpath)' \
-            'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' > "$user_home/.zshrc"
+            'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' \
+            'fpath+=(' '  # "$HOME/.zsh/completions"' ')' > "$user_home/.zshrc"
     fi
     for rc in bashrc zshrc; do
         printf '# existing user setting\n' >> "$user_home/.$rc"
@@ -152,9 +162,9 @@ for profile in active alternate commented; do
         cmp "$scratch/expected-zshrc" "$user_home/.zshrc"
         cmp completions/sedx.bash "$user_home/$bash_user"
         cmp completions/sedx.zsh "$user_home/$zsh_user"
+        check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p sedx'
+        check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
     done
-    check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p sedx'
-    check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
 done
 
 status=0
