@@ -45,7 +45,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-TEMP_DIR=$(mktemp -d -- "${TMPDIR:-/tmp}/sedx-benchmark.XXXXXXXX")
+# Keep allocation alive until Bash has assigned the path and can run cleanup.
+TEMP_DIR=$(
+    trap '' INT TERM HUP
+    exec mktemp -d -- "${TMPDIR:-/tmp}/sedx-benchmark.XXXXXXXX"
+)
+export TMPDIR="$TEMP_DIR"
 export SEDX_HOME="$TEMP_DIR/home"
 mkdir -- "$SEDX_HOME"
 

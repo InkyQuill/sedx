@@ -350,9 +350,10 @@ bash tests/tools/generate_large_files.sh  # Generate large test files
 ```
 
 The benchmark uses a private directory under `TMPDIR` (default `/tmp`) for
-its input files and SedX state. Set `BENCHMARK_LINES=10` for a smoke run
-with ten lines per input. Run `python3 tests/tools/test_benchmark.py` to
-check isolation and cleanup, including overlapping runs and interruptions.
+its input files, SedX state, and temporary files from child processes.
+Set `BENCHMARK_LINES=10` for a smoke run with ten lines per input. Run
+`python3 tests/tools/test_benchmark.py` to check isolation and cleanup,
+including overlapping runs and interruptions.
 
 See the [streaming memory profile](../docs/STREAMING_MEMORY_PROFILE.md) for the
 manual Linux peak-RSS benchmark, commands, disk requirements and results.

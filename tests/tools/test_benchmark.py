@@ -3,6 +3,7 @@
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,10 +31,31 @@ assert len(input_file.read_bytes().splitlines()) == 3
 (home / "backup").write_bytes(input_file.read_bytes())
 gate = Path(os.environ["GATE"])
 if input_file.name == "test_10mb.txt":
+    # Model interruption after SedX creates its report spool, before unlinking it.
+    spool = Path(os.environ["TMPDIR"]) / (".sedx-spool-" + gate.name)
+    spool.write_bytes(b"report data")
     ready = gate / "ready"
     ready.write_text(str(input_file.parent))
     while not (gate / "release").exists():
         time.sleep(0.01)
+    spool.unlink()
+"""
+
+MKTEMP_STUB = """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+directory = subprocess.check_output(
+    [os.environ["REAL_MKTEMP"], *sys.argv[1:]], text=True
+)
+gate = Path(os.environ["GATE"])
+(gate / "ready").write_text(directory.rstrip("\\n"))
+while not (gate / "release").exists():
+    time.sleep(0.01)
+sys.stdout.write(directory)
 """
 
 
@@ -67,7 +89,9 @@ class BenchmarkIsolation(unittest.TestCase):
         self.assertEqual(set(self.caller_home.iterdir()), {self.caller_home / "backup"})
 
     @contextmanager
-    def launch(self, name, *, hold=False, fail=None, bad_root=False):
+    def launch(
+        self, name, *, hold=False, fail=None, bad_root=False, hold_allocation=False
+    ):
         gate = self.root / name
         gate.mkdir()
         if not hold:
@@ -83,6 +107,12 @@ class BenchmarkIsolation(unittest.TestCase):
             stub = gate / fail
             env["PATH"] = f"{gate}{os.pathsep}{env['PATH']}"
             stub.write_text("#!/bin/sh\nexit 42\n")
+            stub.chmod(0o755)
+        if hold_allocation:
+            env["REAL_MKTEMP"] = shutil.which("mktemp")
+            env["PATH"] = f"{gate}{os.pathsep}{env['PATH']}"
+            stub = gate / "mktemp"
+            stub.write_text(f"#!{sys.executable}\n{MKTEMP_STUB}")
             stub.chmod(0o755)
         with subprocess.Popen(
             ["bash", str(BENCHMARK)], cwd=self.root, env=env, text=True,
@@ -102,7 +132,7 @@ class BenchmarkIsolation(unittest.TestCase):
             if ready.exists() and (directory := ready.read_text()):
                 return Path(directory)
             time.sleep(0.01)
-        self.fail(f"{gate.name} did not reach its first SedX invocation")
+        self.fail(f"{gate.name} did not reach its hold point")
 
     def finish(self, process, status):
         stdout, stderr = process.communicate(timeout=5)
@@ -113,16 +143,24 @@ class BenchmarkIsolation(unittest.TestCase):
     def assert_clean(self):
         self.assertEqual(set(self.scratch.rglob("*")), self.original_entries)
 
-    def check_overlap(self, interrupted=None):
-        with self.launch("first", hold=True) as (first, gate1):
-            with self.launch("second", hold=True) as (second, gate2):
+    def check_overlap(self, interrupted=None, *, allocation=False):
+        case = f"{interrupted}-{allocation}"
+        first_run = self.launch(f"first-{case}", hold=True, hold_allocation=allocation)
+        with first_run as (first, gate1):
+            with self.launch(f"second-{case}", hold=True) as (second, gate2):
                 directory1 = self.ready_directory(first, gate1)
                 directory2 = self.ready_directory(second, gate2)
                 self.assertNotEqual(directory1, directory2)
                 self.assertEqual(directory1.parent, self.scratch)
                 self.assertEqual(directory2.parent, self.scratch)
                 second_files = {p: p.read_bytes() for p in directory2.rglob("*") if p.is_file()}
+                spool1 = directory1 / (".sedx-spool-" + gate1.name)
+                if not allocation:
+                    self.assertEqual(spool1.read_bytes(), b"report data")
                 if interrupted is None:
+                    (gate1 / "release").touch()
+                elif allocation:
+                    os.killpg(first.pid, interrupted)
                     (gate1 / "release").touch()
                 else:
                     first.send_signal(interrupted)
@@ -148,6 +186,11 @@ class BenchmarkIsolation(unittest.TestCase):
 
     def test_hangup(self):
         self.check_overlap(signal.SIGHUP)
+
+    def test_group_signals_during_allocation(self):
+        for interrupted in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(interrupted=interrupted):
+                self.check_overlap(interrupted, allocation=True)
 
     def test_allocation_failure(self):
         with self.launch("bad-root", bad_root=True) as (process, _):
