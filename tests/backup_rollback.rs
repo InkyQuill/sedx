@@ -916,6 +916,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
 #[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
+    // This historical archive must survive the edit's retention pass.
+    retention_config(home.path(), "keep_days = 36500");
     let file = write_file(home.path(), "input.txt", "legacy bar\n");
     let legacy_json = include_str!("fixtures/backup-v1.2.0/operation.json");
     let mut legacy: Value = serde_json::from_str(legacy_json).unwrap();

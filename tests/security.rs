@@ -127,6 +127,13 @@ fn backup_restore_rejects_corrupt_or_swapped_zstd_before_writing() {
         &["backup", "restore", &backup.id],
         "Zstd backup compressed size or checksum is invalid",
     );
+    let mut appended = second.clone();
+    appended.extend_from_slice(b"trailing bytes");
+    fs::write(backup.payload(1), appended).unwrap();
+    backup.reject(
+        &["rollback", &backup.id],
+        "Zstd backup compressed size or checksum is invalid",
+    );
     fs::write(backup.payload(1), second).unwrap();
     backup.restore();
 }

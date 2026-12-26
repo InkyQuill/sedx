@@ -69,11 +69,18 @@ impl PreparedRewrite {
     }
 
     fn verify_original(original: &ClosedScratch, target: &File, path: &Path) -> Result<()> {
+        let matches = original.read_verified(|source| {
+            let mut source = BufReader::new(source);
+            let matches = same_bytes(&mut source, &mut BufReader::new(target))?;
+            if !matches {
+                // A mismatch can come from either file. Finish checking the
+                // scratch data before attributing the change to the target.
+                io::copy(&mut source, &mut io::sink())?;
+            }
+            Ok(matches)
+        })?;
         anyhow::ensure!(
-            same_bytes(
-                &mut BufReader::new(original.open()?),
-                &mut BufReader::new(target),
-            )?,
+            matches,
             "{} changed after preview. Run sedx again.",
             visible_path(path)
         );
@@ -122,7 +129,8 @@ impl PreparedRewrite {
                 rewrite_parent(path),
             )?);
             let (mut file, stage) = scratch.scratch_file()?;
-            io::copy(&mut self.rewritten.open()?, &mut file)
+            self.rewritten
+                .read_verified(|source| Ok(io::copy(source, &mut file)?))
                 .with_context(|| format!("Cannot stage rewrite for {}", visible_path(path)))?;
             Some(stage)
         } else {

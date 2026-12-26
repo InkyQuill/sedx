@@ -62,9 +62,12 @@ impl ScratchBudget {
             (key, directory)
         };
         let open = || {
-            ScratchFile::create_reserved(self, key.clone(), directory.path(), || {
-                directory.scratch_file()
-            })
+            let mut file =
+                ScratchFile::create_reserved(self, key.clone(), directory.path(), || {
+                    directory.scratch_file()
+                })?;
+            file.append_hash = Some(Box::new(blake3::Hasher::new()));
+            Ok::<_, anyhow::Error>(file)
         };
         Ok((open()?, open()?))
     }
@@ -304,6 +307,7 @@ pub(crate) struct ScratchFile<P = path_policy::ScratchPath> {
     reservation: Reservation,
     block: u64,
     length: u64,
+    append_hash: Option<Box<blake3::Hasher>>,
 }
 
 /// The stdio writer keeps the scratch inode open. Keep only the verified
@@ -369,7 +373,10 @@ impl ScratchFile {
     }
 
     pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
-        let hash = hash_file(&mut self.file)?;
+        let hash = match self.append_hash.take() {
+            Some(hash) => hash.finalize(),
+            None => hash_file(&mut self.file)?,
+        };
         Ok(ClosedScratch {
             path: self.path,
             hash,
@@ -421,6 +428,7 @@ impl<P> ScratchFile<P> {
             reservation,
             block,
             length: 0,
+            append_hash: None,
         })
     }
 
@@ -438,6 +446,9 @@ impl<P> ScratchFile<P> {
             return Err(error);
         }
         self.reservation.release(old.saturating_sub(new));
+        if length != self.length {
+            self.append_hash = None;
+        }
         self.length = length;
         Ok(())
     }
@@ -465,6 +476,12 @@ impl<P> Write for ScratchFile<P> {
         if let Ok(written) = result
             && written > 0
         {
+            if position != self.length {
+                self.append_hash = None;
+            }
+            if let Some(hash) = &mut self.append_hash {
+                hash.update(&bytes[..written]);
+            }
             self.length = self.length.max(position.saturating_add(written as u64));
         }
         self.reservation
@@ -510,6 +527,28 @@ impl ClosedScratch {
         })
     }
 
+    /// Consume the scratch data in one pass into a disposable destination.
+    /// The caller must finish reading before using the result.
+    pub(crate) fn read_verified<T>(
+        &self,
+        consume: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
+        let context = || {
+            format!(
+                "Cannot reopen prepared data at {}",
+                visible_path(self.path.as_ref())
+            )
+        };
+        let mut reader = HashingReader::new(self.path.reopen(false).with_context(context)?);
+        let result = consume(&mut reader)?;
+        ensure!(
+            reader.bytes == self.length && reader.hash.finalize() == self.hash,
+            "{}: Temporary file content changed",
+            context()
+        );
+        Ok(result)
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.length
     }
@@ -541,6 +580,31 @@ impl ClosedScratch {
             |file| verify_hash(file, hash),
             verify_original,
         )
+    }
+}
+
+pub(crate) struct HashingReader<R> {
+    inner: R,
+    pub(crate) hash: blake3::Hasher,
+    pub(crate) bytes: u64,
+}
+
+impl<R> HashingReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: blake3::Hasher::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(data)?;
+        self.hash.update(&data[..read]);
+        self.bytes += read as u64;
+        Ok(read)
     }
 }
 
@@ -634,6 +698,38 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("was replaced"));
         assert_eq!(fs::read(destination).unwrap(), b"original");
+    }
+
+    #[test]
+    fn seal_tracks_appends_and_rehashes_after_overwrite_or_resize() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        let parent = path_policy::open_output_parent(&path)?;
+        let budget = ScratchBudget::default();
+        let (mut original, mut rewritten) =
+            budget.rewrite_files(&path, FileIdentity::of(&parent)?)?;
+
+        original.write_all(b"first")?;
+        original.rewind()?;
+        original.read_exact(&mut [0; 5])?;
+        original.write_all(b" next")?;
+        assert!(original.append_hash.is_some());
+        let original = original.seal()?;
+        fs::write(&original.path, b"first NEXT")?;
+        let error = original
+            .read_verified(|reader| Ok(io::copy(reader, &mut io::sink())?))
+            .unwrap_err();
+        assert!(error.to_string().contains("content changed"));
+
+        rewritten.write_all(b"abcdef")?;
+        rewritten.seek(SeekFrom::Start(2))?;
+        rewritten.write_all(b"XY")?;
+        rewritten.set_len(5)?;
+        let rewritten = rewritten.seal()?;
+        let mut actual = Vec::new();
+        rewritten.read_verified(|reader| Ok(reader.read_to_end(&mut actual)?))?;
+        assert_eq!(actual, b"abXYe");
+        Ok(())
     }
 
     #[cfg(windows)]

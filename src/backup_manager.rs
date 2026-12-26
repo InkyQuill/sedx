@@ -1,3 +1,4 @@
+use crate::batch_resources::HashingReader;
 use crate::metadata_limits::{MetadataLimit, check_bytes, read_open_file};
 use crate::path_policy::{self, FileIdentity, reject_parent_traversal};
 use crate::terminal_text::{visible, visible_lines, visible_path};
@@ -202,6 +203,23 @@ impl<W: Write> Write for LimitedOutput<W> {
     }
 }
 
+struct HashingOutput<W> {
+    inner: W,
+    hash: blake3::Hasher,
+}
+
+impl<W: Write> Write for HashingOutput<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(data)?;
+        self.hash.update(&data[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn zstd_copy(
     reader: &mut impl Read,
     dest: fs::File,
@@ -210,31 +228,55 @@ fn zstd_copy(
 ) -> Result<PayloadIntegrity> {
     let mut encoder = zstd::stream::write::Encoder::new(
         LimitedOutput {
-            inner: BufWriter::new(dest),
+            inner: HashingOutput {
+                inner: BufWriter::new(dest),
+                hash: blake3::Hasher::new(),
+            },
             remaining,
         },
         1,
     )?;
     let mut original = payload_hasher(binding);
     let original_size = copy_and_hash(reader, &mut encoder, &mut original)?;
-    let mut dest = encoder.finish()?.inner.into_inner()?;
+    let output = encoder.finish()?;
+    let compressed_size = remaining - output.remaining;
+    let compressed_blake3 = output.inner.hash.finalize().to_hex().to_string();
+    let mut dest = output.inner.inner.into_inner()?;
     dest.flush()?;
     dest.sync_all()?;
 
-    let mut compressed = blake3::Hasher::new();
-    dest.rewind()?;
-    let mut source = BufReader::new(dest);
-    let compressed_size = copy_and_hash(&mut source, &mut std::io::sink(), &mut compressed)?;
     let integrity = PayloadIntegrity {
         codec: Codec::Zstd,
         original_size,
         compressed_size,
         original_blake3: original.finalize().to_hex().to_string(),
-        compressed_blake3: compressed.finalize().to_hex().to_string(),
+        compressed_blake3,
     };
-    source.rewind()?;
-    decode_zstd(source, &mut std::io::sink(), binding, &integrity)?;
+    dest.rewind()?;
+    validate_zstd(dest, &mut std::io::sink(), binding, &integrity)?;
     Ok(integrity)
+}
+
+fn validate_zstd(
+    source: fs::File,
+    out: &mut impl Write,
+    binding: &[u8],
+    integrity: &PayloadIntegrity,
+) -> Result<()> {
+    let mut reader = BufReader::new(HashingReader::new(source));
+    let decoded = decode_zstd(&mut reader, out, binding, integrity);
+    if decoded.is_err() {
+        // Preserve the compressed checksum diagnostic even if the decoder
+        // stopped before reaching the end of a corrupt or substituted frame.
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+    }
+    let compressed = reader.into_inner();
+    ensure!(
+        compressed.bytes == integrity.compressed_size
+            && compressed.hash.finalize().to_hex().as_str() == integrity.compressed_blake3,
+        "Zstd backup compressed size or checksum is invalid"
+    );
+    decoded
 }
 
 fn decode_zstd(
@@ -589,17 +631,8 @@ impl RestoreEntry {
             visible_path(&self.source)
         );
         if let Some(integrity) = &self.integrity {
-            let mut reader = BufReader::new(source);
-            let mut compressed = blake3::Hasher::new();
-            let size = copy_and_hash(&mut reader, &mut std::io::sink(), &mut compressed)?;
-            ensure!(
-                size == integrity.compressed_size
-                    && compressed.finalize().to_hex().as_str() == integrity.compressed_blake3,
-                "Zstd backup compressed size or checksum is invalid"
-            );
-            reader.rewind()?;
-            decode_zstd(
-                reader,
+            validate_zstd(
+                source,
                 &mut out,
                 self.binding
                     .as_deref()
@@ -2361,13 +2394,20 @@ mod tests {
                 PreparedRewrite::from_bytes(&paths[1], b"foo\n", b"bar\n").unwrap(),
             ),
         ]);
-        fs::write(&paths[1], b"external edit").unwrap();
+        let modified = fs::metadata(&paths[1]).unwrap().modified().unwrap();
+        fs::write(&paths[1], b"new\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[1])
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
         let error = manager
             .edit_with_backup("s/foo/bar/", &paths, &mut rewrites)
             .unwrap_err();
         assert!(error.to_string().contains("changed after preview"));
         assert_eq!(fs::read(&paths[0]).unwrap(), b"foo\r\n");
-        assert_eq!(fs::read(&paths[1]).unwrap(), b"external edit");
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"new\n");
         assert!(manager.list_backups().unwrap().is_empty());
     }
 

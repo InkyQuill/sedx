@@ -23,6 +23,46 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Rewrite and backup I/O on Linux
+
+Run `python3 scripts/measure-rewrite-io.py BASELINE_SEDX CANDIDATE_SEDX` with
+two local builds and GNU sed. Set `TMPDIR` to a disposable directory on the
+volume to measure. The probe counts bytes returned by libc reads and writes
+on data files. It samples temporary file sizes, allocated space and open
+descriptors after those calls. Descriptor samples are observations and do
+not replace the low-limit checks in `scripts/check-parallel-prepare.py`.
+Use `--lines` for larger fixtures and `--stride` for sparse edits.
+
+The default fixture has 10,000 lines containing `alpha` followed by LF and a
+final `alpha` without LF. GNU sed uses its default BRE mode and SedX uses
+`-B`. The script `s/alpha/omega/` substitutes the first literal `alpha` on
+each line with `omega`. The slashes delimit the pattern and replacement.
+Both processors must produce the exact GNU sed bytes on apply, preserve
+the input during preview, and restore the original bytes when rolling back.
+
+For this fixture, the optimized edit reads four fewer full 60,005-byte
+scratch passes without a backup and five fewer with a backup. The zstd
+payload is read once during creation and once during rollback. The original
+snapshot still feeds the exact bytes used for comparison and backup. The
+prepared result remains available after preview for independent checks at
+publication and replacement.
+
+Hash work can be counted from the corresponding code paths. Let `N` be the
+60,005-byte input and output size, and `C` the compressed payload size.
+The counts cover file data and exclude the destination-binding prefix.
+
+| Operation | Baseline hashed bytes | Candidate hashed bytes |
+|---|---:|---:|
+| Preview | 0 | 0 |
+| Apply without backup | 6N | 6N |
+| Apply with backup | 11N + C | 11N + 2C |
+| Rollback | 7N + C | 7N + C |
+
+The additional `C` hashes the bytes accepted by the encoder output writer.
+Independent readback checks both those compressed bytes and the decoded
+original. The write-side and readback digests therefore detect a change
+after the data left the writer.
+
 ## Native regex compilation under memory pressure
 
 On 64-bit glibc Linux, run `cargo test --locked --test native_regex_memory`.
