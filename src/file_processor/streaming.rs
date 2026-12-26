@@ -3,7 +3,8 @@ use super::common::{
 };
 use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile, ScratchSpool};
 use crate::cli::RegexFlavor;
-use crate::command::Command;
+use crate::command::{Command, CommandAddress};
+use crate::diff_formatter::{ChangeRecords, ReportPrints, StreamingReport};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, FileReport, LineChange, Origins,
     PatternEdit, RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine,
@@ -367,13 +368,15 @@ pub struct StreamProcessor {
     print_line_to_stdout: bool,
     escape_preview_prints: bool,
     listing_wraps: Vec<usize>,
+    report_prints: Option<ReportPrints>,
     collect_changes: bool,
     preserve_filename_only_input: bool,
     effects: FileEffects,
     preview_selection: bool,
     scratch: ScratchBudget,
     pattern_edits: Option<BufWriter<ScratchSpool>>,
-    change_records: Option<BufWriter<ScratchSpool>>,
+    change_records: Option<ChangeRecords>,
+    report_changes: Option<ChangeRecords>,
     raw_append_written: bool,
 }
 
@@ -398,6 +401,7 @@ impl StreamProcessor {
             print_line_to_stdout: true,
             escape_preview_prints: false,
             listing_wraps: Vec::new(),
+            report_prints: None,
             collect_changes: true,
             preserve_filename_only_input: false,
             effects: FileEffects::default(),
@@ -405,6 +409,7 @@ impl StreamProcessor {
             scratch: ScratchBudget::default(),
             pattern_edits: None,
             change_records: None,
+            report_changes: None,
             raw_append_written: false,
         }
     }
@@ -452,6 +457,22 @@ impl StreamProcessor {
     pub fn with_print_line_to_stdout(mut self, enabled: bool) -> Self {
         self.print_line_to_stdout = enabled;
         self
+    }
+
+    #[allow(dead_code, reason = "CLI report staging")]
+    pub(crate) fn start_report(&mut self, report: &StreamingReport) {
+        self.report_prints = Some(report.start_prints());
+    }
+
+    #[allow(dead_code, reason = "CLI report staging")]
+    pub(crate) fn finish_report(&mut self, report: &mut StreamingReport) {
+        report.prints = self
+            .report_prints
+            .take()
+            .expect("CLI attached print staging");
+        if let Some(rows) = self.report_changes.take() {
+            report.set_cycle_rows(rows, self.raw_append_written);
+        }
     }
 
     fn flush_buffer_to_changes(&mut self, changes: &mut Vec<LineChange>) {
@@ -525,6 +546,7 @@ impl StreamProcessor {
         })
     }
 
+    #[allow(dead_code, reason = "library entry point")]
     /// Preview the script and report whether its output differs from the original file.
     pub fn preview_file_rewrite(&mut self, file_path: &Path) -> Result<(FileDiff, bool)> {
         let mut changes = Vec::new();
@@ -622,13 +644,18 @@ impl StreamProcessor {
                 &self.scratch,
                 Some(input_binding.parent),
             )
-            .map(BufWriter::new)
         };
-        let edits = spool()?;
-        if !self.no_default_output {
-            self.change_records = Some(spool()?);
-        }
-        self.pattern_edits = Some(edits);
+        // An unconditional quiet print emits exactly one output record per
+        // input record. There are no origin offsets to preserve for replay.
+        let one_to_one_print = self.no_default_output
+            && matches!(self.commands.as_slice(), [command @ Command::Print { .. }]
+                if matches!(command.address(), CommandAddress::Any));
+        let edits = (!one_to_one_print).then(spool).transpose()?;
+        self.change_records = (!self.no_default_output)
+            .then(spool)
+            .transpose()?
+            .map(ChangeRecords::new);
+        self.pattern_edits = edits.map(BufWriter::new);
         let result = self.process_stream(
             &mut reader,
             writer,
@@ -636,9 +663,15 @@ impl StreamProcessor {
             !self.no_default_output,
             Some(input_binding.file),
         );
-        let edits = self.pattern_edits.take();
-        let changes = self.change_records.take();
+        let mut edits = self.pattern_edits.take();
+        let mut changes = self.change_records.take();
         let mut diff = result?;
+        if let Some(edits) = &mut edits {
+            edits.flush()?;
+        }
+        if let Some(changes) = &mut changes {
+            changes.flush()?;
+        }
         let preserve_input = self
             .effects
             .preserves_input(self.no_default_output, &self.commands);
@@ -656,35 +689,30 @@ impl StreamProcessor {
             diff.changes.clear();
             return Ok((diff, false));
         }
-        reader.rewind()?;
-        output.rewind()?;
-        let mut edits = edits
-            .expect("the preview owns its pattern edit spool")
-            .into_inner()
-            .map_err(|error| error.into_error())?;
-        edits.rewind()?;
-        let edit_records =
-            serde_json::Deserializer::from_reader(BufReader::new(edits)).into_iter::<PatternEdit>();
-        // A byte-identical result can include arbitrarily many cancelling
-        // edits. Only load change records after the comparison finds a write.
-        if let Some(changes) = changes {
-            let mut change_file = changes.into_inner().map_err(|error| error.into_error())?;
-            change_file.rewind()?;
-            diff.changes = serde_json::Deserializer::from_reader(BufReader::new(change_file))
-                .into_iter::<LineChange>()
-                .collect::<serde_json::Result<_>>()?;
-        }
-        if self.raw_append_written {
-            // The rewrite report for raw appends contains changed rows only.
-            diff.changes
-                .retain(|change| change.change_type != ChangeType::Unchanged);
-        }
-        let has_cycle_changes = diff
-            .changes
-            .iter()
-            .any(|change| change.change_type != ChangeType::Unchanged);
-        if !has_cycle_changes {
+        // A byte-identical result may include arbitrarily many cancelling
+        // edits. Only hand off the spool once the byte comparison succeeds.
+        if let Some(mut changes) = changes.filter(ChangeRecords::has_changes) {
+            if self.report_prints.is_some() {
+                self.report_changes = Some(changes);
+            } else {
+                for change in changes.read()? {
+                    let change = change?;
+                    if !self.raw_append_written || change.change_type != ChangeType::Unchanged {
+                        diff.changes.push(change);
+                    }
+                }
+            }
+        } else {
             diff.changes.clear();
+            reader.rewind()?;
+            output.rewind()?;
+            if let Some(edits) = &mut edits {
+                edits.rewind()?;
+            }
+            let edit_records = edits.iter_mut().flat_map(|edits| {
+                serde_json::Deserializer::from_reader(BufReader::new(edits.get_mut()))
+                    .into_iter::<PatternEdit>()
+            });
             compare_rewrite_lines(
                 reader,
                 output,
@@ -695,6 +723,7 @@ impl StreamProcessor {
                     && self.raw_append_written,
             )?;
         }
+
         Ok((diff, !preserve_input && !self.preview_selection))
     }
 
@@ -797,7 +826,7 @@ impl StreamProcessor {
                 display_changes(changes);
             }
             for change in changes.drain(..) {
-                serde_json::to_writer(&mut *records, &change)?;
+                records.push(change)?;
             }
         }
         Ok(())
@@ -1121,15 +1150,15 @@ impl StreamProcessor {
                     Command::List { width, .. } => {
                         self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
-                        if listed.contains('\n') {
+                        if self.report_prints.is_none() && listed.contains('\n') {
                             self.listing_wraps.push(printed_lines.len());
                         }
-                        self.record_print(&mut printed_lines, &listed, true);
+                        self.record_print(&mut printed_lines, &listed, true)?;
                     }
                     Command::PrintLineNumber { .. } => {
                         self.effects.metadata = true;
                         let line_number = self.current_line.to_string();
-                        self.record_print(&mut printed_lines, &line_number, false);
+                        self.record_print(&mut printed_lines, &line_number, false)?;
                     }
                     Command::PrintFilename { .. } => {
                         self.effects.metadata = true;
@@ -1141,7 +1170,7 @@ impl StreamProcessor {
                         } else {
                             display_name.to_owned()
                         };
-                        self.record_print(&mut printed_lines, &name, false);
+                        self.record_print(&mut printed_lines, &name, false)?;
                     }
                     Command::Hold { .. } => {
                         self.hold_space.clone_from(&processed_line);
@@ -1197,7 +1226,10 @@ impl StreamProcessor {
                     .is_some_and(|prefixes| !prefixes.is_empty());
             if skip_line {
                 let input_start = line_num + 1 - current_original_line.split('\n').count();
+                // Default-output deletes already have cycle rows and never
+                // need the secondary line comparison to recover their origins.
                 if track_edits
+                    && !(collect_changes && change_replacement.is_none())
                     && !discarded_with_selection
                     && let (Some(edits), Some(start), Some(end)) =
                         (&mut self.pattern_edits, output_start, writer.next_line)
@@ -1351,6 +1383,10 @@ impl StreamProcessor {
             && unchanged_cycles
             && lines.peek().is_none();
 
+        if let Some(prints) = &mut self.report_prints {
+            prints.flush()?;
+        }
+
         Ok(FileDiff {
             file_path: source_name.to_string(),
             changes,
@@ -1482,11 +1518,15 @@ impl StreamProcessor {
                 .emit(record.text, record.terminated)
                 .context("Failed to write explicitly selected line")?;
         }
-        self.record_print(printed_lines, record.text, false);
-        Ok(())
+        self.record_print(printed_lines, record.text, false)
     }
 
-    fn record_print(&self, printed_lines: &mut Vec<String>, line: &str, is_listing: bool) {
+    fn record_print(
+        &mut self,
+        printed_lines: &mut Vec<String>,
+        line: &str,
+        is_listing: bool,
+    ) -> Result<()> {
         let display = display_text(line, self.sub_engine.byte_mode());
         if self.print_line_to_stdout {
             println!("{}", display);
@@ -1496,7 +1536,12 @@ impl StreamProcessor {
         } else {
             display
         };
-        printed_lines.push(display);
+        if let Some(prints) = &mut self.report_prints {
+            prints.push(&display)?;
+        } else {
+            printed_lines.push(display);
+        }
+        Ok(())
     }
 }
 

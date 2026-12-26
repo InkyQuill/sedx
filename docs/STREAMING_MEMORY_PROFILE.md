@@ -217,3 +217,97 @@ Keeping change reporting bounded is the first target for reducing peak RSS
 on densely edited files. Long records are a separate target. Review copies
 of the pattern space and line buffers before choosing an optimization for
 that workload.
+
+## Bounded report staging
+
+The follow-up compares Linux release builds from the same worktree base
+(`26b34a15879003759fc7a72d9a98cd782cf3c849`) and the report staging change.
+Runs used Linux 7.4.0-2-cachyos, Rust 1.100.1, GNU sed 4.10, and disk-backed
+Btrfs scratch. The [follow-up data](streaming-report-results.csv) includes
+RSS, elapsed and CPU time, throughput, block I/O, sampled peak scratch
+allocation and logical size, exit status, and file verification. Measured
+runs sent stdout to a sink. Exact report comparisons ran separately.
+
+Repeat the following with each release binary. The standard context is two
+lines. Repeat the 10 MB command with `--no-context` and `--context 7`.
+The small processor controls use `--processors memory auto --probe` at 10 MB.
+
+```sh
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --short --bytes 100000 500000 2000000 --workloads miss dense print \
+  --reports text json --modes preview --gnu --repeats 2
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 10000000 --workloads dense delete group --reports text json \
+  --modes preview apply backup --gnu
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 100000000 --workloads miss rare dense delete group print \
+  --reports text json --modes preview --gnu
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 1000000000 --workloads miss dense delete group \
+  --modes preview --max-as-mib 1024 --gnu
+```
+
+With `--short`, a marked record is `a` plus LF. The dense script `s/a/b/g`
+uses `s` for substitution, slashes for the pattern and replacement fields,
+and `g` to replace every match. Each `a` becomes `b`, with the same LF.
+The print case uses `-n p`. The flag disables automatic printing and
+`p` explicitly emits each line once, so the file bytes and the printed
+records both correspond to the original input. The no-match case uses
+the dense script with `-\n` records. GNU sed and SedX matched those
+expectations.
+
+Median peak RSS in KiB over two repeats on short records is shown as
+base → updated. The no-match controls stayed between 13,812 and 14,380 KiB
+across the two report formats and all three sizes.
+
+| Workload and format | 50,000 records | 250,000 records | 1,000,000 records |
+| --- | ---: | ---: | ---: |
+| Dense, text | 15,476 → 13,888 | 53,974 → 13,912 | 200,976 → 13,916 |
+| Dense, JSON | 14,124 → 13,888 | 36,686 → 13,912 | 130,396 → 13,916 |
+| Quiet print, text | 14,124 → 13,754 | 18,656 → 13,800 | 59,202 → 13,916 |
+| Quiet print, JSON | 14,124 → 13,888 | 18,462 → 13,912 | 59,242 → 13,784 |
+
+For 1 GB text previews under the same 1 GiB virtual address limit,
+the base completed the miss control at 14,204 KiB RSS and exhausted the
+limit on the dense, delete, and group runs. The updated binary completed
+all four at 14,224, 14,088, 14,228, and 14,228 KiB respectively, with
+identical input bytes after preview. Its elapsed times were 8.127, 14.442,
+9.127, and 19.071 seconds. The dense preview sampled about 3.03 GB of
+simultaneously live logical scratch data, including the rewritten bytes
+and the report. The sampling interval can miss allocations. The updated
+processor still needs disk space proportional to the complete report.
+
+### Serialized bytes
+
+A separate Linux write trace counted successful `write` and `writev` bytes
+per scratch inode. Counts cover 250,000 copies of `a\n` in JSON preview.
+The delete script `/a/d` addresses each record containing `a` and deletes
+it. The grouped script `{s/a/b/;s/b/c/;}` applies two substitutions in
+order, producing `c\n` per input record. Here each record has one match,
+so the substitutions need no global flag. The final report byte counts
+include the run's absolute input path. `--capture-report` measures the
+final report separately from the sampled scratch totals.
+
+| Workload | Change bytes, base → updated | Pattern edit bytes, base → updated | Print bytes, base → updated | Final report bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Dense substitution | 19,638,895 → 6,638,895 | 0 → 0 | 0 → 0 | 19,889,130 |
+| Delete every record | 19,638,895 → 6,638,895 | 25,777,785 → 0 | 0 → 0 | 19,889,128 |
+| Grouped substitution | 19,638,895 → 6,638,895 | 0 → 0 | 0 → 0 | 19,889,140 |
+| Quiet print | 0 → 0 | 37,833,350 → 0 | 0 → 999,999 | 1,000,220 |
+
+To reproduce the per-stream counts with a syscall tracer, keep `TMPDIR`
+and the input parent as two directories on the same filesystem and trace
+successful writes to their scratch inodes. The first payload identifies
+the stream. Change records start with the `line_number` field on the base
+and with a JSON array on the updated build. Pattern edits start with the
+`input` field. The JSON batch starts with the `expression` field and the
+print fragment starts with a JSON string. Count rewritten file bytes
+separately. The cycle spool now holds positional records, and the batch
+formatter reads them directly. Ordinary deletes already have source
+coordinates in those records. An unconditional quiet print emits exactly
+one physical record per input record and needs no separate origin index.
+
+The follow-up does not repeat the historical 10 GB and 100 GB runs or
+every report and operation combination at 1 GB. Those runs require a
+larger disk and time budget. The matrix at 10 MB covers preview, apply,
+and backup, both report formats, and all three context settings.

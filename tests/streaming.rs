@@ -677,3 +677,110 @@ fn streaming_transliteration_updates_the_group_pattern_space() {
 
     assert_eq!(output, b"bc\nab\nc");
 }
+
+#[test]
+fn streaming_report_keeps_print_and_context_order() {
+    let home = TempDir::new().unwrap();
+    let input = "keep\nfoo\nkeep\nfoo\nkeep\n".repeat(513);
+    let path = write_file(home.path(), "report-input", &input);
+    let script = "p; s/foo/bar/";
+    let run = |json: bool| {
+        let mut command = sedx_isolated(home.path());
+        command.args(["-B", "--streaming", "--dry-run", "--context", "1"]);
+        if json {
+            command.arg("--json");
+        }
+        command.arg(script).arg(&path).assert().success()
+    };
+
+    let result = run(true);
+    let report: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let report = &report["files"][0];
+    assert_eq!(
+        report["printed_lines"],
+        serde_json::json!(input.lines().collect::<Vec<_>>())
+    );
+    let changes = report["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), input.lines().count());
+    for (index, (change, line)) in changes.iter().zip(input.lines()).enumerate() {
+        let (kind, content, before) = if line == "foo" {
+            ("modified", "bar", Some("foo"))
+        } else {
+            ("unchanged", "keep", None)
+        };
+        assert_eq!(
+            *change,
+            serde_json::json!({
+                "line_number": index + 1,
+                "change_type": kind,
+                "content": content,
+                "old_content": before,
+            })
+        );
+    }
+    assert_eq!(report["summary"]["total"], 1026);
+
+    let result = run(false);
+    let text = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    assert!(text.contains(&format!(
+        "{input}{}\nL1: = keep\nL2: ~ bar\n",
+        path.display()
+    )));
+    assert!(text.ends_with("\nTotal: 1026 changes (1026 modified, 0 added, 0 deleted)\n"));
+    assert_eq!(std::fs::read(path).unwrap(), input.as_bytes());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn print_spool_failure_preserves_pending_rewrite() {
+    use std::{io, os::unix::process::CommandExt, process::Command};
+
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = "foo\n".repeat(64);
+    let path = write_file(dir, "input", &input);
+    // The rewrite and its change spool fit. The explicit prints do not.
+    let script = format!("{}s/foo/bar/", "p;".repeat(40));
+
+    for json in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sedx"));
+        command
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
+            .env("SEDX_HOME", dir)
+            .env("TMPDIR", dir)
+            .args(["-B", "--streaming", "--no-backup", "--force"]);
+        if json {
+            command.arg("--json");
+        }
+        command.arg(&script).arg(&path);
+        // SAFETY: Only async-signal-safe operations run before exec.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 4096,
+                    rlim_max: 4096,
+                };
+                if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                    || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("File too large"));
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+                serde_json::json!({"expression": script, "files": []})
+            );
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), input.as_bytes());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+}

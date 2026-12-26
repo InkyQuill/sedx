@@ -24,7 +24,7 @@ use batch_resources::{ScratchBudget, ScratchSpool};
 use cli::{Args, BackupAction, FileJsonScriptReadError, RegexFlavor, parse_args};
 use command::Command;
 use config::{config_file_path, load_config};
-use diff_formatter::{DiffFormatter, JsonChanges};
+use diff_formatter::{DiffFormatter, StreamingReport};
 use file_processor::FileDiff;
 use file_processor::common::PreviousRegex;
 use file_processor::in_memory::WriteOutputs;
@@ -406,18 +406,20 @@ fn execute_command(
     };
     let mut append_report = |index: usize, preview: Result<FilePreview>| -> Result<Option<u8>> {
         let file_path = &file_paths[index];
-        let (diff, changed, mut json_changes, prepared) = preview?;
+        let (diff, changed, mut streaming_report, prepared) = preview?;
         if let Some(prepared) = prepared {
             prepared_rewrites.insert(file_path, prepared);
         }
         if changed {
             files_to_apply.push(file_path.clone());
         }
-        if json {
-            if report_count > 0 {
-                report.write_all(b",")?;
-            }
-            DiffFormatter::write_json_file(&mut report, &diff, json_changes.as_mut())?;
+        if json && report_count > 0 {
+            report.write_all(b",")?;
+        }
+        if let Some(streaming) = &mut streaming_report {
+            streaming.write_file(&mut report, &diff, preview_header && report_changes)?;
+        } else if json {
+            DiffFormatter::write_json_file(&mut report, &diff, None)?;
         } else {
             if preview_header && report_changes && !diff.changes.is_empty() {
                 for line in &diff.printed_lines {
@@ -700,7 +702,12 @@ fn execute_command(
     Ok(status)
 }
 
-type FilePreview = (FileDiff, bool, Option<JsonChanges>, Option<PreparedRewrite>);
+type FilePreview = (
+    FileDiff,
+    bool,
+    Option<StreamingReport>,
+    Option<PreparedRewrite>,
+);
 
 struct InputDetails<'a> {
     binding: Option<path_policy::OperandBinding>,
@@ -748,44 +755,8 @@ impl Preparation<'_> {
             binding,
             display_name,
         } = self.inputs[file_path];
-        if !report_changes {
-            (|| {
-                let mut writer = io::sink();
-                let diff = if use_streaming {
-                    file_processor::StreamProcessor::with_regex_flavor(
-                        commands.to_vec(),
-                        regex_flavor,
-                    )
-                    .with_scratch_budget(scratch.clone())
-                    .with_previous_regex(previous_regex.clone())
-                    .with_input_display_name(display_name)
-                    .with_no_default_output(quiet)
-                    .with_print_line_to_stdout(false)
-                    .with_escape_preview_prints(preview_header)
-                    .without_changes()
-                    .process_reader_to_writer(
-                        BufReader::new(path_policy::open_bound_input(file_path, binding)?),
-                        &mut writer,
-                        &file_path.to_string_lossy(),
-                    )?
-                } else {
-                    let mut fp = file_processor::FileProcessor::with_regex_flavor(
-                        commands.to_vec(),
-                        regex_flavor,
-                    );
-                    fp.set_input_display_name(display_name);
-                    fp.set_input_binding(binding);
-                    fp.set_previous_regex(previous_regex.clone());
-                    fp.set_write_outputs(write_outputs.clone());
-                    fp.set_no_default_output(quiet);
-                    fp.set_dry_run(dry_run);
-                    fp.set_escape_preview_prints(preview_header);
-                    fp.preview_file_rewrite(file_path, Some(&mut writer), false)?
-                        .0
-                };
-                Ok((diff, false, None, None))
-            })()
-        } else if use_streaming {
+        if use_streaming {
+            let mut report = StreamingReport::new(scratch, json);
             let mut sp =
                 file_processor::StreamProcessor::with_regex_flavor(commands.to_vec(), regex_flavor)
                     .with_scratch_budget(scratch.clone())
@@ -794,57 +765,36 @@ impl Preparation<'_> {
                     .with_print_line_to_stdout(false)
                     .with_escape_preview_prints(preview_header)
                     .with_no_default_output(quiet)
-                    .with_write_outputs(write_outputs.clone())
                     .with_input_display_name(display_name)
                     .with_input_binding(binding)
                     .with_dry_run(dry_run);
-            if can_rewrite {
-                (|| {
-                    let prepare = !dry_run;
-                    if !(prepare || quiet && json) {
-                        let (diff, changed) = sp.preview_file_rewrite(file_path)?;
-                        return Ok((diff, changed, None, None));
-                    }
-                    let mut json_changes = (quiet && json)
-                        .then(|| JsonChanges::with_budget(scratch))
-                        .transpose()?;
-                    let mut text_changes = Vec::new();
-                    let record = |change| {
-                        if let Some(changes) = &mut json_changes {
-                            changes.push(&change)?;
-                        } else {
-                            text_changes.push(change);
-                        }
-                        Ok(())
-                    };
-                    let (mut diff, changed, rewrite) = if prepare {
-                        let (diff, prepared) = sp.prepare_file_rewrite(file_path, record)?;
-                        let changed = prepared.is_some();
-                        (diff, changed, prepared)
-                    } else {
-                        let (diff, changed) = sp.visit_file_rewrite(file_path, record)?;
-                        (diff, changed, None)
-                    };
-                    if let Some(changes) = &mut json_changes {
-                        changes.finish()?;
-                    }
-                    diff.changes.extend(text_changes);
-                    Ok((diff, changed, json_changes, rewrite))
-                })()
-            } else if json {
-                let mut sp = sp.with_read_only_selection_preview();
-                (|| {
-                    let mut changes = JsonChanges::with_budget(scratch)?;
-                    let (diff, _) =
-                        sp.visit_file_rewrite(file_path, |change| Ok(changes.push(&change)?))?;
-                    changes.finish()?;
-                    Ok((diff, false, Some(changes), None))
-                })()
+            sp.start_report(&report);
+
+            let (diff, changed, prepared) = if !report_changes {
+                sp = sp.without_changes();
+                let diff = sp.process_reader_to_writer(
+                    BufReader::new(path_policy::open_bound_input(file_path, binding)?),
+                    io::sink(),
+                    &file_path.to_string_lossy(),
+                )?;
+                (diff, false, None)
             } else {
-                sp.with_read_only_selection_preview()
-                    .preview_file_rewrite(file_path)
-                    .map(|(diff, _)| (diff, false, None, None))
-            }
+                sp = sp.with_write_outputs(write_outputs.clone());
+                if !can_rewrite {
+                    sp = sp.with_read_only_selection_preview();
+                }
+                if can_rewrite && !dry_run {
+                    let (diff, prepared) =
+                        sp.prepare_file_rewrite(file_path, |change| report.push(change))?;
+                    (diff, prepared.is_some(), prepared)
+                } else {
+                    let (diff, changed) =
+                        sp.visit_file_rewrite(file_path, |change| report.push(change))?;
+                    (diff, changed, None)
+                }
+            };
+            sp.finish_report(&mut report);
+            Ok((diff, changed, Some(report), prepared))
         } else {
             let mut fp =
                 file_processor::FileProcessor::with_regex_flavor(commands.to_vec(), regex_flavor);
@@ -855,6 +805,10 @@ impl Preparation<'_> {
             fp.set_no_default_output(quiet);
             fp.set_dry_run(dry_run);
             fp.set_escape_preview_prints(preview_header);
+            if !report_changes {
+                let (diff, _) = fp.preview_file_rewrite(file_path, Some(&mut io::sink()), false)?;
+                return Ok((diff, false, None, None));
+            }
             fp.preview_file_rewrite(file_path, None, preview_selection)
                 .and_then(|(diff, rewrite)| {
                     let rewrite = rewrite.filter(|_| can_rewrite);
