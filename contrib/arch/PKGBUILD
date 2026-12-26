@@ -1,6 +1,6 @@
 # Maintainer: InkyQuill <inkyquill@users.noreply.github.com>
 pkgname=sedx
-pkgver=0.2.6_alpha
+pkgver=1.2.0
 pkgrel=1
 pkgdesc="A safe, modern replacement for GNU sed with automatic backups, preview mode, and rollback"
 arch=('x86_64' 'aarch64')
@@ -8,10 +8,9 @@ url="https://github.com/InkyQuill/sedx"
 license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo')
-provides=('sedx')
-conflicts=('sedx' 'sedx-git')
-source=("$pkgname-$pkgver::git+https://github.com/InkyQuill/sedx.git#tag=v$pkgver")
-sha256sums=('SKIP')
+conflicts=('sedx-git')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('abf53630c9d0a96e6b3da536b991b419f3f277a1b44b1ba17838497e4c0418e7')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -38,9 +37,9 @@ package() {
   install -Dm644 "man/sedx.1" "$pkgdir/usr/share/man/man1/sedx.1"
 
   # Install shell completions
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/bash-completion/completions/sedx" < <(./target/release/sedx --completions bash)
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/zsh/site-functions/_sedx" < <(./target/release/sedx --completions zsh)
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/fish/vendor_completions.d/sedx.fish" < <(./target/release/sedx --completions fish)
+  install -Dm644 "completions/sedx.bash" "$pkgdir/usr/share/bash-completion/completions/sedx"
+  install -Dm644 "completions/sedx.zsh" "$pkgdir/usr/share/zsh/site-functions/_sedx"
+  install -Dm644 "completions/sedx.fish" "$pkgdir/usr/share/fish/vendor_completions.d/sedx.fish"
 
   # Install license
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

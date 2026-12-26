@@ -1,6 +1,6 @@
 name: sedx
 base: core24
-version: "0.2.6-alpha"
+version: "1.2.0"
 summary: Safe, modern replacement for GNU sed
 description: |
   SedX is a safe, modern replacement for GNU sed written in Rust. It provides
@@ -21,18 +21,19 @@ confinement: strict
 parts:
   sedx:
     plugin: rust
-    source: .
-    build-packages:
-      - cargo
-      - rustc
+    rust-channel: "1.88.0"
+    source: https://github.com/InkyQuill/sedx/archive/refs/tags/v1.2.0.tar.gz
+    source-type: tar
+    source-checksum: sha256/abf53630c9d0a96e6b3da536b991b419f3f277a1b44b1ba17838497e4c0418e7
     override-build: |
-      cargo build --release
-      cargo install --path . --root $CRAFT_PART_INSTALL
-      mkdir -p $CRAFT_PART_INSTALL/usr/bin
-      mv $CRAFT_PART_INSTALL/bin/sedx $CRAFT_PART_INSTALL/usr/bin/sedx
-      # Install man page
-      mkdir -p $CRAFT_PART_INSTALL/usr/share/man/man1
-      cp man/sedx.1 $CRAFT_PART_INSTALL/usr/share/man/man1/
+      cargo build --release --locked
+      install -Dm755 target/release/sedx "$CRAFT_PART_INSTALL/usr/bin/sedx"
+      install -Dm644 man/sedx.1 "$CRAFT_PART_INSTALL/usr/share/man/man1/sedx.1"
+      install -Dm644 completions/sedx.bash "$CRAFT_PART_INSTALL/usr/share/bash-completion/completions/sedx.bash"
+      install -Dm644 completions/sedx.zsh "$CRAFT_PART_INSTALL/usr/share/zsh/site-functions/_sedx"
+      install -Dm644 completions/sedx.fish "$CRAFT_PART_INSTALL/usr/share/fish/vendor_completions.d/sedx.fish"
+      install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/doc/sedx/LICENSE"
+      install -Dm644 README.md "$CRAFT_PART_INSTALL/usr/share/doc/sedx/README.md"
 
 apps:
   sedx:
