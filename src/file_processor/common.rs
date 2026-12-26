@@ -1053,17 +1053,20 @@ impl SubstitutionEngine {
         flags: &SubstitutionFlags,
     ) -> Result<String> {
         if self.byte_mode() {
-            let (result, _) = self.apply_with_origins(
-                &sed_regex::store(line.as_bytes()),
+            let stored = sed_regex::store(line.as_bytes());
+            let result = self.apply_with_origins(
+                &stored,
                 pattern,
                 replacement,
                 flags,
                 &mut Origins::default(),
             )?;
-            return Ok(String::from_utf8(sed_regex::bytes(&result))?);
+            return Ok(String::from_utf8(sed_regex::bytes(
+                result.as_deref().unwrap_or(&stored),
+            ))?);
         }
         self.apply_with_origins(line, pattern, replacement, flags, &mut Origins::default())
-            .map(|(text, _)| text)
+            .map(|text| text.unwrap_or_else(|| line.to_owned()))
     }
 
     pub(super) fn apply_with_origins(
@@ -1073,7 +1076,7 @@ impl SubstitutionEngine {
         replacement: &str,
         flags: &SubstitutionFlags,
         origins: &mut Origins,
-    ) -> Result<(String, bool)> {
+    ) -> Result<Option<String>> {
         if self.byte_mode() {
             return self.sed.substitute(
                 line,
@@ -1099,7 +1102,7 @@ impl SubstitutionEngine {
             .skip(nth_occurrence.unwrap_or(1).saturating_sub(1))
             .peekable();
         if captures.peek().is_none() {
-            return Ok((line.to_owned(), false));
+            return Ok(None);
         }
 
         let mut result = String::with_capacity(line.len());
@@ -1122,7 +1125,7 @@ impl SubstitutionEngine {
         }
         result.push_str(&line[last_end..]);
         origins.substitute(&edits);
-        Ok((result, true))
+        Ok(Some(result))
     }
 
     pub(super) fn transliterate(
