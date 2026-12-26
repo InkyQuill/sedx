@@ -2932,6 +2932,69 @@ fn open_range_resets_between_file_operands() {
 }
 
 #[test]
+fn shared_script_keeps_hold_space_and_branches_local_to_each_file() {
+    // GNU sed 4.10, LC_ALL=C, sed -i -e SCRIPT first empty last.
+    // Save "seed" only on line 1. On line 2, read the hold space and
+    // replace an empty value with EMPTY or a saved seed with HELD.
+    let scripts = [
+        ("1{/^seed$/h;};2{g;s/^$/EMPTY/;s/seed/HELD/;}", true),
+        (
+            "1{/^seed$/h;};2{g;s/^$/EMPTY/;t done;s/.*/HELD/;:done;}",
+            false,
+        ),
+    ];
+    let fixtures: [(&str, &[u8], &[u8]); 3] = [
+        ("first", b"seed\nitem\n", b"seed\nHELD\n"),
+        ("empty", b"", b""),
+        ("last", b"other\nitem\nend", b"other\nEMPTY\nend"),
+    ];
+    for (script, supports_streaming) in scripts {
+        for mode in [None, Some("--streaming"), Some("--no-streaming")] {
+            for jobs in [&[][..], &["--jobs", "1"][..], &["--jobs", "4"][..]] {
+                let dir = tempdir().unwrap();
+                for (file, input, _) in fixtures {
+                    fs::write(dir.path().join(file), input).unwrap();
+                }
+                let args: Vec<_> = ["-B", "--force", "--no-backup", "--json"]
+                    .into_iter()
+                    .chain(mode)
+                    .chain(jobs.iter().copied())
+                    .chain(["-e", script, "first", "empty", "last"])
+                    .collect();
+                let preview =
+                    contract_command(dir.path(), &[args.as_slice(), &["--dry-run"]].concat());
+                for (file, input, _) in fixtures {
+                    assert_eq!(fs::read(dir.path().join(file)).unwrap(), input);
+                }
+                let applied = contract_command(dir.path(), &args);
+                assert_eq!(preview.stdout, applied.stdout, "{args:?}");
+                let report: Value = serde_json::from_slice(&applied.stdout).unwrap();
+                let reports = report["files"].as_array().unwrap();
+                assert_eq!(reports.len(), fixtures.len(), "{args:?}");
+                for (report, (file, _, expected)) in reports.iter().zip(fixtures) {
+                    assert!(
+                        Path::new(report["path"].as_str().unwrap()).ends_with(file),
+                        "{args:?}"
+                    );
+                    if !supports_streaming || mode.is_some() {
+                        assert_eq!(
+                            report["is_streaming"],
+                            supports_streaming && mode == Some("--streaming"),
+                            "{args:?}"
+                        );
+                    }
+                    assert_eq!(
+                        fs::read(dir.path().join(file)).unwrap(),
+                        expected,
+                        "{args:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn addressed_side_reads_keep_raw_bytes_and_defer_read_line() {
     let dir = tempdir().unwrap();
     let dir = dir.path();

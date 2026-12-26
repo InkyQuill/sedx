@@ -1,5 +1,5 @@
 use super::common::{
-    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+    PreparedScript, PreviousRegex, display_changes, display_text, list_pattern, sed_regex,
 };
 use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFile, ScratchSpool};
 use crate::cli::RegexFlavor;
@@ -20,6 +20,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// A preview's source snapshot and the exact bytes selected for the rewrite.
 pub struct PreparedRewrite {
@@ -351,7 +352,7 @@ fn record_selected_pattern(
 pub struct StreamProcessor {
     input_display_name: Option<String>,
     input_binding: Option<path_policy::OperandBinding>,
-    commands: Vec<Command>,
+    script: PreparedScript,
     hold_space: String,
     hold_terminated: bool,
     hold_origins: Origins,
@@ -385,11 +386,17 @@ pub struct StreamProcessor {
 }
 
 impl StreamProcessor {
+    #[allow(dead_code, reason = "public library constructor")]
     pub fn new(commands: Vec<Command>) -> Self {
+        Self::with_regex_flavor(commands, RegexFlavor::PCRE)
+    }
+
+    pub(crate) fn with_script(script: PreparedScript) -> Self {
+        let sub_engine = SubstitutionEngine::new(script.flavor);
         Self {
             input_display_name: None,
             input_binding: None,
-            commands,
+            script,
             hold_space: String::new(),
             hold_terminated: true,
             hold_origins: Origins::default(),
@@ -400,7 +407,7 @@ impl StreamProcessor {
             context_lines_to_read: 0,
             dry_run: false,
             write_outputs: None,
-            sub_engine: SubstitutionEngine::new(RegexFlavor::PCRE),
+            sub_engine,
             no_default_output: false,
             print_line_to_stdout: true,
             escape_preview_prints: false,
@@ -418,11 +425,8 @@ impl StreamProcessor {
         }
     }
 
-    pub fn with_regex_flavor(mut commands: Vec<Command>, regex_flavor: RegexFlavor) -> Self {
-        store_literals(&mut commands, regex_flavor);
-        let mut processor = Self::new(commands);
-        processor.sub_engine = SubstitutionEngine::new(regex_flavor);
-        processor
+    pub fn with_regex_flavor(commands: Vec<Command>, regex_flavor: RegexFlavor) -> Self {
+        Self::with_script(PreparedScript::new(commands, regex_flavor))
     }
 
     /// Share regex history with the other inputs in this script execution.
@@ -652,7 +656,7 @@ impl StreamProcessor {
         // An unconditional quiet print emits exactly one output record per
         // input record. There are no origin offsets to preserve for replay.
         let one_to_one_print = self.no_default_output
-            && matches!(self.commands.as_slice(), [command @ Command::Print { .. }]
+            && matches!(self.script.commands(), [command @ Command::Print { .. }]
                 if matches!(command.address(), CommandAddress::Any));
         let edits = (!one_to_one_print).then(spool).transpose()?;
         self.change_records = (!self.no_default_output)
@@ -678,10 +682,10 @@ impl StreamProcessor {
         }
         let preserve_input = self
             .effects
-            .preserves_input(self.no_default_output, &self.commands);
+            .preserves_input(self.no_default_output, self.script.commands());
         if preserve_input && !self.effects.reports_selection(self.preview_selection)
             || self.preserve_filename_only_input
-                && !contains_input_read(&self.commands)
+                && !contains_input_read(self.script.commands())
                 && rewritten.stream_position()? == 0
         {
             diff.changes.clear();
@@ -777,7 +781,7 @@ impl StreamProcessor {
 
         if self
             .effects
-            .preserves_input(self.no_default_output, &self.commands)
+            .preserves_input(self.no_default_output, self.script.commands())
         {
             diff.changes.clear();
             return Ok((diff, false));
@@ -852,8 +856,8 @@ impl StreamProcessor {
         input_identity: Option<path_policy::FileIdentity>,
     ) -> Result<FileDiff> {
         let mut write_outputs = self.write_outputs.clone().unwrap_or_default();
-        write_outputs.bind_script_if_needed(&self.commands)?;
-        self.sub_engine.validate_patterns(&self.commands)?;
+        write_outputs.bind_script_if_needed(self.script.commands())?;
+        self.sub_engine.validate_patterns(self.script.commands())?;
         self.effects = FileEffects::default();
         self.raw_append_written = false;
         self.context_lines_to_read = 0;
@@ -874,7 +878,7 @@ impl StreamProcessor {
         let mut changes: Vec<LineChange> = Vec::new();
         let mut printed_lines = Vec::new();
         self.listing_wraps.clear();
-        let commands = self.commands.clone(); // Clone once per stream
+        let commands = Arc::clone(&self.script.commands);
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
         let mut range_states = vec![RangeState::default(); entries.len()];
@@ -1394,7 +1398,7 @@ impl StreamProcessor {
                 if collect_changes
                     && !self
                         .effects
-                        .preserves_input(self.no_default_output, &self.commands)
+                        .preserves_input(self.no_default_output, self.script.commands())
                 {
                     self.flush_buffer_to_changes(&mut changes);
                     while let Some(remaining) = read_source_line(&mut reader, byte_mode) {
@@ -1440,7 +1444,7 @@ impl StreamProcessor {
         self.preserve_filename_only_input = !self.stdin_output
             && self.no_default_output
             && reported_filename
-            && !super::common::contains_quit(&self.commands)
+            && !super::common::contains_quit(self.script.commands())
             && unchanged_cycles
             && reader.fill_buf()?.is_empty();
 
