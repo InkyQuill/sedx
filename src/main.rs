@@ -215,16 +215,29 @@ fn execute_stdin(
         if external_writes {
             outputs.defer(ScratchBudget::default());
         }
-        let status = file_processor::StreamProcessor::with_regex_flavor(commands, regex_flavor)
+        let processor = file_processor::StreamProcessor::with_regex_flavor(commands, regex_flavor)
             .with_no_default_output(quiet)
             .with_dry_run(dry_run)
-            .with_write_outputs(outputs.clone())
-            .process_stdin(io::stdin().lock(), io::stdout().lock())?;
-        outputs.finish()?;
-        if outputs.has_staged_outputs() {
-            outputs.publish()?;
+            .with_write_outputs(outputs.clone());
+        let stdin = io::stdin().lock();
+        let stdout = io::stdout().lock();
+        if external_writes {
+            let mut stdout = StdinOutput {
+                writer: stdout,
+                error: None,
+            };
+            let status = processor.process_stdin(stdin, &mut stdout)?;
+            outputs.finish()?;
+            if outputs.has_staged_outputs() {
+                outputs.publish()?;
+            }
+            if let Some(error) = stdout.error {
+                return Err(error).context("Failed to write stdout");
+            }
+            status
+        } else {
+            processor.process_stdin(stdin, stdout)?
         }
-        status
     } else {
         let mut processor =
             file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
@@ -237,6 +250,29 @@ fn execute_stdin(
         status
     };
     Ok(ExitCode::from(status.unwrap_or_default()))
+}
+
+// Keep processing auxiliary writes after a stdout error. A failed input read
+// still prevents publication, and a successful run reports the stdout error.
+struct StdinOutput<W> {
+    writer: W,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> Write for StdinOutput<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.error.is_none() {
+            self.error = self.writer.write_all(buf).err();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.error.is_none() {
+            self.error = self.writer.flush().err();
+        }
+        Ok(())
+    }
 }
 
 fn stdin_output_aliases_stdout(

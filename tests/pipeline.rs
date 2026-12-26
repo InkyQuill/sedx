@@ -357,6 +357,74 @@ fn streaming_stdin_io_failure_preserves_outputs_in_bre() {
     assert_eq!(std::fs::read(output).unwrap(), b"old\n");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn streaming_stdin_stdout_failure_publishes_auxiliary_outputs_on_eof_or_quit() {
+    use std::fs::{File, read};
+    use std::process::Command;
+
+    type Case<'a> = (&'a [&'a str], &'a [u8], &'a [u8], i32);
+    let cases: &[Case<'_>] = &[
+        (&["-B", "s/a/X/w out"], b"X\nX\n", b"", 1),
+        (&["-B", "s/z/X/w out"], b"", b"", 1),
+        (
+            &[
+                "-B",
+                "-n",
+                "-e",
+                "s/a/X/w out",
+                "-e",
+                "s/X/Y/pw other",
+                "-e",
+                "1q7",
+            ],
+            b"X\n",
+            b"Y\n",
+            1,
+        ),
+        (&["-B", "-n", "s/a/X/w out"], b"X\nX\n", b"", 0),
+    ];
+    for existing in [false, true] {
+        for &(args, expected, other, code) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("out");
+            if existing {
+                std::fs::write(&out, b"old\n").unwrap();
+            }
+            let source = dir.path().join("input");
+            std::fs::write(&source, b"a\na\n").unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_sedx"))
+                .args(args)
+                .current_dir(dir.path())
+                .env("SEDX_HOME", dir.path())
+                .env("LC_ALL", "C")
+                .stdin(File::open(source).unwrap())
+                .stdout(File::options().write(true).open("/dev/full").unwrap())
+                .output()
+                .unwrap();
+
+            assert_eq!(result.status.code(), Some(code), "{args:?}: {result:?}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            if code == 0 {
+                assert!(stderr.is_empty(), "{args:?}: {stderr}");
+            } else {
+                assert!(
+                    stderr.contains("Failed to write stdout"),
+                    "{args:?}: {stderr}"
+                );
+                assert!(
+                    stderr.contains("No space left on device"),
+                    "{args:?}: {stderr}"
+                );
+            }
+            assert_eq!(read(out).unwrap(), expected, "{args:?}");
+            if !other.is_empty() {
+                assert_eq!(read(dir.path().join("other")).unwrap(), other, "{args:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn streaming_stdin_commits_empty_outputs_on_success() {
     let home = tempfile::tempdir().unwrap();

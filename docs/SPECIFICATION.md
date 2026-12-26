@@ -43,7 +43,7 @@ Compatible stdin scripts stream by default. SedX writes completed output lines w
 
 Redirecting stdout to a file that the script also writes selects the in-memory processor, including when the two paths are hard links to the same file.
 
-For streaming stdin, substitution writes to auxiliary files are held in temporary storage until processing reaches EOF or a quit command. If processing fails before then, the destination files keep their original contents. Stdout can already contain completed lines.
+For streaming stdin, substitution writes to auxiliary files are held in temporary storage until processing reaches EOF or a quit command. If reading stdin fails before then, the destination files keep their original contents. Stdout can already contain completed lines. If writing stdout fails, SedX continues processing the auxiliary writes until EOF or quit and returns an error after publishing them.
 
 `--no-streaming` or a script that requires an unsupported streaming operation, such as branching or reading an auxiliary file, selects the in-memory processor before reading stdin. It waits for EOF and retains the input and result in memory. `--streaming` requests streaming where supported.
 
