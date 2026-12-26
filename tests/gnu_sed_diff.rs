@@ -5694,6 +5694,137 @@ fn quit_defers_reading_positional_inputs_until_reached() {
     assert_eq!(fs::read(unreadable).unwrap(), b"keep\n");
 }
 
+#[cfg(unix)]
+fn run_with_closing_stdout(
+    mut command: std::process::Command,
+    dir: &Path,
+    input: &[u8],
+    prefix_len: usize,
+) -> Output {
+    use std::io::{Read, Seek, Write, pipe};
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut stdin = tempfile::tempfile_in(dir).unwrap();
+    stdin.write_all(input).unwrap();
+    stdin.rewind().unwrap();
+    let (mut reader, writer) = pipe().unwrap();
+    let consumer = if prefix_len == 0 {
+        drop(reader);
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let mut prefix = vec![0; prefix_len];
+            reader.read_exact(&mut prefix)?;
+            Ok::<_, std::io::Error>(prefix)
+        }))
+    };
+    let child = command
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("SEDX_HOME", dir.join("state"))
+        .env_remove("POSIXLY_CORRECT")
+        .stdin(stdin)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn();
+    drop(command);
+    let mut child = child.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => break false,
+        }
+    };
+    if !finished {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output();
+    let consumed = consumer.map(|reader| reader.join().unwrap());
+    let mut output = output.unwrap();
+    assert!(finished, "producer did not finish in time: {output:?}");
+    if let Some(prefix) = consumed {
+        output.stdout = prefix.unwrap();
+    }
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_filter_exits_by_sigpipe_when_the_reader_closes() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let lines = b"a\n".repeat(500_000);
+    let mut unterminated = lines.clone();
+    unterminated.push(b'a');
+    type PipeCase<'a> = (&'static [&'static str], &'a [u8], &'static [u8]);
+    let cases: &[PipeCase<'_>] = &[
+        (&["p"], &lines, b"a\n"),
+        (&["-n", "p"], &lines, b"a\n"),
+        (&[""], &unterminated, b"a\n"),
+        (&[""], b"a", b""),
+    ];
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        for &(args, input, prefix) in cases {
+            let check = |command| {
+                let output = run_with_closing_stdout(command, dir.path(), input, prefix.len());
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGPIPE),
+                    "{dialect:?} {args:?}: {output:?}"
+                );
+                assert_eq!(output.stdout, prefix);
+                assert!(output.stderr.is_empty(), "{output:?}");
+            };
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let mut gnu =
+                    Command::new(std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into()));
+                gnu.args(dialect.gnu_flag()).args(args);
+                check(gnu);
+            }
+            let mut sedx = Command::new(env!("CARGO_BIN_EXE_sedx"));
+            sedx.arg(dialect.sedx_flag()).args(args);
+            check(sedx);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_file_report_pipe_keeps_write_failure_and_backup_contract() {
+    use std::process::Command;
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for json in [false, true] {
+            for preview in [false, true] {
+                let dir = tempdir().unwrap();
+                let input = dir.path().join("input");
+                fs::write(&input, b"a\nb\n").unwrap();
+                let mut sedx = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                sedx.args([mode, "-B", "s/a/A/", "input"])
+                    .args(json.then_some("--json"))
+                    .args(preview.then_some("--dry-run"));
+                let output = run_with_closing_stdout(sedx, dir.path(), b"", 0);
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("Broken pipe"),
+                    "{output:?}"
+                );
+                assert_eq!(
+                    fs::read(&input).unwrap(),
+                    if preview { b"a\nb\n" } else { b"A\nb\n" }
+                );
+                let backups = dir.path().join("state/.sedx/backups");
+                assert_eq!(backups.exists(), !preview);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn quit_reports_a_stdout_write_failure() {

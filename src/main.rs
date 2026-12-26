@@ -208,7 +208,26 @@ fn execute_stdin(
     processor.set_dry_run(dry_run);
 
     let (output, quit_status) = processor.apply_stdin_with_status(&input)?;
-    io::stdout().lock().write_all(&output)?;
+    // Release script output handles before a closed stdout can terminate us.
+    drop(processor);
+
+    let write_result = {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&output).and_then(|()| stdout.flush())
+    };
+    #[cfg(unix)]
+    if let Err(error) = &write_result
+        && error.kind() == io::ErrorKind::BrokenPipe
+    {
+        // SAFETY: Use the OS default disposition and raise a valid signal in
+        // this process. Script processing and its resource cleanup are complete.
+        unsafe {
+            if libc::signal(libc::SIGPIPE, libc::SIG_DFL) != libc::SIG_ERR {
+                libc::raise(libc::SIGPIPE);
+            }
+        }
+    }
+    write_result?;
     Ok(ExitCode::from(quit_status.unwrap_or_default()))
 }
 
