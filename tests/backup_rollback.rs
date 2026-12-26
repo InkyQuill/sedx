@@ -916,6 +916,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
 #[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
+    // Keep the historical fixture through automatic age-based retention.
+    retention_config(home.path(), "keep_days = 36500");
     let file = write_file(home.path(), "input.txt", "legacy bar\n");
     let legacy_json = include_str!("fixtures/backup-v1.2.0/operation.json");
     let mut legacy: Value = serde_json::from_str(legacy_json).unwrap();
@@ -1151,6 +1153,40 @@ fn retention_config(home: &std::path::Path, policy: &str) {
         format!("[backup]\n{policy}\n"),
     )
     .unwrap();
+}
+
+#[test]
+fn automatic_retention_counts_the_new_batch_and_keeps_it_recoverable() {
+    for processor in ["--streaming", "--no-streaming"] {
+        let home = TempDir::new().unwrap();
+        retention_config(home.path(), "keep_operations = 1");
+        let first = write_file(home.path(), "first", "a\r\n");
+        let second = write_file(home.path(), "second", "a");
+        sedx_isolated(home.path())
+            .args(["-B", processor, "s/a/b/"])
+            .arg(&first)
+            .assert()
+            .success();
+        let old = newest_backup_id(home.path());
+        sedx_isolated(home.path())
+            .args(["-B", processor, "s/[ab]/c/"])
+            .args([&first, &second])
+            .assert()
+            .success()
+            .stderr(predicate::str::is_empty());
+        let new = newest_backup_id(home.path());
+        assert_ne!(new, old);
+        assert!(!backups_dir(home.path()).join(old).exists());
+        assert_eq!(std::fs::read(&first).unwrap(), b"c\r\n");
+        assert_eq!(std::fs::read(&second).unwrap(), b"c");
+
+        sedx_isolated(home.path())
+            .args(["backup", "restore", &new])
+            .assert()
+            .success();
+        assert_eq!(std::fs::read(&first).unwrap(), b"b\r\n");
+        assert_eq!(std::fs::read(&second).unwrap(), b"a");
+    }
 }
 
 #[test]
@@ -2058,6 +2094,24 @@ fn oversized_archive_reports_partial_history_and_stops_pruning() {
         .stderr(predicate::str::contains("Cannot prune backups"));
     assert!(good.is_dir());
     assert_eq!(fs::metadata(&record).unwrap().len(), 16 * limit);
+
+    // At capacity, publishing another snapshot would require pruning.
+    retention_config(home.path(), "keep_operations = 3");
+    let blocked = write_file(home.path(), "blocked", "before\n");
+    sedx_isolated(home.path())
+        .args(["-B", "s/before/after/"])
+        .arg(&blocked)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot fit without pruning"));
+    assert_eq!(fs::read(blocked).unwrap(), b"before\n");
+    assert_eq!(
+        fs::read_dir(&store)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count(),
+        3
+    );
 
     sedx_isolated(home.path())
         .args(["backup", "restore", &id])
