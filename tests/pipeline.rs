@@ -53,3 +53,42 @@ fn stdin_output_is_backup_and_diff_free() {
         .success()
         .stdout("bar\nbaz\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn shell_file_redirection_keeps_filter_output_and_source_separate() {
+    use std::{fs, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = common::write_file(dir.path(), "input", "foo\nkeep");
+    let output = common::write_file(dir.path(), "output", "old contents\n");
+    let cases = [
+        (
+            "exec \"$1\" -B 's/foo/bar/' < input > output 2> diagnostics",
+            "bar\nkeep",
+        ),
+        (
+            "exec \"$1\" -B 's/foo/bar/' < input >> output 2> diagnostics",
+            "old contents\nbar\nkeep",
+        ),
+    ];
+
+    for (command, expected) in cases {
+        fs::write(&output, "old contents\n").unwrap();
+        assert_cmd::Command::new("sh")
+            .args(["-c", command, "sh", env!("CARGO_BIN_EXE_sedx")])
+            .current_dir(dir.path())
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
+            .env("SEDX_HOME", dir.path().join("state"))
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+        assert_eq!(fs::read(&output).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&input).unwrap(), b"foo\nkeep");
+        assert_eq!(fs::read(dir.path().join("diagnostics")).unwrap(), b"");
+        assert!(!dir.path().join("state/.sedx/backups").exists());
+    }
+}
