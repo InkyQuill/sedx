@@ -85,6 +85,10 @@ with no label skips the remaining command for the current line. Outside it,
 the command after the semicolon replaces the first `x` with `X`. File runs
 with branches use the in-memory processor, including with `--streaming`.
 
+The GNU sed substitution flag that executes the result is also unsupported.
+See the [shell execution decision](SHELL_EXECUTION_DECISION.md) for all
+three forms and the criteria for reconsidering support.
+
 ## Upgrading an older SedX installation
 
 Save a copy of `~/.sedx/config.toml` if you have local settings. An existing `processing.streaming = true` requests streaming below the size threshold. See [processor selection](SPECIFICATION.md#processing-modes) and [legacy backup formats](SPECIFICATION.md#backup-storage). Check the [changelog](../CHANGELOG.md) and [release notes](https://github.com/InkyQuill/sedx/releases) for the versions you are moving between. For older scripts that depend on BRE or ERE, select that flavor explicitly. Rehearse preview, apply and restore on a copy before upgrading an automation that edits important files.
