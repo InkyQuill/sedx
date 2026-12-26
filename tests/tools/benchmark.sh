@@ -1,11 +1,53 @@
 #!/bin/bash
 # Performance Benchmark: SedX vs GNU sed
 
-set +H
+set -euo pipefail
 
 SEDX="./target/release/sedx"
-TEMP_DIR="/tmp/sedx_benchmarks"
-mkdir -p "$TEMP_DIR"
+BENCHMARK_LINES=${BENCHMARK_LINES:-200000}
+if [[ ! $BENCHMARK_LINES =~ ^[1-9][0-9]*$ ]]; then
+    echo "BENCHMARK_LINES must be a positive integer" >&2
+    exit 1
+fi
+
+TEMP_DIR=
+child_pid=
+cleanup() {
+    local status=$?
+    trap '' INT TERM HUP
+    if [[ -n $child_pid ]]; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+    fi
+    if [[ -n $TEMP_DIR ]] && ! rm -rf -- "$TEMP_DIR"; then
+        echo "Could not remove benchmark directory: $TEMP_DIR" >&2
+        if (( status == 0 )); then
+            status=1
+        fi
+    fi
+    if (( status == 0 )); then
+        echo "✓ Benchmark completed"
+    fi
+    exit "$status"
+}
+
+# Bash can handle signals during wait even if a benchmark command is still running.
+run() {
+    "$@" &
+    child_pid=$!
+    local status=0
+    wait "$child_pid" || status=$?
+    child_pid=
+    return "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+TEMP_DIR=$(mktemp -d -- "${TMPDIR:-/tmp}/sedx-benchmark.XXXXXXXX")
+export SEDX_HOME="$TEMP_DIR/home"
+mkdir -- "$SEDX_HOME"
 
 echo "========================================"
 echo "  Performance Benchmark: SedX vs GNU sed"
@@ -15,61 +57,67 @@ echo ""
 # Test 1: Simple substitution on 10MB file
 echo "Test 1: Simple substitution (s/foo/bar/) on 10MB file"
 echo "-----------------------------------------------------------"
-python3 -c "
-for i in range(200000):
+run python3 -c "
+import sys
+for i in range(int(sys.argv[1])):
     print(f'line {i} with foo text')
-" > "$TEMP_DIR/test_10mb.txt"
+" "$BENCHMARK_LINES" > "$TEMP_DIR/test_10mb.txt"
 
-echo "File size: $(du -h "$TEMP_DIR/test_10mb.txt" | cut -f1)"
+file_size=$(du -h "$TEMP_DIR/test_10mb.txt" | cut -f1)
+echo "File size: $file_size"
 echo ""
 
 echo "GNU sed:"
-time sed 's/foo/bar/' "$TEMP_DIR/test_10mb.txt" > /dev/null
+time run sed 's/foo/bar/' "$TEMP_DIR/test_10mb.txt" > /dev/null
 
 echo ""
 echo "SedX (streaming):"
-time $SEDX 's/foo/bar/' "$TEMP_DIR/test_10mb.txt" > /dev/null
+time run "$SEDX" 's/foo/bar/' "$TEMP_DIR/test_10mb.txt" > /dev/null
 
 # Test 2: Pattern deletion on 10MB file
 echo ""
 echo "Test 2: Pattern deletion (/pattern/d) on 10MB file"
 echo "-----------------------------------------------------------"
-python3 -c "
-for i in range(200000):
+run python3 -c "
+import sys
+for i in range(int(sys.argv[1])):
     if i % 100 == 0:
         print(f'delete this line {i}')
     else:
         print(f'keep this line {i}')
-" > "$TEMP_DIR/test_10mb_2.txt"
+" "$BENCHMARK_LINES" > "$TEMP_DIR/test_10mb_2.txt"
 
-echo "File size: $(du -h "$TEMP_DIR/test_10mb_2.txt" | cut -f1)"
+file_size=$(du -h "$TEMP_DIR/test_10mb_2.txt" | cut -f1)
+echo "File size: $file_size"
 echo ""
 
 echo "GNU sed:"
-time sed '/delete this line/d' "$TEMP_DIR/test_10mb_2.txt" > /dev/null
+time run sed '/delete this line/d' "$TEMP_DIR/test_10mb_2.txt" > /dev/null
 
 echo ""
 echo "SedX (streaming):"
-time $SEDX '/delete this line/d' "$TEMP_DIR/test_10mb_2.txt" > /dev/null
+time run "$SEDX" '/delete this line/d' "$TEMP_DIR/test_10mb_2.txt" > /dev/null
 
 # Test 3: Complex group operations
 echo ""
 echo "Test 3: Complex group ({s/foo/bar/; s/baz/qux/}) on 10MB"
 echo "-----------------------------------------------------------"
-python3 -c "
-for i in range(200000):
+run python3 -c "
+import sys
+for i in range(int(sys.argv[1])):
     print(f'line {i} foo baz qux')
-" > "$TEMP_DIR/test_10mb_3.txt"
+" "$BENCHMARK_LINES" > "$TEMP_DIR/test_10mb_3.txt"
 
-echo "File size: $(du -h "$TEMP_DIR/test_10mb_3.txt" | cut -f1)"
+file_size=$(du -h "$TEMP_DIR/test_10mb_3.txt" | cut -f1)
+echo "File size: $file_size"
 echo ""
 
 echo "GNU sed:"
-time sed '{s/foo/bar/; s/baz/qux/}' "$TEMP_DIR/test_10mb_3.txt" > /dev/null
+time run sed '{s/foo/bar/; s/baz/qux/}' "$TEMP_DIR/test_10mb_3.txt" > /dev/null
 
 echo ""
 echo "SedX (streaming):"
-time $SEDX '{s/foo/bar/; s/baz/qux/}' "$TEMP_DIR/test_10mb_3.txt" > /dev/null
+time run "$SEDX" '{s/foo/bar/; s/baz/qux/}' "$TEMP_DIR/test_10mb_3.txt" > /dev/null
 
 # Summary
 echo ""
@@ -80,8 +128,3 @@ echo ""
 echo "Expected: SedX should be within 2x of GNU sed performance"
 echo "Note: SedX creates backups and diffs, which adds overhead"
 echo ""
-
-# Cleanup
-rm -f "$TEMP_DIR"/test_*.txt
-
-echo "✓ Benchmark completed"
