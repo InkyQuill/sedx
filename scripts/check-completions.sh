@@ -105,17 +105,71 @@ test "$(grep -Fxc 'fpath=("$HOME/.zsh/completions" $fpath)' "$user_home/.zshrc")
 test "$(grep -Fxc 'autoload -U compinit && compinit' "$user_home/.zshrc")" = 1
 test ! -e "$user_home/.config/fish/config.fish"
 
-if user_install unknown > "$scratch/error" 2>&1; then
-    exit 1
-fi
+# Load only the profiles written by this test, using the real shell runtimes
+# and their standard data files.
+check_registration() {
+    bwrap --die-with-parent --ro-bind / / --dev /dev --bind "$scratch" "$scratch" \
+        --setenv HOME "$user_home" --setenv ZDOTDIR "$user_home" \
+        --setenv XDG_CONFIG_HOME "$user_home/.config" --setenv PATH /usr/bin:/bin "$@"
+}
+
+check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p sedx'
+check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
+check_registration fish --no-config -c 'source "$HOME/.config/fish/completions/sedx.fish"; and test (count (complete -c sedx)) -gt 0'
+
+for profile in active alternate commented; do
+    user_home="$scratch/$profile home"
+    mkdir -p "$user_home"
+    if [[ "$profile" == active ]]; then
+        printf '%s\n' '  source "$HOME/.local/share/bash-completion/completions/sedx" # Existing completion' > "$user_home/.bashrc"
+        printf '%s\n' 'fpath=(~/.zsh/completions $fpath)' 'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == alternate ]]; then
+        printf '%s\n' '. ~/.local/share/bash-completion/completions/sedx' > "$user_home/.bashrc"
+        printf '%s\n' 'fpath=("$HOME/other completions" "${HOME}/.zsh/completions/" $fpath)' \
+            'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    else
+        printf '%s\n' '# source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
+        printf '%s\n' '  # fpath=("$HOME/.zsh/completions" $fpath)' \
+            'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' > "$user_home/.zshrc"
+    fi
+    for rc in bashrc zshrc; do
+        printf '# existing user setting\n' >> "$user_home/.$rc"
+        cp "$user_home/.$rc" "$scratch/expected-$rc"
+    done
+    if [[ "$profile" == commented ]]; then
+        printf '\n# SedX completion\n%s\n' \
+            'source "$HOME/.local/share/bash-completion/completions/sedx"' >> "$scratch/expected-bashrc"
+        printf '\n# SedX completion\n%s\n%s\n' \
+            'fpath=("$HOME/.zsh/completions" $fpath)' 'autoload -U compinit && compinit' >> "$scratch/expected-zshrc"
+    fi
+    mkdir -p "$user_home/${bash_user%/*}" "$user_home/${zsh_user%/*}"
+    for pass in 1 2; do
+        printf 'stale\n' > "$user_home/$bash_user"
+        printf 'stale\n' > "$user_home/$zsh_user"
+        user_install bash
+        user_install zsh
+        cmp "$scratch/expected-bashrc" "$user_home/.bashrc"
+        cmp "$scratch/expected-zshrc" "$user_home/.zshrc"
+        cmp completions/sedx.bash "$user_home/$bash_user"
+        cmp completions/sedx.zsh "$user_home/$zsh_user"
+    done
+    check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p sedx'
+    check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
+done
+
+status=0
+user_install unknown > "$scratch/error" 2>&1 || status=$?
+test "$status" -eq 1
 grep -F 'Unknown shell: unknown' "$scratch/error"
 mkdir "$scratch/empty-path"
 ln -s "$(command -v dirname)" "$scratch/empty-path/dirname"
-if sandbox --ro-bind "$user_home" /usr/bin/env PATH="$scratch/empty-path" \
-    /bin/bash completions/install.sh fish > "$scratch/error" 2>&1; then
-    exit 1
-fi
-grep -F 'Fish is not installed' "$scratch/error"
+for shell in bash zsh fish powershell; do
+    status=0
+    sandbox --ro-bind "$user_home" /usr/bin/env PATH="$scratch/empty-path" \
+        /bin/bash completions/install.sh "$shell" > "$scratch/error" 2>&1 || status=$?
+    test "$status" -eq 1
+    grep -Fi "$shell is not installed" "$scratch/error"
+done
 
 system_home="$scratch/system-home"
 mkdir "$system_home"

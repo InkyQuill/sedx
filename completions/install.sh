@@ -46,8 +46,12 @@ install_bash() {
         # Add to .bashrc if not already present
         BASHRC="$HOME/.bashrc"
         SOURCE_LINE='source "$HOME/.local/share/bash-completion/completions/sedx"'
+        local path_suffix='/\.local/share/bash-completion/completions/sedx'
+        local home_var='(\$HOME|\$\{HOME\})'
+        local source_path="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
+        local source_pattern="^[[:blank:]]*(source|\.)[[:blank:]]+$source_path([[:blank:]]+#.*)?[[:blank:]]*$"
 
-        if ! grep -Fxq "$SOURCE_LINE" "$BASHRC" 2>/dev/null; then
+        if ! grep -Eq "$source_pattern" "$BASHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
             print_info "Added source line to $BASHRC"
         fi
@@ -78,8 +82,14 @@ install_zsh() {
         # Add to .zshrc if not already present
         ZSHRC="$HOME/.zshrc"
         FPATH_LINE='fpath=("$HOME/.zsh/completions" $fpath)'
+        local path_suffix='/\.zsh/completions/?'
+        local home_var='(\$HOME|\$\{HOME\})'
+        local fpath_entry="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
+        local other_entry="([^[:blank:]()\"'#]+|\"[^\"]*\"|'[^']*')"
+        local fpath_pattern="^[[:blank:]]*fpath\+?=\([[:blank:]]*(${other_entry}[[:blank:]]+)*$fpath_entry([[:blank:]]|\))"
 
-        if ! grep -Fq '$HOME/.zsh/completions' "$ZSHRC" 2>/dev/null; then
+        # Match a directory entry in an fpath assignment, ignoring commented lines.
+        if ! grep -Eq "$fpath_pattern" "$ZSHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\nautoload -U compinit && compinit\n' "$FPATH_LINE" >> "$ZSHRC"
             print_info "Added fpath line to $ZSHRC"
         fi
