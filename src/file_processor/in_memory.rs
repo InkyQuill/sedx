@@ -32,48 +32,79 @@ use std::io::BufWriter as SideWriter;
 /// Required for n and N commands that need to read ahead
 #[derive(Clone)]
 pub struct LineIterator {
-    lines: Vec<String>,
+    lines: InputLines,
     current: usize,
-    endings: Vec<bool>,
+}
+
+#[derive(Clone)]
+enum InputLines {
+    Owned(Vec<String>),
+    Source {
+        text: Arc<String>,
+        offsets: Vec<usize>,
+    },
 }
 
 impl LineIterator {
     pub fn new(lines: Vec<String>) -> Self {
         Self {
-            lines,
+            lines: InputLines::Owned(lines),
             current: 0,
-            endings: Vec::new(),
+        }
+    }
+
+    fn from_source(text: &Arc<String>) -> Self {
+        let offsets = std::iter::once(0)
+            .chain(text.split_inclusive('\n').scan(0, |end, line| {
+                *end += line.len();
+                Some(*end)
+            }))
+            .collect();
+        Self {
+            lines: InputLines::Source {
+                text: Arc::clone(text),
+                offsets,
+            },
+            current: 0,
+        }
+    }
+
+    fn record(&self, index: usize) -> Record<&str> {
+        match &self.lines {
+            InputLines::Owned(lines) => Record {
+                text: &lines[index],
+                terminated: true,
+            },
+            InputLines::Source { text, offsets } => {
+                Record::from_source(&text[offsets[index]..offsets[index + 1]])
+            }
         }
     }
 
     /// Get current line for cycle (advances iterator)
     pub fn current_line(&mut self) -> Option<String> {
-        if self.current < self.lines.len() {
-            let line = self.lines[self.current].clone();
-            self.current += 1;
-            Some(line)
-        } else {
-            None
-        }
+        self.read_next()
     }
 
-    /// Read next line (for n/N commands) without advancing outer loop
+    /// Read next line for n/N commands
     pub fn read_next(&mut self) -> Option<String> {
-        if self.current < self.lines.len() {
-            let line = self.lines[self.current].clone();
-            self.current += 1;
-            Some(line)
-        } else {
-            None // EOF
+        if self.current == self.total_lines() {
+            return None;
         }
+        let line = self.record(self.current).text.to_owned();
+        self.current += 1;
+        Some(line)
     }
 
     fn terminated(&self) -> bool {
-        self.endings.get(self.current - 1).copied().unwrap_or(true)
+        self.record(self.current - 1).terminated
     }
 
     pub fn total_lines(&self) -> usize {
-        self.lines.len()
+        match &self.lines {
+            InputLines::Owned(lines) => lines.len(),
+            InputLines::Source { offsets, .. } => offsets.len() - 1,
+        }
     }
 }
 
@@ -291,6 +322,16 @@ fn record_selected_patterns(
     discarded_with_selection
 }
 
+// The split slices point into text, including when a gap ends at EOF.
+fn gap_text<'a>(text: &'a str, lines: &[&str], start: usize, end: usize) -> &'a str {
+    let offset = |index: usize| {
+        lines.get(index).map_or(text.len(), |line| {
+            line.as_ptr().addr() - text.as_ptr().addr()
+        })
+    };
+    &text[offset(start)..offset(end)]
+}
+
 fn diff_around_pattern_edits(
     content: &str,
     rewritten: &str,
@@ -298,7 +339,7 @@ fn diff_around_pattern_edits(
     quiet: bool,
 ) -> Vec<LineChange> {
     let original: Vec<_> = content.split_inclusive('\n').collect();
-    let rewritten: Vec<_> = rewritten.split_inclusive('\n').collect();
+    let output: Vec<_> = rewritten.split_inclusive('\n').collect();
     let mut changes = Vec::new();
     let mut input_end = 0;
     let mut output_end = 0;
@@ -306,32 +347,40 @@ fn diff_around_pattern_edits(
     // Compare the remaining suffix in the same way as gaps between edits.
     let end = PatternEdit {
         input: original.len()..original.len(),
-        output: rewritten.len()..rewritten.len(),
+        output: output.len()..output.len(),
         replacement: None,
         selection: None,
     };
     for edit in edits.iter().chain(std::iter::once(&end)) {
-        let old_text = original[input_end..edit.input.start].concat();
+        let old_text = gap_text(content, &original, input_end, edit.input.start);
         // An empty unterminated emission occupies a line only if another
         // emission follows it and writes the deferred LF.
-        let output_start = edit.output.start.min(rewritten.len());
-        let next_output = edit.output.end.min(rewritten.len());
-        let new_text = rewritten[output_end..output_start].concat();
-        changes.extend(
-            diff_line_changes(&old_text, &new_text, true)
-                .into_iter()
-                .map(|mut change| {
-                    change.line_number += if change.change_type == ChangeType::Deleted {
-                        input_end
-                    } else {
-                        output_end
-                    };
-                    change
-                }),
-        );
+        let output_start = edit.output.start.min(output.len());
+        let next_output = edit.output.end.min(output.len());
+        let new_text = gap_text(rewritten, &output, output_end, output_start);
+        changes.extend(diff_line_changes(old_text, new_text, true).into_iter().map(
+            |mut change| {
+                change.line_number += if change.change_type == ChangeType::Deleted {
+                    input_end
+                } else {
+                    output_end
+                };
+                change
+            },
+        ));
         let old = &original[edit.input.clone()];
-        let new = &rewritten[output_start..next_output];
-        if edit.selection.is_some() && (quiet || old != new) {
+        let new = &output[output_start..next_output];
+        if let ([previous], [current]) = (old, new)
+            && edit.replacement == Some(output_start)
+            && old != new
+        {
+            changes.push(LineChange {
+                line_number: output_start + 1,
+                change_type: ChangeType::Modified,
+                content: source_line_content(current).to_owned(),
+                old_content: Some(source_line_content(previous).to_owned()),
+            });
+        } else if edit.selection.is_some() && (quiet || old != new) {
             changes.extend(edit.selected_changes(
                 old,
                 new,
@@ -382,12 +431,10 @@ fn pattern_changed(state: &CycleState, start: usize) -> bool {
         || state
             .pattern_space
             .split('\n')
-            .ne(state.line_iter.lines[start..state.line_num]
-                .iter()
-                .map(String::as_str))
+            .ne((start..state.line_num).map(|index| state.line_iter.record(index).text))
 }
 
-fn render_records(records: &[Emission]) -> Result<String> {
+fn render_records(records: Vec<Emission>) -> Result<String> {
     let mut bytes = Vec::new();
     let mut pending_lf = false;
     for record in records {
@@ -826,6 +873,8 @@ impl FileProcessor {
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn process_file_with_context(&mut self, file_path: &Path) -> Result<FileDiff> {
         let (diff, _) = self.preview_file_rewrite(file_path, None, false)?;
+        // Public callers can reuse the processor, including its accumulated prints.
+        self.printed_lines.clone_from(&diff.printed_lines);
         self.write_outputs.flush()?;
         Ok(diff)
     }
@@ -857,9 +906,10 @@ impl FileProcessor {
         preview_selection: bool,
     ) -> Result<(FileDiff, Option<RewriteBytes>)> {
         let (input, binding) = path_policy::open_input_snapshot(file_path, self.input_binding)?;
-        let content = self
-            .read_input(&input)
-            .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
+        let content = Arc::new(
+            self.read_input(&input)
+                .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?,
+        );
 
         let filename = file_path.to_string_lossy();
         let mut edits = Vec::new();
@@ -872,11 +922,11 @@ impl FileProcessor {
             file_path: filename.into_owned(),
             changes: Vec::new(),
             all_lines: Vec::new(),
-            printed_lines: self.printed_lines.clone(),
+            printed_lines: std::mem::take(&mut self.printed_lines),
             is_streaming: false,
             quit_status: effects.quit_status,
         };
-        let new_text = render_records(&output)?;
+        let new_text = render_records(output)?;
         if let Some(writer) = read_only_output {
             writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
@@ -885,7 +935,7 @@ impl FileProcessor {
         if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
-        let mut diff = if content != new_text && !edits.is_empty() {
+        let mut diff = if *content != new_text && !edits.is_empty() {
             diff_around_pattern_edits(&content, &new_text, &edits, self.no_default_output)
         } else {
             diff_line_changes(&content, &new_text, true)
@@ -893,19 +943,23 @@ impl FileProcessor {
         if self.sub_engine.byte_mode() {
             display_changes(&mut diff);
         }
-        report.changes = diff
-            .iter()
-            .filter(|line| line.change_type != ChangeType::Unchanged)
-            .cloned()
-            .collect();
-        report.all_lines = diff
-            .into_iter()
-            .map(|line| (line.line_number, line.content, line.change_type))
-            .collect();
+        drop(edits);
+        report.all_lines.reserve_exact(diff.len());
+        for line in diff {
+            let (number, kind) = (line.line_number, line.change_type.clone());
+            let text = if kind == ChangeType::Unchanged {
+                line.content
+            } else {
+                let text = line.content.clone();
+                report.changes.push(line);
+                text
+            };
+            report.all_lines.push((number, text, kind));
+        }
 
-        let rewrite = if !preserve_input && !preview_selection && content != new_text {
+        let rewrite = if !preserve_input && !preview_selection && *content != new_text {
             Some((
-                self.output_bytes(content),
+                self.output_bytes(Arc::unwrap_or_clone(content)),
                 self.output_bytes(new_text),
                 binding,
             ))
@@ -918,30 +972,32 @@ impl FileProcessor {
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
     pub fn apply_to_file(&mut self, file_path: &Path) -> Result<usize> {
         let (input, binding) = path_policy::open_input_snapshot(file_path, None)?;
-        let content = self
-            .read_input(&input)
-            .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?;
+        let content = Arc::new(
+            self.read_input(&input)
+                .with_context(|| format!("Failed to read file: {}", visible_path(file_path)))?,
+        );
 
         let (result, effects) = self.apply_source(&content, Some((file_path, &input)), None)?;
         self.write_outputs.flush()?;
-        let new_content = render_records(&result)?;
+        let record_count = result
+            .iter()
+            .filter(|record| !record.is_empty_raw())
+            .count();
+        let new_content = render_records(result)?;
         if !self.dry_run
             && !effects.preserves_input(self.no_default_output, &self.commands)
-            && content != new_content
+            && *content != new_content
         {
             super::streaming::PreparedRewrite::from_snapshot(
                 file_path,
-                &self.output_bytes(content),
+                &self.output_bytes(Arc::unwrap_or_clone(content)),
                 &self.output_bytes(new_content),
                 binding,
                 &crate::batch_resources::ScratchBudget::default(),
             )?
             .apply(file_path)?;
         }
-        Ok(result
-            .iter()
-            .filter(|record| !record.is_empty_raw())
-            .count())
+        Ok(record_count)
     }
 
     #[allow(dead_code, reason = "public library API also compiled into the CLI")]
@@ -984,7 +1040,7 @@ impl FileProcessor {
         let mut entries = Vec::new();
         flatten_commands(&self.commands, &mut entries);
         Self::branch_targets(&entries)?;
-        let content = self.read_input(reader)?;
+        let content = Arc::new(self.read_input(reader)?);
         self.apply_stdin_content(&content)
     }
 
@@ -1017,37 +1073,24 @@ impl FileProcessor {
 
     /// Apply a script to stdin bytes and return any requested process status.
     pub fn apply_stdin_with_status(&mut self, input: &[u8]) -> Result<(Vec<u8>, Option<u8>)> {
-        let content = self.read_input(input)?;
+        let content = Arc::new(self.read_input(input)?);
         self.apply_stdin_content(&content)
     }
 
-    fn apply_stdin_content(&mut self, content: &str) -> Result<(Vec<u8>, Option<u8>)> {
+    fn apply_stdin_content(&mut self, content: &Arc<String>) -> Result<(Vec<u8>, Option<u8>)> {
         let (output, effects) = self.apply_source(content, None, None)?;
-        let result = render_records(&output)?;
+        let result = render_records(output)?;
         self.write_outputs.flush()?;
         Ok((self.output_bytes(result), effects.quit_status))
     }
 
     fn apply_source(
         &mut self,
-        content: &str,
+        content: &Arc<String>,
         input: Option<(&Path, &File)>,
         edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
-        let (lines, endings) = content
-            .split_inclusive('\n')
-            .map(Record::from_source)
-            .map(|record| (record.text.to_owned(), record.terminated))
-            .unzip();
-        self.apply_cycles(
-            LineIterator {
-                lines,
-                endings,
-                current: 0,
-            },
-            input,
-            edits,
-        )
+        self.apply_cycles(LineIterator::from_source(content), input, edits)
     }
 
     fn apply_cycles(
@@ -1338,11 +1381,21 @@ impl FileProcessor {
                 include_prints_in_output,
             );
 
-            let mut default_origins = None;
+            let mut default_edit = None;
             if !state.deleted {
                 if !self.no_default_output {
                     if edits.is_some() {
-                        default_origins = Some(state.pattern_origins.sources(&state.pattern_space));
+                        let single_origin = ranges.pattern_start + 1 == state.line_num
+                            && !state.pattern_space.contains('\n')
+                            && (state.pattern_terminated || !state.pattern_space.is_empty())
+                            && state
+                                .pattern_origins
+                                .is_single_source(ranges.pattern_start, state.pattern_space.len());
+                        default_edit = Some(if single_origin {
+                            None
+                        } else {
+                            Some(state.pattern_origins.sources(&state.pattern_space))
+                        });
                     }
                     full_output.push(Emission::Line(Record {
                         text: std::mem::take(&mut state.pattern_space),
@@ -1374,17 +1427,19 @@ impl FileProcessor {
                         .iter()
                         .map(Emission::line_count)
                         .sum::<usize>();
-                if let Some(sources) = default_origins {
+                if let Some(sources) = default_edit {
                     let end = pattern_output_end;
                     let count = full_output.last().map_or(0, Emission::line_count);
                     edits.push(PatternEdit {
                         input: ranges.pattern_start..state.line_num,
                         output: end - count..end,
-                        replacement: None,
-                        selection: Some(vec![SelectedPrefix {
-                            output_start: end - count,
-                            sources,
-                        }]),
+                        replacement: sources.is_none().then_some(end - count),
+                        selection: sources.map(|sources| {
+                            vec![SelectedPrefix {
+                                output_start: end - count,
+                                sources,
+                            }]
+                        }),
                     });
                 }
                 if ranges.discards_pattern && !discarded_with_selection {
@@ -1450,7 +1505,9 @@ impl FileProcessor {
                     Emission::Line(line) => Some(&line.text),
                     Emission::Raw(_) => None,
                 })
-                .eq(&state.line_iter.lines)
+                .map(String::as_str)
+                .eq((0..state.line_iter.total_lines())
+                    .map(|index| state.line_iter.record(index).text))
         {
             if let Some(edits) = edits {
                 edits.clear();
@@ -1504,7 +1561,11 @@ impl FileProcessor {
                         }));
                     }
                     reported_filename |= !stdin && matches!(kind, CycleOutput::Filename);
-                    let text = display_text(&text, self.sub_engine.byte_mode());
+                    let text = if self.sub_engine.byte_mode() && !text.is_ascii() {
+                        display_text(&text, true)
+                    } else {
+                        text
+                    };
                     let is_listing = matches!(kind, CycleOutput::List);
                     if is_listing && text.contains('\n') {
                         self.listing_wraps.push(self.printed_lines.len());
@@ -1867,7 +1928,7 @@ impl FileProcessor {
         output_kinds: &mut Vec<CycleOutput>,
         blocked_output: Option<&str>,
     ) -> Result<CycleResult> {
-        let (result, matched) = self.sub_engine.apply_with_origins(
+        let result = self.sub_engine.apply_with_origins(
             &state.pattern_space,
             pattern,
             replacement,
@@ -1875,7 +1936,7 @@ impl FileProcessor {
             &mut state.pattern_origins,
         )?;
 
-        if matched {
+        if let Some(result) = result {
             state.pattern_space = result;
             state.substitution_made = true;
             if flags.print {

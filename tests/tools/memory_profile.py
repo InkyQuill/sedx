@@ -24,24 +24,33 @@ SCRIPTS = {
     "delete": "/foo/d",
     "group": "{s/foo/bar/g; s/bar/baz/g;}",
     "long": "s/foo/bar/g",
+    "print": "p",
+    "long-match": "s/foo/bar/g",
+    "long-bytes": "s/foo/bar/g",
 }
 PROCESSORS = {"streaming": ["--streaming"], "memory": ["--no-streaming"], "auto": []}
 MODES = {"apply": ["--no-backup", "--force"], "backup": [], "preview": ["--dry-run"]}
 
 
-def fixture(workload, size, width, path):
+def fixture(workload, size, width, path, short):
     lines = size // width
     # Lowercase markers occur only at the start of marked records.
     template = b"INFO 2026-01-01 READ COMPLETED OFFSET 1234567890 "
+    if workload == "long-bytes":
+        template = b"\x00\xff" + template
     filler = template * (width // len(template) + 1)
-    keep = b"--- " + filler[:width - 5] + b"\n"
-    hit = b"foo" + keep[3:]
-    replacement = b""
-    if workload != "delete":
-        replacement = (b"baz" if workload == "group" else b"bar") + hit[3:]
-
+    keep = b"-\n" if short else b"--- " + filler[:width - 5] + b"\n"
+    marker, changed = (b"a", b"c" if workload == "group" else b"b") if short else (
+        b"foo", b"baz" if workload == "group" else b"bar",
+    )
+    hit = marker + keep[len(marker):]
+    replacement = {
+        "delete": b"",
+        "print": hit,
+    }.get(workload, changed + hit[len(marker):])
     interval = {
         "miss": 0, "rare": 100_000, "dense": 1, "delete": 8, "group": 8, "long": 0,
+        "print": 1, "long-match": 1, "long-bytes": 1,
     }[workload]
     per_block = max(1, 1_000_000 // width)
     original, expected = hashlib.sha256(), hashlib.sha256()
@@ -89,15 +98,19 @@ def scratch_bytes(root, pid, excluded):
             continue
         key = info.st_dev, info.st_ino
         if key not in excluded and stat.S_ISREG(info.st_mode):
-            blocks[key] = info.st_blocks * 512
-    return sum(blocks.values())
+            blocks[key] = (info.st_blocks * 512, info.st_size)
+    return sum(block for block, _ in blocks.values()), sum(size for _, size in blocks.values())
 
 
-def measure(command, env, root, source, max_as_mib):
+def measure(command, env, root, source, max_as_mib, capture_report):
     info = source.stat()
     stderr = root / "stderr"
+    report = root / "stdout" if capture_report else Path(os.devnull)
     excluded = {(info.st_dev, info.st_ino)}
-    with stderr.open("wb") as errors:
+    with stderr.open("wb") as errors, report.open("wb") as output:
+        report_info = os.fstat(output.fileno())
+        excluded.add((report_info.st_dev, report_info.st_ino))
+
         def set_limits():
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             if max_as_mib:
@@ -106,13 +119,15 @@ def measure(command, env, root, source, max_as_mib):
 
         start = time.monotonic()
         child = subprocess.Popen(
-            command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            command, env=env, stdin=subprocess.DEVNULL, stdout=output,
             stderr=errors, preexec_fn=set_limits, cwd=root,
         )
-        peak = 0
+        peak = logical_peak = 0
         try:
             while True:
-                peak = max(peak, scratch_bytes(root, child.pid, excluded))
+                blocks, logical = scratch_bytes(root, child.pid, excluded)
+                peak = max(peak, blocks)
+                logical_peak = max(logical_peak, logical)
                 pid, status, usage = os.wait4(child.pid, os.WNOHANG)
                 if pid:
                     child.returncode = os.waitstatus_to_exitcode(status)
@@ -125,7 +140,9 @@ def measure(command, env, root, source, max_as_mib):
         elapsed = time.monotonic() - start
     with stderr.open("rb") as errors:
         diagnostic = errors.read(4096).decode(errors="replace")
+    blocks, logical = scratch_bytes(root, child.pid, excluded)
     return {
+        "report_bytes": report.stat().st_size if capture_report else None,
         "exit": child.returncode,
         "max_rss_kib": usage.ru_maxrss,
         "elapsed_s": round(elapsed, 3),
@@ -133,13 +150,16 @@ def measure(command, env, root, source, max_as_mib):
         "cpu_s": round(usage.ru_utime + usage.ru_stime, 3),
         "inblock": usage.ru_inblock,
         "oublock": usage.ru_oublock,
-        "sampled_extra_disk_bytes": max(peak, scratch_bytes(root, child.pid, excluded)),
+        "sampled_extra_disk_bytes": max(peak, blocks),
+        "sampled_extra_logical_bytes": max(logical_peak, logical),
         "stderr": diagnostic,
     }
 
 
-def run_case(args, size, workload, processor, mode, repeat):
-    width = args.line_bytes if workload == "long" else 1000
+def run_case(args, size, workload, processor, mode, report, repeat):
+    long_records = workload.startswith("long")
+    short = args.short and not long_records
+    width = args.line_bytes if long_records else (2 if short else 1000)
     if size <= 0 or size % width:
         raise ValueError(f"{size} bytes must be a positive multiple of {width}")
     scratch = args.scratch
@@ -151,13 +171,18 @@ def run_case(args, size, workload, processor, mode, repeat):
         root = Path(directory)
         source = root / "input.txt"
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
-        original, expected, output_size, matches = fixture(workload, size, width, source)
+        original, expected, output_size, matches = fixture(workload, size, width, source, short)
         script = SCRIPTS[workload]
-        sedx = [str(args.binary), "-B", *PROCESSORS[processor]]
+        if short and workload != "print":
+            script = script.replace("foo", "a").replace("bar", "b").replace("baz", "c")
+        quiet = ["-n"] if workload == "print" else []
+        sedx = [str(args.binary), "-B", *quiet, *PROCESSORS[processor]]
         if args.no_context:
             sedx.append("--no-context")
+        if args.context is not None:
+            sedx.extend(["--context", str(args.context)])
         if args.gnu:
-            with subprocess.Popen(["sed", script, str(source)], env=env, stdout=subprocess.PIPE) as ref:
+            with subprocess.Popen(["sed", *quiet, script, str(source)], env=env, stdout=subprocess.PIPE) as ref:
                 reference = digest(ref.stdout)
                 if ref.wait() or reference != expected:
                     raise RuntimeError(f"GNU sed disagrees with generated expectation for {workload}")
@@ -173,12 +198,13 @@ def run_case(args, size, workload, processor, mode, repeat):
                 raise RuntimeError(f"unexpected processor for {workload}: {flags}")
             actual_processor = "streaming" if flags[0] else "memory"
 
-        command = [*sedx, *MODES[mode], script, str(source)]
-        result = measure(command, env, root, source, args.max_as_mib)
+        report_flags = ["--json"] if report == "json" else []
+        command = [*sedx, *MODES[mode], *report_flags, script, str(source)]
+        result = measure(command, env, root, source, args.max_as_mib, args.capture_report)
         print_result = {
             "bytes": size, "line_bytes": width, "lines": size // width, "matches": matches,
             "workload": workload, "processor": processor, "observed_processor": actual_processor,
-            "mode": mode, "no_context": args.no_context,
+            "mode": mode, "report": report, "no_context": args.no_context, "context": args.context,
             "repeat": repeat, "max_as_mib": args.max_as_mib, **result,
         }
 
@@ -203,8 +229,13 @@ def main():
     parser.add_argument("--workloads", choices=SCRIPTS, nargs="+", default=["miss", "rare"])
     parser.add_argument("--processors", choices=PROCESSORS, nargs="+", default=["streaming"])
     parser.add_argument("--modes", choices=MODES, nargs="+", default=["apply"])
-    parser.add_argument("--no-context", action="store_true", help="omit unchanged report context")
-    parser.add_argument("--line-bytes", type=int, default=100_000, help="record width for long only")
+    parser.add_argument("--capture-report", action="store_true", help="measure the output size by writing it to a file")
+    parser.add_argument("--reports", choices=["text", "json"], nargs="+", default=["text"])
+    context = parser.add_mutually_exclusive_group()
+    context.add_argument("--no-context", action="store_true", help="omit unchanged report context")
+    context.add_argument("--context", type=int, help="override the default context size")
+    parser.add_argument("--short", action="store_true", help="use two-byte records outside long-record workloads")
+    parser.add_argument("--line-bytes", type=int, default=100_000, help="record width for long-record workloads")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-as-mib", type=int, default=4096, help="child address-space cap; 0 disables")
     parser.add_argument("--gnu", action="store_true", help="compare generated expectation to GNU sed")
@@ -214,6 +245,8 @@ def main():
     args.scratch = args.scratch.resolve(strict=True)
     if args.repeats < 1 or args.line_bytes < 5 or args.max_as_mib < 0:
         parser.error("repeats must be positive, line width >= 5 and address-space cap >= 0")
+    if args.context is not None and args.context < 0:
+        parser.error("context must be nonnegative")
     if args.probe and max(args.bytes) > 100_000_000:
         parser.error("--probe is for control sizes up to 100 MB (it loads the JSON report)")
     if args.gnu and "GNU sed" not in subprocess.check_output(["sed", "--version"], text=True):
@@ -221,12 +254,12 @@ def main():
 
     failed = False
     cases = itertools.product(
-        args.bytes, args.workloads, args.processors, args.modes, range(1, args.repeats + 1)
+        args.bytes, args.workloads, args.processors, args.modes, args.reports, range(1, args.repeats + 1)
     )
-    for size, workload, processor, mode, repeat in cases:
-        print(f"{size} {workload} {processor} {mode} #{repeat}", file=sys.stderr, flush=True)
+    for size, workload, processor, mode, report, repeat in cases:
+        print(f"{size} {workload} {processor} {mode} {report} #{repeat}", file=sys.stderr, flush=True)
         try:
-            failed |= not run_case(args, size, workload, processor, mode, repeat)
+            failed |= not run_case(args, size, workload, processor, mode, report, repeat)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             print(error, file=sys.stderr, flush=True)
             failed = True

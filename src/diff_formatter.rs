@@ -44,6 +44,7 @@ impl JsonChanges {
         })
     }
 
+    #[allow(dead_code, reason = "library entry point")]
     pub fn push(&mut self, change: &LineChange) -> io::Result<()> {
         if self.summary.total > 0 {
             self.records.write_all(b",")?;
@@ -53,6 +54,7 @@ impl JsonChanges {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "library entry point")]
     pub fn finish(&mut self) -> io::Result<()> {
         self.records.rewind()
     }
@@ -83,6 +85,243 @@ fn write_json_change(writer: &mut impl Write, change: &LineChange) -> io::Result
         },
     )?;
     Ok(())
+}
+
+/// Internal spool records omit the field names repeated by public JSON.
+pub(crate) struct ChangeRecords {
+    writer: BufWriter<ScratchSpool>,
+    has_changes: bool,
+}
+
+impl ChangeRecords {
+    pub(crate) fn new(spool: ScratchSpool) -> Self {
+        Self {
+            writer: BufWriter::new(spool),
+            has_changes: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, change: LineChange) -> serde_json::Result<()> {
+        self.has_changes |= change.change_type != ChangeType::Unchanged;
+        serde_json::to_writer(
+            &mut self.writer,
+            &(
+                change.line_number,
+                change.change_type,
+                change.content,
+                change.old_content,
+            ),
+        )
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        self.has_changes
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+
+    pub(crate) fn read(
+        &mut self,
+    ) -> io::Result<impl Iterator<Item = serde_json::Result<LineChange>>> {
+        self.writer.rewind()?;
+        let reader = io::BufReader::new(self.writer.get_mut());
+        Ok(serde_json::Deserializer::from_reader(reader)
+            .into_iter::<(usize, ChangeType, String, Option<String>)>()
+            .map(|record| {
+                record.map(
+                    |(line_number, change_type, content, old_content)| LineChange {
+                        line_number,
+                        change_type,
+                        content,
+                        old_content,
+                    },
+                )
+            }))
+    }
+}
+
+/// Keep each file's two event streams until the coordinator appends them
+/// in operand order to the batch report.
+#[allow(dead_code, reason = "CLI report staging")]
+pub(crate) struct StreamingReport {
+    pub(crate) prints: ReportPrints,
+    rows: Option<ChangeRecords>,
+    budget: ScratchBudget,
+    json: bool,
+    color: bool,
+    changed_rows_only: bool,
+}
+
+#[allow(dead_code, reason = "CLI report staging")]
+impl StreamingReport {
+    pub(crate) fn new(budget: &ScratchBudget, json: bool) -> Self {
+        let color = !json && DiffFormatter::should_use_color();
+        Self {
+            prints: ReportPrints::new(budget, json, color),
+            rows: None,
+            budget: budget.clone(),
+            json,
+            color,
+            changed_rows_only: false,
+        }
+    }
+
+    pub(crate) fn start_prints(&self) -> ReportPrints {
+        ReportPrints::new(&self.budget, self.json, self.color)
+    }
+
+    pub(crate) fn set_cycle_rows(&mut self, rows: ChangeRecords, changed_rows_only: bool) {
+        self.rows = Some(rows);
+        self.changed_rows_only = changed_rows_only;
+    }
+
+    pub(crate) fn push(&mut self, change: LineChange) -> anyhow::Result<()> {
+        if self.rows.is_none() {
+            let spool = ScratchSpool::spool(&std::env::temp_dir(), &self.budget, None)?;
+            self.rows = Some(ChangeRecords::new(spool));
+        }
+        self.rows
+            .as_mut()
+            .expect("change spool is open")
+            .push(change)?;
+        Ok(())
+    }
+
+    pub(crate) fn write_file(
+        &mut self,
+        mut writer: impl Write,
+        diff: &FileDiff,
+        preview: bool,
+    ) -> io::Result<()> {
+        if let Some(rows) = &mut self.rows {
+            rows.flush()?;
+        }
+        if self.json {
+            DiffFormatter::write_json_path(&mut writer, diff)?;
+            writer.write_all(br#","printed_lines":["#)?;
+            self.prints.copy_to(&mut writer, false)?;
+            writer.write_all(br#"],"changes":["#)?;
+        } else {
+            let show_prints_only =
+                self.prints.records.is_some() && !(preview && self.rows.is_some());
+            if !show_prints_only {
+                self.prints.copy_to(&mut writer, false)?;
+            }
+            let path = visible(&diff.file_path);
+            if self.color {
+                writeln!(writer, "{}", path.bold().cyan())?;
+            } else {
+                writeln!(writer, "{path}")?;
+            }
+            if show_prints_only {
+                return self.prints.copy_to(&mut writer, true);
+            }
+        }
+
+        let mut summary = ChangeSummary::default();
+        if let Some(rows) = &mut self.rows {
+            let mut separator = false;
+            for change in rows.read()? {
+                let change = change?;
+                if self.changed_rows_only && change.change_type == ChangeType::Unchanged {
+                    continue;
+                }
+                if self.json {
+                    if separator {
+                        writer.write_all(b",")?;
+                    }
+                    write_json_change(&mut writer, &change)?;
+                    separator = true;
+                } else {
+                    DiffFormatter::write_row(
+                        &mut writer,
+                        change.line_number,
+                        &change.content,
+                        &change.change_type,
+                        self.color,
+                    )?;
+                }
+                summary.record(&change);
+            }
+        }
+        if self.json {
+            writer.write_all(br#"],"summary":"#)?;
+            serde_json::to_writer(&mut writer, &summary)?;
+            writer.write_all(b"}")
+        } else {
+            DiffFormatter::write_summary(writer, summary, self.color)
+        }
+    }
+}
+
+pub(crate) struct ReportPrints {
+    records: Option<BufWriter<ScratchSpool>>,
+    budget: ScratchBudget,
+    json: bool,
+    color: bool,
+}
+
+impl ReportPrints {
+    #[allow(dead_code, reason = "CLI report staging")]
+    pub(crate) fn new(budget: &ScratchBudget, json: bool, color: bool) -> Self {
+        Self {
+            records: None,
+            budget: budget.clone(),
+            json,
+            color,
+        }
+    }
+
+    pub(crate) fn push(&mut self, line: &str) -> anyhow::Result<()> {
+        let separator = self.records.is_some();
+        if self.records.is_none() {
+            let spool = ScratchSpool::spool(&std::env::temp_dir(), &self.budget, None)?;
+            self.records = Some(BufWriter::new(spool));
+        }
+        let writer = self.records.as_mut().expect("print spool is open");
+        if self.json || self.color {
+            if self.json && separator {
+                writer.write_all(b",")?;
+            }
+            // Terminal color is decided after processing, since a preview can
+            // show the prints above its change rows without coloring them.
+            serde_json::to_writer(writer, line)?;
+        } else {
+            writeln!(writer, "{line}")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if let Some(records) = &mut self.records {
+            records.flush()?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "CLI report staging")]
+    fn copy_to(&mut self, mut writer: impl Write, color_prints: bool) -> io::Result<()> {
+        let Some(records) = &mut self.records else {
+            return Ok(());
+        };
+        records.rewind()?;
+        if self.color {
+            let reader = io::BufReader::new(records.get_mut());
+            for line in serde_json::Deserializer::from_reader(reader).into_iter::<String>() {
+                let line = line?;
+                if color_prints {
+                    writeln!(writer, "{}", line.white())?;
+                } else {
+                    writeln!(writer, "{line}")?;
+                }
+            }
+        } else {
+            io::copy(records.get_mut(), &mut writer)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct DiffFormatter;
@@ -118,10 +357,7 @@ impl DiffFormatter {
         diff: &FileDiff,
         changes: Option<&mut JsonChanges>,
     ) -> io::Result<()> {
-        writer.write_all(br#"{"path":"#)?;
-        serde_json::to_writer(&mut writer, &diff.file_path)?;
-        writer.write_all(br#","is_streaming":"#)?;
-        serde_json::to_writer(&mut writer, &diff.is_streaming)?;
+        Self::write_json_path(&mut writer, diff)?;
         writer.write_all(br#","printed_lines":"#)?;
         serde_json::to_writer(&mut writer, &diff.printed_lines)?;
         writer.write_all(br#","changes":["#)?;
@@ -142,6 +378,14 @@ impl DiffFormatter {
         writer.write_all(br#"],"summary":"#)?;
         serde_json::to_writer(&mut writer, &summary)?;
         writer.write_all(b"}")
+    }
+
+    fn write_json_path(mut writer: impl Write, diff: &FileDiff) -> io::Result<()> {
+        writer.write_all(br#"{"path":"#)?;
+        serde_json::to_writer(&mut writer, &diff.file_path)?;
+        writer.write_all(br#","is_streaming":"#)?;
+        serde_json::to_writer(&mut writer, &diff.is_streaming)?;
+        Ok(())
     }
 
     /// Auto-detect if we should use colors
@@ -220,100 +464,109 @@ impl DiffFormatter {
 
     pub fn format_file_changes(diff: &FileDiff, context_size: usize) -> String {
         let use_color = Self::should_use_color();
-        let mut output = String::new();
+        let mut output = Vec::new();
         let path = visible(&diff.file_path);
         if use_color {
-            output.push_str(&format!("{}\n", path.bold().cyan()));
+            writeln!(output, "{}", path.bold().cyan()).expect("writing to a Vec cannot fail");
         } else {
-            output.push_str(&format!("{path}\n"));
+            writeln!(output, "{path}").expect("writing to a Vec cannot fail");
         }
 
-        // Check if this is streaming mode (all_lines is empty)
-        let lines_to_show = if diff.is_streaming && diff.all_lines.is_empty() {
-            // Streaming mode: use changes directly without context
-            Self::format_changes_streaming(&diff.changes, context_size)
-        } else {
-            // In-memory mode: use all_lines with context
-            Self::filter_lines_with_context(&diff.all_lines, context_size)
-        };
+        let streaming = diff.is_streaming && diff.all_lines.is_empty();
+        let lines_to_show = Self::filter_lines_with_context(&diff.all_lines, context_size).chain(
+            Self::format_changes_streaming(if streaming { &diff.changes } else { &[] }),
+        );
 
         for (line_num, content, change_type) in lines_to_show {
             // Special handling for "..." placeholder
             if line_num == 0 && content == "..." {
                 if use_color {
-                    output.push_str(&format!("{}\n", "...".dimmed()));
+                    writeln!(output, "{}", "...".dimmed()).expect("writing to a Vec cannot fail");
                 } else {
-                    output.push_str("...\n");
+                    output.extend_from_slice(b"...\n");
                 }
                 continue;
             }
 
-            let content = visible(&content);
-            let indicator = match change_type {
-                ChangeType::Unchanged => "=",
-                ChangeType::Modified => "~",
-                ChangeType::Added => "+",
-                ChangeType::Deleted => "-",
-            };
-
-            if use_color {
-                let colored_line = match change_type {
-                    ChangeType::Unchanged => format!(
-                        "L{}: {} {}\n",
-                        line_num,
-                        indicator.dimmed(),
-                        content.dimmed()
-                    ),
-                    ChangeType::Modified => format!(
-                        "L{}: {} {}\n",
-                        line_num,
-                        indicator.yellow().bold(),
-                        content.yellow().bold()
-                    ),
-                    ChangeType::Added => format!(
-                        "L{}: {} {}\n",
-                        line_num,
-                        indicator.green().bold(),
-                        content.green().bold()
-                    ),
-                    ChangeType::Deleted => format!(
-                        "L{}: {} {}\n",
-                        line_num,
-                        indicator.red().bold(),
-                        content.red()
-                    ),
-                };
-                output.push_str(&colored_line);
-            } else {
-                output.push_str(&format!("L{}: {} {}\n", line_num, indicator, content));
-            }
+            Self::write_row(&mut output, line_num, content, &change_type, use_color)
+                .expect("writing to a Vec cannot fail");
         }
+        let mut summary = ChangeSummary::default();
+        for change in &diff.changes {
+            summary.record(change);
+        }
+        Self::write_summary(&mut output, summary, use_color).expect("writing to a Vec cannot fail");
+        String::from_utf8(output).expect("report text is UTF-8")
+    }
 
-        // Summary
-        let modified_count = diff
-            .changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Modified)
-            .count();
-        let added_count = diff
-            .changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Added)
-            .count();
-        let deleted_count = diff
-            .changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Deleted)
-            .count();
-        let total = modified_count + added_count + deleted_count;
+    fn write_row(
+        mut output: impl Write,
+        line_num: usize,
+        content: &str,
+        change_type: &ChangeType,
+        use_color: bool,
+    ) -> io::Result<()> {
+        let content = visible(content);
+        let indicator = match change_type {
+            ChangeType::Unchanged => "=",
+            ChangeType::Modified => "~",
+            ChangeType::Added => "+",
+            ChangeType::Deleted => "-",
+        };
 
         if use_color {
-            output.push_str(&format!(
+            let colored_line = match change_type {
+                ChangeType::Unchanged => format!(
+                    "L{}: {} {}\n",
+                    line_num,
+                    indicator.dimmed(),
+                    content.dimmed()
+                ),
+                ChangeType::Modified => format!(
+                    "L{}: {} {}\n",
+                    line_num,
+                    indicator.yellow().bold(),
+                    content.yellow().bold()
+                ),
+                ChangeType::Added => format!(
+                    "L{}: {} {}\n",
+                    line_num,
+                    indicator.green().bold(),
+                    content.green().bold()
+                ),
+                ChangeType::Deleted => format!(
+                    "L{}: {} {}\n",
+                    line_num,
+                    indicator.red().bold(),
+                    content.red()
+                ),
+            };
+            output.write_all(colored_line.as_bytes())?;
+        } else {
+            writeln!(output, "L{line_num}: {indicator} {content}")?;
+        }
+        Ok(())
+    }
+
+    fn write_summary(
+        mut output: impl Write,
+        summary: ChangeSummary,
+        use_color: bool,
+    ) -> io::Result<()> {
+        let ChangeSummary {
+            total,
+            modified: modified_count,
+            added: added_count,
+            deleted: deleted_count,
+        } = summary;
+        if use_color {
+            write!(
+                output,
                 "\nTotal: {} change",
                 total.to_string().bold().white()
-            ));
+            )?;
             if total != 1 {
-                output.push('s');
+                output.write_all(b"s")?;
             }
             let mut parts = Vec::new();
             if modified_count > 0 {
@@ -326,117 +579,77 @@ impl DiffFormatter {
                 parts.push(format!("{} {}", deleted_count, "deleted".red()));
             }
             if !parts.is_empty() {
-                output.push_str(&format!(" ({})", parts.join(", ")));
+                write!(output, " ({})", parts.join(", "))?;
             }
-            output.push('\n');
+            output.write_all(b"\n")?;
         } else {
-            output.push_str(&format!("\nTotal: {} changes", total));
+            write!(output, "\nTotal: {} changes", total)?;
             if modified_count > 0 || added_count > 0 || deleted_count > 0 {
-                output.push_str(&format!(
+                write!(
+                    output,
                     " ({} modified, {} added, {} deleted)",
                     modified_count, added_count, deleted_count
-                ));
+                )?;
             }
-            output.push('\n');
+            output.write_all(b"\n")?;
         }
 
-        output
+        Ok(())
     }
 
-    /// Filter lines to show only changed lines with context, grouping close changes
+    /// Merge overlapping context ranges and borrow the rows they cover.
     fn filter_lines_with_context(
         lines: &[(usize, String, ChangeType)],
         context_size: usize,
-    ) -> Vec<(usize, String, ChangeType)> {
-        if context_size == 0 {
-            // Show only changed lines
-            return lines
-                .iter()
-                .filter(|(_, _, ct)| *ct != ChangeType::Unchanged)
-                .cloned()
-                .collect();
-        }
-
-        // Find indices of all changed lines
-        let changed_indices: Vec<usize> = lines
+    ) -> impl Iterator<Item = (usize, &str, ChangeType)> {
+        let mut changed = lines
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, ct))| *ct != ChangeType::Unchanged)
-            .map(|(i, _)| i)
-            .collect();
-
-        if changed_indices.is_empty() {
-            return Vec::new();
-        }
-
-        // Group changes that are close to each other
-        // Two changes are in the same group if they're within (context_size * 2 + 1) lines
-        let group_threshold = context_size * 2 + 1;
-        let mut groups: Vec<Vec<usize>> = vec![vec![changed_indices[0]]];
-
-        for &idx in &changed_indices[1..] {
-            // SAFETY: groups is always non-empty because we return early above if changed_indices is empty,
-            // and we initialize groups with vec![changed_indices[0]].
-            // Each group is also always non-empty because we only push non-empty vectors.
-            let last_group = groups.last_mut().unwrap();
-            let last_idx = *last_group.last().unwrap();
-
-            // If this change is close to the last change in the group, add to the same group
-            if idx.saturating_sub(last_idx) <= group_threshold {
-                last_group.push(idx);
-            } else {
-                // Otherwise start a new group
-                groups.push(vec![idx]);
+            .filter(|(_, (_, _, kind))| *kind != ChangeType::Unchanged)
+            .map(|(index, _)| index)
+            .peekable();
+        let mut previous_end = None;
+        std::iter::from_fn(move || {
+            let first = changed.next()?;
+            let start = first.saturating_sub(context_size);
+            let end_for = |index: usize| {
+                index
+                    .saturating_add(context_size)
+                    .saturating_add(1)
+                    .min(lines.len())
+            };
+            let mut end = end_for(first);
+            while let Some(&next) = changed
+                .peek()
+                .filter(|&&next| next.saturating_sub(context_size) <= end)
+            {
+                changed.next();
+                end = end_for(next);
             }
-        }
-
-        // Build the result by including context around each group
-        let mut result = Vec::new();
-        let mut last_included_end = None;
-
-        for group in groups.iter() {
-            // SAFETY: Each group is always non-empty (created as vec![idx] or via push)
-            let group_start = *group.first().unwrap();
-            let group_end = *group.last().unwrap();
-
-            // Calculate the range to include (with context)
-            let start = group_start.saturating_sub(context_size);
-            let end = (group_end + context_size + 1).min(lines.len());
-
-            // Add "..." between distant groups (but not before the first group)
-            if let Some(last_end) = last_included_end {
-                // If there's a gap between groups and it's more than context_size lines
-                if start > last_end + context_size {
-                    // Insert a placeholder for "..."
-                    result.push((0, "...".to_string(), ChangeType::Unchanged));
-                }
-            }
-
-            // Add all lines in this group's range
-            for i in start..end {
-                if let Some(line) = lines.get(i) {
-                    result.push(line.clone());
-                }
-            }
-
-            last_included_end = Some(end);
-        }
-
-        result
+            let ellipsis = context_size != 0
+                && previous_end
+                    .is_some_and(|last_end: usize| start > last_end.saturating_add(context_size));
+            previous_end = Some(end);
+            Some(
+                ellipsis
+                    .then_some((0, "...", ChangeType::Unchanged))
+                    .into_iter()
+                    .chain(
+                        lines[start..end].iter().map(|(number, content, kind)| {
+                            (*number, content.as_str(), kind.clone())
+                        }),
+                    ),
+            )
+        })
+        .flatten()
     }
 
-    /// Format changes in streaming mode (without storing all lines)
-    /// For Chunk 6: Simple diff showing only changed lines without context
     fn format_changes_streaming(
         changes: &[crate::file_processor::LineChange],
-        _context_size: usize,
-    ) -> Vec<(usize, String, ChangeType)> {
-        // In streaming mode (Chunk 6), we show only changed lines without context
-        // This saves memory for large files
+    ) -> impl Iterator<Item = (usize, &str, ChangeType)> {
         changes
             .iter()
-            .map(|c| (c.line_number, c.content.clone(), c.change_type.clone()))
-            .collect()
+            .map(|c| (c.line_number, c.content.as_str(), c.change_type.clone()))
     }
 
     /// Format operation history
@@ -500,6 +713,22 @@ impl DiffFormatter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn change_records_reject_invalid_or_truncated_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let budget = ScratchBudget::default();
+        for (row, is_eof) in [
+            (br#"[1,"Modified","text""#.as_slice(), true),
+            (br#"[1,"Unknown","text",null]"#.as_slice(), false),
+        ] {
+            let spool = ScratchSpool::spool(temp.path(), &budget, None).unwrap();
+            let mut records = ChangeRecords::new(spool);
+            records.writer.write_all(row).unwrap();
+            let error = records.read().unwrap().next().unwrap().unwrap_err();
+            assert_eq!(error.is_eof(), is_eof);
+        }
+    }
+
     use super::*;
     use crate::backup_manager::{BackupMetadata, FileBackup};
     use crate::file_processor::{ChangeType, FileDiff, LineChange};
@@ -813,7 +1042,7 @@ mod tests {
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
 
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 0);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 0).collect::<Vec<_>>();
 
         // Should only return changed lines
         assert_eq!(result.len(), 1);
@@ -825,7 +1054,7 @@ mod tests {
     #[test]
     fn test_filter_lines_with_context_empty_input() {
         let all_lines = vec![];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -837,7 +1066,7 @@ mod tests {
             (2, "line 2".to_string(), ChangeType::Unchanged),
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -851,7 +1080,7 @@ mod tests {
             (4, "modified 2".to_string(), ChangeType::Modified),
             (5, "line 5".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // With context_size=1, threshold is 1*2+1=3
         // Changes at indices 1 and 3 are within threshold (3-1=2 <= 3)
@@ -869,10 +1098,10 @@ mod tests {
             (5, "line 5".to_string(), ChangeType::Unchanged),
             (6, "line 6".to_string(), ChangeType::Modified),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should contain "..." for distant groups
-        let has_ellipsis = result.iter().any(|(_, content, _)| content == "...");
+        let has_ellipsis = result.iter().any(|(_, content, _)| *content == "...");
         assert!(
             has_ellipsis,
             "Expected '...' placeholder in result for distant groups"
@@ -895,7 +1124,7 @@ mod tests {
                 old_content: None,
             },
         ];
-        let result = DiffFormatter::format_changes_streaming(&changes, 2);
+        let result = DiffFormatter::format_changes_streaming(&changes).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].0, 1);
@@ -909,7 +1138,7 @@ mod tests {
     #[test]
     fn test_format_changes_streaming_empty() {
         let changes = vec![];
-        let result = DiffFormatter::format_changes_streaming(&changes, 2);
+        let result = DiffFormatter::format_changes_streaming(&changes).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -1041,7 +1270,7 @@ mod tests {
             (3, "line 3".to_string(), ChangeType::Unchanged),
             (4, "last modified".to_string(), ChangeType::Modified),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should handle boundaries correctly
         assert!(!result.is_empty());
@@ -1058,13 +1287,13 @@ mod tests {
             (2, "modified".to_string(), ChangeType::Modified),
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should include the change and context
         assert!(!result.is_empty());
         let has_modified = result
             .iter()
-            .any(|(_, content, ct)| content == "modified" && *ct == ChangeType::Modified);
+            .any(|(_, content, ct)| *content == "modified" && *ct == ChangeType::Modified);
         assert!(has_modified);
     }
 
@@ -1077,7 +1306,7 @@ mod tests {
             (4, "line 4".to_string(), ChangeType::Unchanged),
             (5, "line 5".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 10);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 10).collect::<Vec<_>>();
 
         // With large context, should include most/all lines
         assert!(result.len() >= 3); // At minimum: the change and some context

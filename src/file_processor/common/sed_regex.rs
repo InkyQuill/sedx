@@ -22,6 +22,17 @@ pub(crate) fn bytes(text: &str) -> Vec<u8> {
     text.chars().map(|ch| ch as u8).collect()
 }
 
+fn search_buffer(text: &str) -> Vec<u8> {
+    // The native regex engine appends a temporary NUL terminator.
+    let mut buffer = Vec::with_capacity(text.len() + 1);
+    if text.is_ascii() {
+        buffer.extend_from_slice(text.as_bytes());
+    } else {
+        buffer.extend(text.chars().map(|ch| ch as u8));
+    }
+    buffer
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextKind {
     Pattern,
@@ -274,7 +285,7 @@ impl Engine {
             Some(pattern.occurrence),
         )?;
         let regex = &state.compile(&selected.key, extended)?.regex;
-        Ok(regex.search(&mut bytes(line), 0)?.is_some())
+        Ok(regex.search(&mut search_buffer(line), 0)?.is_some())
     }
 
     pub(super) fn record_error(&self, error: anyhow::Error) {
@@ -289,7 +300,7 @@ impl Engine {
         flags: &SubstitutionFlags,
         extended: bool,
         origins: &mut Origins,
-    ) -> Result<(String, bool)> {
+    ) -> Result<Option<String>> {
         let mut state = self.state();
         let replacement = state.replacement(replacement)?;
         let mut history = self.previous.lock();
@@ -309,7 +320,7 @@ impl Engine {
             replacement.validate(regex.groups)?;
             history.prepared_addresses.insert(address);
         }
-        let mut input = bytes(line);
+        let mut input = search_buffer(line);
         let mut output = String::new();
         let mut edits = Vec::new();
         let mut start = 0;
@@ -360,11 +371,11 @@ impl Engine {
             }
         }
         if count < flags.nth.unwrap_or(1).max(1) {
-            return Ok((line.to_owned(), false));
+            return Ok(None);
         }
         output.extend(input[copied..].iter().copied().map(char::from));
         origins.substitute(&edits);
-        Ok((output, true))
+        Ok(Some(output))
     }
 }
 

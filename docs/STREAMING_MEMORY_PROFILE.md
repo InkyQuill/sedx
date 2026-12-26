@@ -60,6 +60,8 @@ Absent an address, each command operates on every input line.
 | Delete | `/foo/d` | The slashes enclose an address pattern. `d` removes each matching line. The first line and each eighth line after it match. |
 | Group | `{s/foo/bar/g; s/bar/baz/g;}` | Braces group the commands. Semicolons separate them. Each marked line starts with `foo` and passes through `bar` to `baz`. The first line and each eighth line after it are marked. |
 | Long | `s/foo/bar/g` | Same as miss, with wider records. |
+| Long match | `s/foo/bar/g` | Every wide record starts with `foo`, which changes to `bar`. |
+| Long bytes | `s/foo/bar/g` | Same as long match, with NUL and byte `FF` in the payload. |
 
 In each substitution, `s` is the replacement command, the slashes delimit
 the pattern, replacement and flags, and `g` applies the replacement to every
@@ -217,3 +219,195 @@ Keeping change reporting bounded is the first target for reducing peak RSS
 on densely edited files. Long records are a separate target. Review copies
 of the pattern space and line buffers before choosing an optimization for
 that workload.
+
+## Bounded report staging
+
+The follow-up compares Linux release builds from the same worktree base
+(`26b34a15879003759fc7a72d9a98cd782cf3c849`) and the report staging change.
+Runs used Linux 7.4.0-2-cachyos, Rust 1.100.1, GNU sed 4.10, and disk-backed
+Btrfs scratch. The [follow-up data](streaming-report-results.csv) includes
+RSS, elapsed and CPU time, throughput, block I/O, sampled peak scratch
+allocation and logical size, exit status, and file verification. Measured
+runs sent stdout to a sink. Exact report comparisons ran separately.
+
+Repeat the following with each release binary. The standard context is two
+lines. Repeat the 10 MB command with `--no-context` and `--context 7`.
+The small processor controls use `--processors memory auto --probe` at 10 MB.
+
+```sh
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --short --bytes 100000 500000 2000000 --workloads miss dense print \
+  --reports text json --modes preview --gnu --repeats 2
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 10000000 --workloads dense delete group --reports text json \
+  --modes preview apply backup --gnu
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 100000000 --workloads miss rare dense delete group print \
+  --reports text json --modes preview --gnu
+python3 tests/tools/memory_profile.py --binary "$SEDX" --scratch "$SCRATCH" \
+  --bytes 1000000000 --workloads miss dense delete group \
+  --modes preview --max-as-mib 1024 --gnu
+```
+
+With `--short`, a marked record is `a` plus LF. The dense script `s/a/b/g`
+uses `s` for substitution, slashes for the pattern and replacement fields,
+and `g` to replace every match. Each `a` becomes `b`, with the same LF.
+The print case uses `-n p`. The flag disables automatic printing and
+`p` explicitly emits each line once, so the file bytes and the printed
+records both correspond to the original input. The no-match case uses
+the dense script with `-\n` records. GNU sed and SedX matched those
+expectations.
+
+Median peak RSS in KiB over two repeats on short records is shown as
+base → updated. The no-match controls stayed between 13,812 and 14,380 KiB
+across the two report formats and all three sizes.
+
+| Workload and format | 50,000 records | 250,000 records | 1,000,000 records |
+| --- | ---: | ---: | ---: |
+| Dense, text | 15,476 → 13,888 | 53,974 → 13,912 | 200,976 → 13,916 |
+| Dense, JSON | 14,124 → 13,888 | 36,686 → 13,912 | 130,396 → 13,916 |
+| Quiet print, text | 14,124 → 13,754 | 18,656 → 13,800 | 59,202 → 13,916 |
+| Quiet print, JSON | 14,124 → 13,888 | 18,462 → 13,912 | 59,242 → 13,784 |
+
+For 1 GB text previews under the same 1 GiB virtual address limit,
+the base completed the miss control at 14,204 KiB RSS and exhausted the
+limit on the dense, delete, and group runs. The updated binary completed
+all four at 14,224, 14,088, 14,228, and 14,228 KiB respectively, with
+identical input bytes after preview. Its elapsed times were 8.127, 14.442,
+9.127, and 19.071 seconds. The dense preview sampled about 3.03 GB of
+simultaneously live logical scratch data, including the rewritten bytes
+and the report. The sampling interval can miss allocations. The updated
+processor still needs disk space proportional to the complete report.
+
+### Serialized bytes
+
+A separate Linux write trace counted successful `write` and `writev` bytes
+per scratch inode. Counts cover 250,000 copies of `a\n` in JSON preview.
+The delete script `/a/d` addresses each record containing `a` and deletes
+it. The grouped script `{s/a/b/;s/b/c/;}` applies two substitutions in
+order, producing `c\n` per input record. Here each record has one match,
+so the substitutions need no global flag. The final report byte counts
+include the run's absolute input path. `--capture-report` measures the
+final report separately from the sampled scratch totals.
+
+| Workload | Change bytes, base → updated | Pattern edit bytes, base → updated | Print bytes, base → updated | Final report bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Dense substitution | 19,638,895 → 6,638,895 | 0 → 0 | 0 → 0 | 19,889,130 |
+| Delete every record | 19,638,895 → 6,638,895 | 25,777,785 → 0 | 0 → 0 | 19,889,128 |
+| Grouped substitution | 19,638,895 → 6,638,895 | 0 → 0 | 0 → 0 | 19,889,140 |
+| Quiet print | 0 → 0 | 37,833,350 → 0 | 0 → 999,999 | 1,000,220 |
+
+To reproduce the per-stream counts with a syscall tracer, keep `TMPDIR`
+and the input parent as two directories on the same filesystem and trace
+successful writes to their scratch inodes. The first payload identifies
+the stream. Change records start with the `line_number` field on the base
+and with a JSON array on the updated build. Pattern edits start with the
+`input` field. The JSON batch starts with the `expression` field and the
+print fragment starts with a JSON string. Count rewritten file bytes
+separately. The cycle spool now holds positional records, and the batch
+formatter reads them directly. Ordinary deletes already have source
+coordinates in those records. An unconditional quiet print emits exactly
+one physical record per input record and needs no separate origin index.
+
+The follow-up does not repeat the historical 10 GB and 100 GB runs or
+every report and operation combination at 1 GB. Those runs require a
+larger disk and time budget. The matrix at 10 MB covers preview, apply,
+and backup, both report formats, and all three context settings.
+
+## Long-record copies
+
+Compared Linux release builds from `26b34a15879003759fc7a72d9a98cd782cf3c849`
+and the commit containing this section. The runs used Rust 1.100.1, the
+local NVMe, GNU sed 4.10, the C locale and SedX's BRE mode. Each cell compares three
+fresh runs with default report context. The runner verified every fixture
+against GNU sed, checked processor selection separately and compared the
+full file hash after preview or apply.
+
+Build each revision with `cargo build --locked --release --bin sedx`.
+Set `BIN` to the corresponding absolute binary path and `SCRATCH` to
+a private disk-backed directory, then run the same series for both builds.
+
+```bash
+args=(--binary "$BIN" --scratch "$SCRATCH" --processors streaming
+      --modes preview apply --repeats 3 --gnu --probe)
+for width in 100000 1000000 10000000 100000000; do
+  python3 tests/tools/memory_profile.py "${args[@]}" --bytes 100000000 \
+    --workloads long --line-bytes "$width"
+done
+for width in 500001 2000001 8000001; do
+  python3 tests/tools/memory_profile.py "${args[@]}" --bytes "$width" \
+    --workloads long --line-bytes "$width"
+done
+python3 tests/tools/memory_profile.py "${args[@]}" --bytes 100000000 --workloads miss rare
+python3 tests/tools/memory_profile.py "${args[@]}" --bytes 10000000 \
+  --line-bytes 10000000 --workloads long-match long-bytes
+```
+
+Arrows give baseline → updated. RSS uses the median and, for the fixed-size
+long-record series, the minimum and maximum. The runner polls for exit every
+100 ms. For single-record runs near that interval, CPU time is more useful
+than elapsed time for comparing the builds.
+
+| Workload | Record bytes | Mode | Peak RSS (KiB) | Elapsed (s) | Input (MB/s) | CPU (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Fixed 100 MB | 100,000 | preview | 14,160 [14,160–14,160] → 14,196 [14,196–14,196] | 0.804 → 0.603 | 124.4 → 165.9 | 0.703 → 0.593 |
+| Fixed 100 MB | 100,000 | apply | 14,160 [14,160–14,160] → 14,196 [14,196–14,196] | 0.804 → 0.804 | 124.4 → 124.3 | 0.732 → 0.751 |
+| Fixed 100 MB | 1,000,000 | preview | 14,728 [14,560–14,848] → 13,916 [13,916–14,636] | 0.804 → 0.906 | 124.4 → 110.4 | 0.702 → 0.848 |
+| Fixed 100 MB | 1,000,000 | apply | 14,440 [14,412–14,688] → 13,916 [13,916–13,916] | 0.804 → 0.703 | 124.4 → 142.2 | 0.745 → 0.673 |
+| Fixed 100 MB | 10,000,000 | preview | 93,884 [93,580–94,192] → 72,740 [72,588–72,908] | 0.804 → 0.603 | 124.3 → 165.9 | 0.745 → 0.595 |
+| Fixed 100 MB | 10,000,000 | apply | 93,960 [93,952–94,508] → 73,316 [73,132–73,396] | 0.805 → 0.703 | 124.3 → 142.2 | 0.773 → 0.622 |
+| Fixed 100 MB | 100,000,000 | preview | 493,844 [493,440–494,140] → 202,020 [202,008–202,992] | 0.804 → 0.703 | 124.4 → 142.2 | 0.744 → 0.603 |
+| Fixed 100 MB | 100,000,000 | apply | 493,724 [493,644–493,864] → 201,504 [201,236–203,036] | 0.803 → 0.703 | 124.5 → 142.2 | 0.767 → 0.651 |
+| Single record | 500,001 | preview | 13,848 → 14,140 | 0.101 → 0.101 | 4.9 → 4.9 | 0.006 → 0.005 |
+| Single record | 500,001 | apply | 13,828 → 14,140 | 0.101 → 0.101 | 4.9 → 4.9 | 0.006 → 0.005 |
+| Single record | 2,000,001 | preview | 15,644 → 13,960 | 0.101 → 0.101 | 19.8 → 19.8 | 0.018 → 0.014 |
+| Single record | 2,000,001 | apply | 14,832 → 13,960 | 0.101 → 0.101 | 19.8 → 19.8 | 0.019 → 0.015 |
+| Single record | 8,000,001 | preview | 44,296 → 21,256 | 0.101 → 0.101 | 79.0 → 79.1 | 0.061 → 0.051 |
+| Single record | 8,000,001 | apply | 44,124 → 21,252 | 0.101 → 0.101 | 79.0 → 79.0 | 0.068 → 0.054 |
+| miss | 1,000 | preview | 14,032 → 14,132 | 0.803 → 0.703 | 124.5 → 142.2 | 0.759 → 0.688 |
+| miss | 1,000 | apply | 14,032 → 14,132 | 0.904 → 0.804 | 110.6 → 124.4 | 0.798 → 0.700 |
+| rare | 1,000 | preview | 14,032 → 14,132 | 0.803 → 0.703 | 124.5 → 142.2 | 0.738 → 0.634 |
+| rare | 1,000 | apply | 14,032 → 14,132 | 1.106 → 1.005 | 90.4 → 99.5 | 1.036 → 0.907 |
+| long-match | 10,000,000 | preview | 58,000 → 58,556 | 0.202 → 0.202 | 49.6 → 49.6 | 0.126 → 0.114 |
+| long-match | 10,000,000 | apply | 58,480 → 58,404 | 0.202 → 0.202 | 49.6 → 49.6 | 0.150 → 0.137 |
+| long-bytes | 10,000,000 | preview | 71,672 → 72,008 | 0.202 → 0.202 | 49.6 → 49.6 | 0.153 → 0.158 |
+| long-bytes | 10,000,000 | apply | 71,688 → 72,424 | 0.202 → 0.202 | 49.6 → 49.5 | 0.176 → 0.182 |
+
+The 10 MB and 100 MB fixed-size RSS ranges are disjoint in both modes.
+At 100 MB per record the preview and apply medians fell by about 59%.
+The 1 KB controls used about 100 KiB more RSS and had higher throughput
+in both modes. The 1 MB preview had a slower median in this series,
+while its apply was faster. Five alternating repeats of the baseline and
+updated 1 MB preview, using the same options with `--modes preview --repeats 1`,
+gave median elapsed times of 0.804 → 0.703 s and median throughput of
+124.4 → 142.3 MB/s. The ranges overlapped. For the 10 MB high-byte match,
+median RSS rose by about 1% in apply and the measured elapsed median
+remained 0.202 s in both builds.
+
+The pattern now borrows the original record until it changes. A missed
+substitution leaves it in place. The ASCII byte path transfers the read
+buffer into the source record and writes the payload directly. The native
+regex still receives a NUL-terminated search buffer. Lookahead still holds
+one owned record, and changed records and retained report context can
+require their own text. High bytes still use the reversible stored form.
+
+### Origin allocations
+
+A separate instrumented preview run counted calls and requested vector
+capacity in `Origins::input` and `Origins::sources`. It used the same
+substitution and locale as the RSS runs, with LF-terminated records filled
+with `x`. To reproduce, add counters for the capacities returned by each
+method, multiplied by the size of its element, and print the totals after
+the streaming cycle loop. Single-record previews exercise the same sites
+as multi-record previews for this workload.
+
+| Fixture | Input anchors (bytes), both builds | Source vector calls, base → updated | Source vector capacity (bytes), base → updated |
+| --- | ---: | ---: | ---: |
+| 100,000 records of 1,000 bytes | 1,600,000 | 100,000 → 0 | 6,400,000 → 0 |
+| One record of 10,000,000 bytes | 16 | 1 → 0 | 64 → 0 |
+
+These are cumulative capacities requested by the two sites. They exclude
+allocator overhead and allocations for commands that combine records.
+Source lists for unchanged rows can be skipped. An ordinary input anchor
+still requests 16 bytes, so changing the anchor representation would
+primarily target per-record allocation traffic on short records.
