@@ -33,7 +33,7 @@ use logger::init_debug_logging;
 use parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode};
@@ -90,7 +90,14 @@ fn run() -> Result<ExitCode> {
                     start_debug_logging(&config)?;
                     emit_compatibility_warnings(&expression, regex_flavor, &config);
                 }
-                return execute_stdin(&expression, &parser, regex_flavor, quiet, dry_run);
+                return execute_stdin(
+                    &expression,
+                    &parser,
+                    regex_flavor,
+                    quiet,
+                    dry_run,
+                    no_streaming,
+                );
             } else {
                 let config = match backup_manager::sedx_home()
                     .and_then(|home| config::read_config_at(&home))
@@ -190,26 +197,34 @@ fn execute_stdin(
     regex_flavor: RegexFlavor,
     quiet: bool,
     dry_run: bool,
+    no_streaming: bool,
 ) -> Result<ExitCode> {
     let commands = parser
         .parse(expression)
         .context("Failed to parse expression")?;
 
-    let parents = path_policy::validate_script(&commands)?;
-    let mut input = Vec::new();
-    io::stdin().read_to_end(&mut input)?;
-
-    let mut processor = file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
     let mut outputs = WriteOutputs::default();
-    outputs.set_script_parents(parents);
-    processor.set_write_outputs(outputs);
-    processor.set_input_display_name("-");
-    processor.set_no_default_output(quiet);
-    processor.set_dry_run(dry_run);
-
-    let (output, quit_status) = processor.apply_stdin_with_status(&input)?;
-    io::stdout().lock().write_all(&output)?;
-    Ok(ExitCode::from(quit_status.unwrap_or_default()))
+    outputs.set_script_parents(path_policy::validate_script(&commands)?);
+    let status = if !no_streaming && can_use_streaming(&commands) {
+        let status = file_processor::StreamProcessor::with_regex_flavor(commands, regex_flavor)
+            .with_no_default_output(quiet)
+            .with_dry_run(dry_run)
+            .with_write_outputs(outputs.clone())
+            .process_stdin(io::stdin().lock(), io::stdout().lock())?;
+        outputs.flush()?;
+        status
+    } else {
+        let mut processor =
+            file_processor::FileProcessor::with_regex_flavor(commands, regex_flavor);
+        processor.set_write_outputs(outputs);
+        processor.set_input_display_name("-");
+        processor.set_no_default_output(quiet);
+        processor.set_dry_run(dry_run);
+        let (output, status) = processor.apply_stdin_reader_with_status(io::stdin().lock())?;
+        io::stdout().lock().write_all(&output)?;
+        status
+    };
+    Ok(ExitCode::from(status.unwrap_or_default()))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -789,13 +789,13 @@ impl RangeState {
     pub(super) fn visit(
         &mut self,
         address: CommandAddress<'_>,
-        engine: &SubstitutionEngine,
-        context: &AddressContext<'_>,
-    ) -> RangeMatch {
+        line: usize,
+        mut matches: impl FnMut(&Address) -> Result<bool>,
+    ) -> Result<RangeMatch> {
         let (start, mut end) = match address {
-            CommandAddress::Any => return RangeMatch::End,
+            CommandAddress::Any => return Ok(RangeMatch::End),
             CommandAddress::Single(address) => {
-                return RangeMatch::single(engine.matches_address(address, context));
+                return Ok(RangeMatch::single(matches(address)?));
             }
             CommandAddress::Range(start, end) => (start, end),
         };
@@ -804,37 +804,36 @@ impl RangeState {
             end = inner;
             negated = !negated;
         }
-        let selected = self.visit_range(start, end, engine, context);
-        if selected == negated {
+        let selected = self.visit_range(start, end, line, &mut matches)?;
+        Ok(if selected == negated {
             RangeMatch::Outside
         } else if matches!(self, Self::Open { .. }) {
             RangeMatch::Inside
         } else {
             RangeMatch::End
-        }
+        })
     }
 
     fn visit_range(
         &mut self,
         start: &Address,
         end: &Address,
-        engine: &SubstitutionEngine,
-        context: &AddressContext<'_>,
-    ) -> bool {
-        let line = context.line_number;
+        line: usize,
+        matches: &mut impl FnMut(&Address) -> Result<bool>,
+    ) -> Result<bool> {
         if let (Address::LineNumber(first), Address::Relative { offset, .. }) = (start, end)
             && *offset < 0
         {
             if line < first.saturating_add_signed(*offset) || line > *first {
                 *self = Self::Closed;
-                return false;
+                return Ok(false);
             }
             *self = if line == *first {
                 Self::Closed
             } else {
                 Self::Open { target: None }
             };
-            return true;
+            return Ok(true);
         }
 
         let mut opened_now = false;
@@ -843,10 +842,10 @@ impl RangeState {
                 Address::LineNumber(first) => matches!(self, Self::Initial) && line >= *first,
                 // The special 0,/regex/ range starts open before the first visit.
                 Address::FirstLine => matches!(self, Self::Initial),
-                _ => engine.matches_address(start, context),
+                _ => matches(start)?,
             };
             if !opens {
-                return false;
+                return Ok(false);
             }
             let target = match end {
                 Address::Relative { offset, .. } => Some(line.saturating_add_signed(*offset)),
@@ -866,8 +865,8 @@ impl RangeState {
             }
             // On a fresh opening past the end, include this visit only if
             // the start itself matches (as opposed to a skipped numeric start).
-            return line <= *last
-                || opened_now && !matches!(start, Address::LineNumber(first) if line != *first);
+            return Ok(line <= *last
+                || opened_now && !matches!(start, Address::LineNumber(first) if line != *first));
         }
 
         let Self::Open { target } = *self else {
@@ -880,12 +879,12 @@ impl RangeState {
             Address::Offset(_) => !opened_now && target.is_some_and(|target| line >= target),
             Address::NextMultiple(_) => target.is_none_or(|target| !opened_now && line >= target),
             _ if end.pattern().is_some() && opened_now => false,
-            _ => engine.matches_address(end, context),
+            _ => matches(end)?,
         };
         if closes {
             *self = Self::Closed;
         }
-        true
+        Ok(true)
     }
 }
 

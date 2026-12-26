@@ -126,7 +126,7 @@ struct Cli {
     /// Request streaming for compatible file operations
     #[arg(long, alias = "force-streaming")]
     #[arg(
-        help = "Request streaming for compatible files regardless of size\nStdin, branching and script file I/O use in-memory processing"
+        help = "Request streaming for compatible files regardless of size\nCompatible stdin scripts stream by default"
     )]
     streaming: bool,
 

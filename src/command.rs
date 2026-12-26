@@ -218,6 +218,16 @@ impl<'a> CommandAddress<'a> {
     }
 }
 
+impl Address {
+    pub(crate) fn needs_input_end(&self) -> bool {
+        match self {
+            Self::LastLine => true,
+            Self::Negated(inner) | Self::RangeEnd(inner) => inner.needs_input_end(),
+            _ => false,
+        }
+    }
+}
+
 impl Command {
     pub(crate) fn output_filename(&self) -> Option<&str> {
         match self {

@@ -39,7 +39,11 @@ values retain their original data.
 
 ## Processing modes
 
-Stdin uses the in-memory processor. File scripts that require branching, auxiliary file I/O or another operation unsupported by streaming also use the in-memory processor, including with `--streaming`. For compatible file scripts the choice is:
+Compatible stdin scripts stream by default. SedX writes completed output lines while the input is open and stops reading when the script quits. A reached last-line address can wait for more input or EOF. Commands that read another line can also wait for that input.
+
+`--no-streaming` or a script that requires an unsupported streaming operation, such as branching or reading an auxiliary file, selects the in-memory processor before reading stdin. It waits for EOF and retains the input and result in memory. `--streaming` requests streaming where supported.
+
+For compatible file scripts the choice is:
 
 1. `--no-streaming` selects in-memory processing.
 2. `--streaming` or `processing.streaming = true` requests streaming regardless of size. The setting defaults to `true`.

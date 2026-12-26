@@ -975,10 +975,54 @@ impl FileProcessor {
             .map(|(output, _)| output)
     }
 
+    /// Validate the script before consuming stdin, then apply the buffered filter.
+    pub fn apply_stdin_reader_with_status(
+        &mut self,
+        reader: impl Read,
+    ) -> Result<(Vec<u8>, Option<u8>)> {
+        self.sub_engine.validate_patterns(&self.commands)?;
+        let mut entries = Vec::new();
+        flatten_commands(&self.commands, &mut entries);
+        Self::branch_targets(&entries)?;
+        let content = self.read_input(reader)?;
+        self.apply_stdin_content(&content)
+    }
+
+    fn branch_targets(entries: &[(&Command, usize)]) -> Result<Vec<usize>> {
+        let labels: HashMap<_, _> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(pc, (cmd, _))| match cmd {
+                Command::Label { name } => Some((name.as_str(), pc)),
+                _ => None,
+            })
+            .collect();
+        // Resolve every jump before processing, even if its address is never selected.
+        entries
+            .iter()
+            .map(|(cmd, _)| match cmd {
+                Command::Branch { label, .. }
+                | Command::Test { label, .. }
+                | Command::TestFalse { label, .. } => match label {
+                    Some(name) => labels
+                        .get(name.as_str())
+                        .copied()
+                        .with_context(|| format!("Undefined label: {name}")),
+                    None => Ok(entries.len()),
+                },
+                _ => Ok(entries.len()),
+            })
+            .collect()
+    }
+
     /// Apply a script to stdin bytes and return any requested process status.
     pub fn apply_stdin_with_status(&mut self, input: &[u8]) -> Result<(Vec<u8>, Option<u8>)> {
         let content = self.read_input(input)?;
-        let (output, effects) = self.apply_source(&content, None, None)?;
+        self.apply_stdin_content(&content)
+    }
+
+    fn apply_stdin_content(&mut self, content: &str) -> Result<(Vec<u8>, Option<u8>)> {
+        let (output, effects) = self.apply_source(content, None, None)?;
         let result = render_records(&output)?;
         self.write_outputs.flush()?;
         Ok((self.output_bytes(result), effects.quit_status))
@@ -1018,30 +1062,7 @@ impl FileProcessor {
         let commands = self.commands.clone();
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
-        let labels: HashMap<_, _> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(pc, (cmd, _))| match cmd {
-                Command::Label { name } => Some((name.as_str(), pc)),
-                _ => None,
-            })
-            .collect();
-        // Resolve every jump before processing, even if its address is never selected.
-        let branch_targets = entries
-            .iter()
-            .map(|(cmd, _)| match cmd {
-                Command::Branch { label, .. }
-                | Command::Test { label, .. }
-                | Command::TestFalse { label, .. } => match label {
-                    Some(name) => labels
-                        .get(name.as_str())
-                        .copied()
-                        .with_context(|| format!("Undefined label: {name}")),
-                    None => Ok(entries.len()),
-                },
-                _ => Ok(entries.len()),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let branch_targets = Self::branch_targets(&entries)?;
         let mut input_outputs = HashSet::new();
         let mut readers = HashMap::new();
         {
@@ -1157,7 +1178,10 @@ impl FileProcessor {
                     total_lines: Some(state.line_iter.total_lines()),
                     is_last_line: false,
                 };
-                let selection = states[pc].visit(cmd.address(), &self.sub_engine, &context);
+                let selection =
+                    states[pc].visit(cmd.address(), context.line_number, |address| {
+                        Ok(self.sub_engine.matches_address(address, &context))
+                    })?;
                 self.sub_engine.check_search()?;
                 if selection == RangeMatch::Outside {
                     pc = end_index;

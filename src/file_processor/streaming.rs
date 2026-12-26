@@ -351,7 +351,7 @@ pub struct StreamProcessor {
     hold_terminated: bool,
     hold_origins: Origins,
     current_line: usize,
-    current_is_last_line: bool,
+    stdin_output: bool,
     // Sliding window for diff context
     context_buffer: VecDeque<(usize, String, ChangeType)>,
     context_size: usize,
@@ -387,7 +387,7 @@ impl StreamProcessor {
             hold_terminated: true,
             hold_origins: Origins::default(),
             current_line: 0,
-            current_is_last_line: false,
+            stdin_output: false,
             context_buffer: VecDeque::new(),
             context_size: 2,
             context_lines_to_read: 0,
@@ -791,6 +791,13 @@ impl StreamProcessor {
         self.process_stream(reader, writer, source_name, self.collect_changes, None)
     }
 
+    /// Stream filter output without retaining file reports or draining input after quit.
+    pub fn process_stdin(mut self, reader: impl BufRead, writer: impl Write) -> Result<Option<u8>> {
+        self.stdin_output = true;
+        self.process_stream(reader, writer, "-", false, None)
+            .map(|diff| diff.quit_status)
+    }
+
     fn spool_changes(&mut self, changes: &mut Vec<LineChange>) -> Result<()> {
         if let Some(records) = &mut self.change_records {
             if self.sub_engine.byte_mode() {
@@ -850,11 +857,10 @@ impl StreamProcessor {
             }
         }
 
-        let mut lines = std::iter::from_fn(|| read_source_line(&mut reader, byte_mode)).peekable();
         let mut reported_filename = false;
         let mut unchanged_cycles = true;
 
-        'outer: while let Some(line_result) = lines.next() {
+        'outer: while let Some(line_result) = read_source_line(&mut reader, byte_mode) {
             if collect_changes {
                 self.spool_changes(&mut changes)?;
             }
@@ -863,7 +869,7 @@ impl StreamProcessor {
 
             line_num += 1;
             self.current_line = line_num;
-            self.current_is_last_line = lines.peek().is_none();
+            let mut input_end = None;
 
             let mut pattern_terminated = original_bytes.ends_with('\n');
             let mut pattern_origins = Origins::input(line_num - 1);
@@ -886,14 +892,28 @@ impl StreamProcessor {
 
             let mut next_index = 0;
             while let Some(&(cmd, end_index)) = entries.get(next_index) {
-                let context = AddressContext {
-                    line: &processed_line,
-                    line_number: self.current_line,
-                    total_lines: None,
-                    is_last_line: self.current_is_last_line,
-                };
                 let selection =
-                    range_states[next_index].visit(cmd.address(), &self.sub_engine, &context);
+                    range_states[next_index].visit(cmd.address(), line_num, |address| {
+                        if address.needs_input_end() && input_end.is_none() {
+                            input_end = Some(
+                                reader
+                                    .fill_buf()
+                                    .with_context(|| {
+                                        format!("Failed to read line from {}", source_name)
+                                    })?
+                                    .is_empty(),
+                            );
+                        }
+                        Ok(self.sub_engine.matches_address(
+                            address,
+                            &AddressContext {
+                                line: &processed_line,
+                                line_number: line_num,
+                                total_lines: None,
+                                is_last_line: input_end.unwrap_or(false),
+                            },
+                        ))
+                    })?;
                 self.sub_engine.check_search()?;
                 next_index += 1;
                 if selection == RangeMatch::Outside {
@@ -1020,8 +1040,15 @@ impl StreamProcessor {
                                 .emit(&processed_line, pattern_terminated)
                                 .with_context(|| "Failed to write next output line")?;
                         }
+                        if self.stdin_output {
+                            self.write_appended_lines(
+                                &mut writer,
+                                &mut changes,
+                                &mut appended_after,
+                            )?;
+                        }
                         self.effects.input_read = true;
-                        match lines.next() {
+                        match read_source_line(&mut reader, byte_mode) {
                             Some(next_result) => {
                                 let next_line = next_result.with_context(|| {
                                     format!("Failed to read line from {}", source_name)
@@ -1051,18 +1078,20 @@ impl StreamProcessor {
                                 input_start = line_num;
                                 line_num += 1;
                                 self.current_line = line_num;
-                                self.current_is_last_line = lines.peek().is_none();
+                                input_end = None;
                                 original_bytes = next_line;
                                 pattern_terminated = original_bytes.ends_with('\n');
                                 pattern_origins = Origins::input(line_num - 1);
                                 processed_line = source_line_content(&original_bytes).to_owned();
                                 current_original_line = processed_line.clone();
                                 unchanged_cycles = false;
-                                self.write_appended_lines(
-                                    &mut writer,
-                                    &mut changes,
-                                    &mut appended_after,
-                                )?;
+                                if !self.stdin_output {
+                                    self.write_appended_lines(
+                                        &mut writer,
+                                        &mut changes,
+                                        &mut appended_after,
+                                    )?;
+                                }
                                 pattern_output_line = None;
                                 pattern_prefix.clear();
                                 output_start = writer.next_line;
@@ -1076,14 +1105,14 @@ impl StreamProcessor {
                     }
                     Command::NextAppend { .. } => {
                         self.effects.input_read = true;
-                        match lines.next() {
+                        match read_source_line(&mut reader, byte_mode) {
                             Some(next_result) => {
                                 let next_line = next_result.with_context(|| {
                                     format!("Failed to read line from {}", source_name)
                                 })?;
                                 line_num += 1;
                                 self.current_line = line_num;
-                                self.current_is_last_line = lines.peek().is_none();
+                                input_end = None;
                                 self.write_appended_lines(
                                     &mut writer,
                                     &mut changes,
@@ -1121,15 +1150,23 @@ impl StreamProcessor {
                     Command::List { width, .. } => {
                         self.effects.listed = true;
                         let listed = list_pattern(&processed_line, byte_mode, *width);
-                        if listed.contains('\n') {
-                            self.listing_wraps.push(printed_lines.len());
+                        if self.stdin_output {
+                            writer.emit(&listed, true)?;
+                        } else {
+                            if listed.contains('\n') {
+                                self.listing_wraps.push(printed_lines.len());
+                            }
+                            self.record_print(&mut printed_lines, &listed, true);
                         }
-                        self.record_print(&mut printed_lines, &listed, true);
                     }
                     Command::PrintLineNumber { .. } => {
                         self.effects.metadata = true;
                         let line_number = self.current_line.to_string();
-                        self.record_print(&mut printed_lines, &line_number, false);
+                        if self.stdin_output {
+                            writer.emit(&line_number, true)?;
+                        } else {
+                            self.record_print(&mut printed_lines, &line_number, false);
+                        }
                     }
                     Command::PrintFilename { .. } => {
                         self.effects.metadata = true;
@@ -1141,7 +1178,11 @@ impl StreamProcessor {
                         } else {
                             display_name.to_owned()
                         };
-                        self.record_print(&mut printed_lines, &name, false);
+                        if self.stdin_output {
+                            writer.emit(&name, true)?;
+                        } else {
+                            self.record_print(&mut printed_lines, &name, false);
+                        }
                     }
                     Command::Hold { .. } => {
                         self.hold_space.clone_from(&processed_line);
@@ -1305,7 +1346,7 @@ impl StreamProcessor {
                         .preserves_input(self.no_default_output, &self.commands)
                 {
                     self.flush_buffer_to_changes(&mut changes);
-                    for remaining in lines.by_ref() {
+                    while let Some(remaining) = read_source_line(&mut reader, byte_mode) {
                         let original = remaining
                             .with_context(|| format!("Failed to read line from {}", source_name))?;
                         line_num += 1;
@@ -1345,11 +1386,12 @@ impl StreamProcessor {
         if self.write_outputs.is_none() {
             write_outputs.flush()?;
         }
-        self.preserve_filename_only_input = self.no_default_output
+        self.preserve_filename_only_input = !self.stdin_output
+            && self.no_default_output
             && reported_filename
             && !super::common::contains_quit(&self.commands)
             && unchanged_cycles
-            && lines.peek().is_none();
+            && reader.fill_buf()?.is_empty();
 
         Ok(FileDiff {
             file_path: source_name.to_string(),
@@ -1469,6 +1511,10 @@ impl StreamProcessor {
         origins: &Origins,
     ) -> Result<()> {
         self.effects.selected = true;
+        if self.stdin_output {
+            writer.emit(record.text, record.terminated)?;
+            return Ok(());
+        }
         if self.no_default_output {
             if let (Some(prefixes), Some(output)) =
                 (&mut writer.selected_prefixes, writer.next_line)
