@@ -351,3 +351,13 @@ bash tests/tools/generate_large_files.sh  # Generate large test files
 
 See the [streaming memory profile](../docs/STREAMING_MEMORY_PROFILE.md) for the
 manual Linux peak-RSS benchmark, commands, disk requirements and results.
+
+To compare two Linux release builds on substitutions, run
+`python3 tests/tools/substitution_profile.py BASE CANDIDATE --scratch DIR --malloc`.
+Use an existing scratch directory on disk. The script checks the selected
+processor and compares edited bytes with GNU sed under `LC_ALL=C`. Each JSON
+line reports one combination of dialect, processor, match density, record
+width and replacement type. A warm-up precedes five timed runs per binary.
+The reported RSS peak is sampled from SedX's Linux process status. Metric
+pairs are ordered base, candidate.
+`--malloc` runs a separate allocation profile with glibc's `libmemusage.so`.

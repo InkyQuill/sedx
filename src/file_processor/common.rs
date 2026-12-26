@@ -11,7 +11,7 @@ use regex::Regex;
 pub use sed_regex::PreviousRegex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Preserve mode bits across a caller-supplied rewrite. The processors use their
 /// own open handles directly, so this remains for library callers.
@@ -107,7 +107,7 @@ fn validate_address_pattern(engine: &SubstitutionEngine, address: &Address) -> R
                             .with_context(|| format!("Invalid regex address /{}/", pattern.source))
                     })?;
             } else {
-                engine.address_regex(pattern.source)?;
+                engine.with_address_regex(pattern.source, |_| ())?;
             }
         }
         Address::Negated(inner)
@@ -243,7 +243,28 @@ pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
     }
 }
 
-pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
+/// Immutable command data shared by processors running the same script.
+#[derive(Clone)]
+pub(crate) struct PreparedScript {
+    pub(super) commands: Arc<[Command]>,
+    pub(super) flavor: RegexFlavor,
+}
+
+impl PreparedScript {
+    pub(crate) fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    pub(crate) fn new(mut commands: Vec<Command>, flavor: RegexFlavor) -> Self {
+        store_literals(&mut commands, flavor);
+        Self {
+            commands: commands.into(),
+            flavor,
+        }
+    }
+}
+
+fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
     if flavor == RegexFlavor::PCRE {
         return;
     }
@@ -915,25 +936,32 @@ impl RangeState {
     }
 }
 
-#[derive(Default)]
-struct RegexCache(Mutex<HashMap<String, Regex>>);
+struct TextCache<T>(Mutex<HashMap<String, T>>);
 
-impl RegexCache {
-    fn get_or_compile(
+impl<T> Default for TextCache<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> TextCache<T> {
+    fn with_cached<R>(
         &self,
-        pattern: &str,
-        compile: impl FnOnce() -> Result<Regex>,
-    ) -> Result<Regex> {
-        let mut compiled = self
+        text: &str,
+        prepare: impl FnOnce() -> Result<T>,
+        use_value: impl FnOnce(&T) -> R,
+    ) -> Result<R> {
+        let mut cache = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(regex) = compiled.get(pattern) {
-            return Ok(regex.clone());
+        if let Some(value) = cache.get(text) {
+            return Ok(use_value(value));
         }
-        let regex = compile()?;
-        compiled.insert(pattern.to_owned(), regex.clone());
-        Ok(regex)
+        let value = prepare()?;
+        let result = use_value(&value);
+        cache.insert(text.to_owned(), value);
+        Ok(result)
     }
 }
 
@@ -941,8 +969,9 @@ impl RegexCache {
 pub struct SubstitutionEngine {
     regex_flavor: RegexFlavor,
     sed: sed_regex::Engine,
-    address_regexes: RegexCache,
-    substitution_regexes: [RegexCache; 2],
+    address_regexes: TextCache<Regex>,
+    substitution_regexes: [TextCache<Regex>; 2],
+    replacements: TextCache<String>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     translation_locale: std::cell::OnceCell<locale_regex::Locale>,
 }
@@ -952,8 +981,9 @@ impl SubstitutionEngine {
         Self {
             regex_flavor,
             sed: sed_regex::Engine::default(),
-            address_regexes: RegexCache::default(),
+            address_regexes: TextCache::default(),
             substitution_regexes: Default::default(),
+            replacements: TextCache::default(),
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             translation_locale: std::cell::OnceCell::new(),
         }
@@ -976,17 +1006,32 @@ impl SubstitutionEngine {
         self.sed.check()
     }
 
-    fn address_regex(&self, pattern: &str) -> Result<Regex> {
-        self.address_regexes.get_or_compile(pattern, || {
-            compile_regex_with_context(pattern, self.regex_flavor, false)
-                .with_context(|| format!("Invalid regex address /{pattern}/"))
-        })
+    fn with_address_regex<R>(
+        &self,
+        pattern: &str,
+        use_regex: impl FnOnce(&Regex) -> R,
+    ) -> Result<R> {
+        self.address_regexes.with_cached(
+            pattern,
+            || {
+                compile_regex_with_context(pattern, self.regex_flavor, false)
+                    .with_context(|| format!("Invalid regex address /{pattern}/"))
+            },
+            use_regex,
+        )
     }
 
-    fn substitution_regex(&self, pattern: &str, case_insensitive: bool) -> Result<Regex> {
-        self.substitution_regexes[usize::from(case_insensitive)].get_or_compile(pattern, || {
-            compile_regex_with_context(pattern, self.regex_flavor, case_insensitive)
-        })
+    fn with_substitution_regex<R>(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        use_regex: impl FnOnce(&Regex) -> R,
+    ) -> Result<R> {
+        self.substitution_regexes[usize::from(case_insensitive)].with_cached(
+            pattern,
+            || compile_regex_with_context(pattern, self.regex_flavor, case_insensitive),
+            use_regex,
+        )
     }
 
     /// Test a regex address against the current pattern space.
@@ -994,7 +1039,7 @@ impl SubstitutionEngine {
         if self.byte_mode() {
             return self.sed.matches(pattern, line, self.extended());
         }
-        Ok(self.address_regex(pattern.source)?.is_match(line))
+        self.with_address_regex(pattern.source, |regex| regex.is_match(line))
     }
 
     pub(super) fn matches_address(&self, address: &Address, context: &AddressContext<'_>) -> bool {
@@ -1054,7 +1099,7 @@ impl SubstitutionEngine {
                     }
                 }
                 Command::Substitution { pattern, flags, .. } => {
-                    self.substitution_regex(pattern, flags.case_insensitive)?;
+                    self.with_substitution_regex(pattern, flags.case_insensitive, |_| ())?;
                 }
                 Command::Append { text, .. }
                 | Command::Change { text, .. }
@@ -1113,45 +1158,43 @@ impl SubstitutionEngine {
                 origins,
             );
         }
-        let global = flags.global;
-        let case_insensitive = flags.case_insensitive;
-        let nth_occurrence = flags.nth;
-
-        let processed_replacement = prepare_replacement(replacement);
-
-        let re = self.substitution_regex(pattern, case_insensitive)?;
-
-        let replacement = processed_replacement.as_str();
-        let some_or_all = global || nth_occurrence == Some(0);
-        let mut captures = re
-            .captures_iter(line)
-            .skip(nth_occurrence.unwrap_or(1).saturating_sub(1))
-            .peekable();
-        if captures.peek().is_none() {
-            return Ok(None);
-        }
-
-        let mut result = String::with_capacity(line.len());
-        let mut last_end = 0;
-        let mut edits = Vec::new();
-        for captures in captures {
-            let matched = captures
-                .get(0)
-                .expect("a capture set includes the whole match");
-            result.push_str(&line[last_end..matched.start()]);
-            let start = result.len();
-            captures.expand(replacement, &mut result);
-            if matched.as_str() != &result[start..] {
-                edits.push((matched.range(), result.len() - start));
+        self.with_substitution_regex(pattern, flags.case_insensitive, |regex| {
+            let mut captures = regex
+                .captures_iter(line)
+                .skip(flags.nth.unwrap_or(1).saturating_sub(1))
+                .peekable();
+            if captures.peek().is_none() {
+                return Ok(None);
             }
-            last_end = matched.end();
-            if !some_or_all {
-                break;
-            }
-        }
-        result.push_str(&line[last_end..]);
-        origins.substitute(&edits);
-        Ok(Some(result))
+
+            self.replacements.with_cached(
+                replacement,
+                || Ok(prepare_replacement(replacement)),
+                |replacement| {
+                    let mut result = String::with_capacity(line.len());
+                    let mut last_end = 0;
+                    let mut edits = Vec::new();
+                    for captures in captures {
+                        let matched = captures
+                            .get(0)
+                            .expect("a capture set includes the whole match");
+                        result.push_str(&line[last_end..matched.start()]);
+                        let start = result.len();
+                        captures.expand(replacement, &mut result);
+                        if matched.as_str() != &result[start..] {
+                            edits.push((matched.range(), result.len() - start));
+                        }
+                        last_end = matched.end();
+                        if !flags.global && flags.nth != Some(0) {
+                            break;
+                        }
+                    }
+                    result.push_str(&line[last_end..]);
+                    origins.substitute(&edits);
+                    Some(result)
+                },
+            )
+        })?
     }
 
     pub(super) fn transliterate(

@@ -22,15 +22,15 @@ pub(crate) fn bytes(text: &str) -> Vec<u8> {
     text.chars().map(|ch| ch as u8).collect()
 }
 
-fn search_buffer(text: &str) -> Vec<u8> {
+fn fill_search_buffer(buffer: &mut Vec<u8>, text: &str) {
     // The native regex engine appends a temporary NUL terminator.
-    let mut buffer = Vec::with_capacity(text.len() + 1);
+    buffer.clear();
+    buffer.reserve(text.len() + 1);
     if text.is_ascii() {
         buffer.extend_from_slice(text.as_bytes());
     } else {
         buffer.extend(text.chars().map(|ch| ch as u8));
     }
-    buffer
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,24 +133,10 @@ struct History {
     registers: usize,
 }
 
-#[derive(Clone)]
 struct Selected {
-    key: Key,
+    source: Arc<str>,
+    flags: PatternFlags,
     address: Option<AddressOccurrence>,
-}
-
-impl History {
-    fn select(&mut self, key: Key, address: Option<AddressOccurrence>) -> Result<Selected> {
-        if key.source.is_empty() {
-            return self
-                .last
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"));
-        }
-        let selected = Selected { key, address };
-        self.last = Some(selected.clone());
-        Ok(selected)
-    }
 }
 
 impl PreviousRegex {
@@ -163,58 +149,86 @@ impl PreviousRegex {
 
 #[derive(Default)]
 struct State {
-    patterns: HashMap<Key, Compiled>,
-    replacements: HashMap<String, std::sync::Arc<Replacement>>,
+    patterns: Patterns,
+    replacements: HashMap<String, Replacement>,
+    input: Vec<u8>,
     error: Option<anyhow::Error>,
 }
 
 struct Compiled {
+    source: Arc<str>,
     regex: Backend,
     anchor_only: bool,
 }
 
-#[derive(Clone, Hash, Eq, PartialEq)]
-struct Key {
-    source: String,
+#[derive(Clone, Copy)]
+struct PatternFlags {
     insensitive: bool,
     multiline: bool,
 }
 
-impl Key {
-    fn new(pattern: &str, insensitive: bool, multiline: bool) -> Self {
-        Self {
-            source: pattern.to_owned(),
-            insensitive,
-            multiline,
-        }
-    }
-}
+#[derive(Default)]
+struct Patterns([HashMap<Arc<str>, Compiled>; 4]);
 
-impl State {
-    fn compile(&mut self, key: &Key, extended: bool) -> Result<&Compiled> {
-        if !self.patterns.contains_key(key) {
-            let pattern = normalize(&key.source, TextKind::Pattern)?;
-            let regex = Backend::new(&pattern, extended, key.insensitive, key.multiline)?;
-            self.patterns.insert(
-                key.clone(),
+impl Patterns {
+    fn compile(&mut self, source: &str, flags: PatternFlags, extended: bool) -> Result<&Compiled> {
+        let index = usize::from(flags.insensitive) + 2 * usize::from(flags.multiline);
+        let cache = &mut self.0[index];
+        if !cache.contains_key(source) {
+            let pattern = normalize(source, TextKind::Pattern)?;
+            let regex = Backend::new(&pattern, extended, flags.insensitive, flags.multiline)?;
+            let source: Arc<str> = Arc::from(source);
+            cache.insert(
+                source.clone(),
                 Compiled {
+                    source,
                     regex,
                     anchor_only: matches!(pattern.as_slice(), b"^" | b"$"),
                 },
             );
         }
-        Ok(&self.patterns[key])
+        Ok(&cache[source])
     }
 
-    fn replacement(&mut self, text: &str) -> Result<std::sync::Arc<Replacement>> {
-        if let Some(compiled) = self.replacements.get(text) {
-            return Ok(compiled.clone());
+    fn select(
+        &mut self,
+        history: &mut History,
+        source: &str,
+        flags: PatternFlags,
+        address: Option<AddressOccurrence>,
+        extended: bool,
+    ) -> Result<(&Compiled, Option<AddressOccurrence>)> {
+        if source.is_empty() {
+            let previous = history
+                .last
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))?;
+            return Ok((
+                self.compile(&previous.source, previous.flags, extended)?,
+                previous.address,
+            ));
         }
-        let compiled =
-            std::sync::Arc::new(Replacement::parse(&normalize(text, TextKind::Replacement)?));
-        self.replacements.insert(text.to_owned(), compiled.clone());
-        Ok(compiled)
+        let compiled = self.compile(source, flags, extended);
+        history.last = Some(Selected {
+            source: compiled
+                .as_ref()
+                .map_or_else(|_| Arc::from(source), |compiled| compiled.source.clone()),
+            flags,
+            address,
+        });
+        Ok((compiled?, address))
     }
+}
+
+fn cached_replacement<'a>(
+    cache: &'a mut HashMap<String, Replacement>,
+    text: &str,
+) -> Result<&'a Replacement> {
+    if !cache.contains_key(text) {
+        let replacement = Replacement::parse(&normalize(text, TextKind::Replacement)?);
+        cache.insert(text.to_owned(), replacement);
+    }
+    Ok(&cache[text])
 }
 
 impl Engine {
@@ -252,19 +266,26 @@ impl Engine {
         multiline: bool,
         replacement: Option<&str>,
     ) -> Result<()> {
-        let key = Key::new(pattern, insensitive, multiline);
         let mut state = self.state();
-        let groups = if key.source.is_empty() {
+        let groups = if pattern.is_empty() {
             ensure!(
-                !key.insensitive && !key.multiline,
+                !insensitive && !multiline,
                 "cannot specify modifiers on empty regexp"
             );
             9
         } else {
-            state.compile(&key, extended)?.regex.groups
+            let flags = PatternFlags {
+                insensitive,
+                multiline,
+            };
+            state
+                .patterns
+                .compile(pattern, flags, extended)?
+                .regex
+                .groups
         };
         if let Some(text) = replacement {
-            state.replacement(text)?.validate(groups)?;
+            cached_replacement(&mut state.replacements, text)?.validate(groups)?;
         }
         Ok(())
     }
@@ -276,16 +297,21 @@ impl Engine {
         extended: bool,
     ) -> Result<bool> {
         let mut state = self.state();
-        let selected = self.previous.lock().select(
-            Key::new(
-                pattern.sed_source,
-                pattern.case_insensitive,
-                pattern.multiline,
-            ),
+        let State {
+            patterns, input, ..
+        } = &mut *state;
+        let (compiled, _) = patterns.select(
+            &mut self.previous.lock(),
+            pattern.sed_source,
+            PatternFlags {
+                insensitive: pattern.case_insensitive,
+                multiline: pattern.multiline,
+            },
             Some(pattern.occurrence),
+            extended,
         )?;
-        let regex = &state.compile(&selected.key, extended)?.regex;
-        Ok(regex.search(&mut search_buffer(line), 0)?.is_some())
+        fill_search_buffer(input, line);
+        Ok(compiled.regex.search(input, 0)?.is_some())
     }
 
     pub(super) fn record_error(&self, error: anyhow::Error) {
@@ -302,25 +328,36 @@ impl Engine {
         origins: &mut Origins,
     ) -> Result<Option<String>> {
         let mut state = self.state();
-        let replacement = state.replacement(replacement)?;
+        let State {
+            patterns,
+            replacements,
+            input,
+            ..
+        } = &mut *state;
+        let replacement = cached_replacement(replacements, replacement)?;
         let mut history = self.previous.lock();
-        let selected = history.select(
-            Key::new(pattern, flags.case_insensitive, flags.multiline),
+        let (compiled, address) = patterns.select(
+            &mut history,
+            pattern,
+            PatternFlags {
+                insensitive: flags.case_insensitive,
+                multiline: flags.multiline,
+            },
             None,
+            extended,
         )?;
-        let compiled = state.compile(&selected.key, extended)?;
         let regex = &compiled.regex;
         // GNU sed validates explicit replacements at compile time. An
         // address first used by a substitution is prepared for captures here.
         if !pattern.is_empty() {
             replacement.validate(regex.groups)?;
-        } else if let Some(address) = selected.address
+        } else if let Some(address) = address
             && !history.prepared_addresses.contains(&address)
         {
             replacement.validate(regex.groups)?;
             history.prepared_addresses.insert(address);
         }
-        let mut input = search_buffer(line);
+        fill_search_buffer(input, line);
         let mut output = String::new();
         let mut edits = Vec::new();
         let mut start = 0;
@@ -329,7 +366,7 @@ impl Engine {
         let mut count = 0;
         let mut last_end = None;
         while start <= input.len() {
-            let Some(groups) = regex.search(&mut input, start)? else {
+            let Some(groups) = regex.search(input, start)? else {
                 break;
             };
             // GNU sed reuses its capture registers across substitutions.
@@ -357,7 +394,7 @@ impl Engine {
             stored_offset += stored_len(&input[copied..whole.start]);
             let end = stored_offset + stored_len(&input[whole.clone()]);
             let before = output.len();
-            replacement.expand(regex, &mut output, &groups, history.registers, &input)?;
+            replacement.expand(regex, &mut output, &groups, history.registers, input)?;
             if output[before..]
                 .chars()
                 .ne(input[whole.clone()].iter().copied().map(char::from))
