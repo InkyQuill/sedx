@@ -14,6 +14,7 @@ use crate::file_processor::in_memory::WriteOutputs;
 use crate::path_policy;
 use crate::terminal_text::{visible, visible_path};
 use anyhow::{Context, Result};
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
@@ -223,6 +224,9 @@ fn read_source_line(reader: &mut impl BufRead, byte_mode: bool) -> Option<io::Re
         let mut data = Vec::new();
         return match reader.read_until(b'\n', &mut data) {
             Ok(0) => None,
+            Ok(_) if data.is_ascii() => Some(Ok(
+                String::from_utf8(data).expect("ASCII bytes are valid UTF-8")
+            )),
             Ok(_) => Some(Ok(sed_regex::store(&data))),
             Err(error) => Some(Err(error)),
         };
@@ -244,7 +248,7 @@ impl<W> OutputWriter<W> {
 impl<W: Write> OutputWriter<W> {
     fn emit(&mut self, text: &str, terminated: bool) -> io::Result<String> {
         let decoded;
-        let payload = if self.byte_mode {
+        let payload = if self.byte_mode && !text.is_ascii() {
             decoded = sed_regex::bytes(text);
             decoded.as_slice()
         } else {
@@ -867,8 +871,8 @@ impl StreamProcessor {
 
             let mut pattern_terminated = original_bytes.ends_with('\n');
             let mut pattern_origins = Origins::input(line_num - 1);
-            let mut processed_line = source_line_content(&original_bytes).to_owned();
-            let mut current_original_line = processed_line.clone();
+            // Borrowed pattern space always covers the current source records.
+            let mut processed_line = Cow::Borrowed(source_line_content(&original_bytes));
             let mut output_start = writer.next_line;
             let mut input_start = line_num - 1;
             if let Some(prefixes) = &mut writer.selected_prefixes {
@@ -907,14 +911,17 @@ impl StreamProcessor {
                         flags,
                         ..
                     } => {
-                        let (result, matched) = self.sub_engine.apply_with_origins(
+                        let result = self.sub_engine.apply_with_origins(
                             &processed_line,
                             pattern,
                             replacement,
                             flags,
                             &mut pattern_origins,
                         )?;
-                        processed_line = result;
+                        let matched = result.is_some();
+                        if let Some(result) = result {
+                            processed_line = Cow::Owned(result);
+                        }
 
                         if matched && flags.print {
                             self.emit_explicit_print(
@@ -946,7 +953,7 @@ impl StreamProcessor {
                     }
                     Command::Transliterate { table, .. } => {
                         self.sub_engine.transliterate(
-                            &mut processed_line,
+                            processed_line.to_mut(),
                             table,
                             &mut pattern_origins,
                         )?;
@@ -1007,12 +1014,13 @@ impl StreamProcessor {
                             skip_line = true;
                             break;
                         };
-                        processed_line.drain(..=offset);
+                        processed_line.to_mut().drain(..=offset);
                         pattern_origins.discard_prefix(offset + 1);
                         next_index = 0;
                     }
                     Command::Next { .. } => {
-                        self.effects.edited |= processed_line != current_original_line
+                        self.effects.edited |= processed_line
+                            != source_line_content(&original_bytes)
                             || original_bytes.ends_with('\n') != pattern_terminated;
                         if !self.no_default_output {
                             pattern_output_line = writer.next_line;
@@ -1037,8 +1045,7 @@ impl StreamProcessor {
                                             output_start: pattern_output_line,
                                             prefix: &pattern_prefix,
                                         },
-                                        current_original_line,
-                                        processed_line,
+                                        std::mem::take(&mut processed_line),
                                     );
                                 }
                                 record_selected_pattern(
@@ -1052,11 +1059,12 @@ impl StreamProcessor {
                                 line_num += 1;
                                 self.current_line = line_num;
                                 self.current_is_last_line = lines.peek().is_none();
+                                drop(processed_line);
                                 original_bytes = next_line;
                                 pattern_terminated = original_bytes.ends_with('\n');
                                 pattern_origins = Origins::input(line_num - 1);
-                                processed_line = source_line_content(&original_bytes).to_owned();
-                                current_original_line = processed_line.clone();
+                                processed_line =
+                                    Cow::Borrowed(source_line_content(&original_bytes));
                                 unchanged_cycles = false;
                                 self.write_appended_lines(
                                     &mut writer,
@@ -1089,15 +1097,24 @@ impl StreamProcessor {
                                     &mut changes,
                                     &mut appended_after,
                                 )?;
-                                current_original_line.push('\n');
-                                let next_content = source_line_content(&next_line);
-                                current_original_line.push_str(next_content);
-                                processed_line.push('\n');
-                                pattern_origins
-                                    .append(processed_line.len(), &Origins::input(line_num - 1));
-                                processed_line.push_str(next_content);
+                                pattern_origins.append(
+                                    processed_line.len() + 1,
+                                    &Origins::input(line_num - 1),
+                                );
+                                let modified = match processed_line {
+                                    Cow::Owned(mut text) => {
+                                        text.push('\n');
+                                        text.push_str(source_line_content(&next_line));
+                                        Some(text)
+                                    }
+                                    Cow::Borrowed(_) => None,
+                                };
                                 pattern_terminated = next_line.ends_with('\n');
                                 original_bytes.push_str(&next_line);
+                                processed_line = modified.map_or_else(
+                                    || Cow::Borrowed(source_line_content(&original_bytes)),
+                                    Cow::Owned,
+                                );
                             }
                             None => {
                                 terminate_after_line = true;
@@ -1107,7 +1124,7 @@ impl StreamProcessor {
                     }
                     Command::PrintFirstLine { .. } => {
                         let first_line = Record {
-                            text: processed_line.as_str(),
+                            text: processed_line.as_ref(),
                             terminated: pattern_terminated,
                         }
                         .first();
@@ -1144,7 +1161,7 @@ impl StreamProcessor {
                         self.record_print(&mut printed_lines, &name, false);
                     }
                     Command::Hold { .. } => {
-                        self.hold_space.clone_from(&processed_line);
+                        processed_line.as_ref().clone_into(&mut self.hold_space);
                         self.hold_terminated = pattern_terminated;
                         self.hold_origins.clone_from(&pattern_origins);
                     }
@@ -1156,23 +1173,25 @@ impl StreamProcessor {
                         self.hold_terminated = pattern_terminated;
                     }
                     Command::Get { .. } => {
-                        processed_line.clone_from(&self.hold_space);
+                        processed_line = Cow::Owned(self.hold_space.clone());
                         pattern_terminated = self.hold_terminated;
                         pattern_origins.clone_from(&self.hold_origins);
                     }
                     Command::GetAppend { .. } => {
-                        processed_line.push('\n');
-                        pattern_origins.append(processed_line.len(), &self.hold_origins);
-                        processed_line.push_str(&self.hold_space);
+                        let text = processed_line.to_mut();
+                        text.push('\n');
+                        pattern_origins.append(text.len(), &self.hold_origins);
+                        text.push_str(&self.hold_space);
                         pattern_terminated = self.hold_terminated;
                     }
                     Command::Exchange { .. } => {
-                        std::mem::swap(&mut processed_line, &mut self.hold_space);
+                        let held = Cow::Owned(std::mem::take(&mut self.hold_space));
+                        self.hold_space = std::mem::replace(&mut processed_line, held).into_owned();
                         std::mem::swap(&mut pattern_origins, &mut self.hold_origins);
                         std::mem::swap(&mut pattern_terminated, &mut self.hold_terminated);
                     }
                     Command::ClearPatternSpace { .. } => {
-                        processed_line.clear();
+                        processed_line = Cow::Owned(String::new());
                     }
                     Command::Group { .. } | Command::EmptyInsertion { .. } => {}
                     _ => {
@@ -1181,6 +1200,7 @@ impl StreamProcessor {
                 }
             }
 
+            let current_original_line = source_line_content(&original_bytes);
             let should_quit_after_line = self.effects.quit_status.is_some();
             self.effects.edited |= (skip_line && !should_quit_after_line)
                 || processed_line != current_original_line
@@ -1259,7 +1279,6 @@ impl StreamProcessor {
                             output_start: pattern_output_line,
                             prefix: &pattern_prefix,
                         },
-                        current_original_line,
                         processed_line,
                     );
                 }
@@ -1365,30 +1384,30 @@ impl StreamProcessor {
         &mut self,
         changes: &mut Vec<LineChange>,
         position: PatternPosition<'_>,
-        current_original_line: String,
-        processed_line: String,
+        processed_line: Cow<'_, str>,
     ) {
-        let single_source = position.origins.sources(&processed_line);
+        let current_original_line = source_line_content(position.original_bytes);
+        let line_changed = current_original_line.strip_prefix(position.prefix)
+            != Some(processed_line.as_ref())
+            || position.original_bytes.ends_with('\n') != position.terminated;
+        let sources = line_changed.then(|| position.origins.sources(&processed_line));
         let processed_line = if position.prefix.is_empty() {
             processed_line
         } else {
             let mut joined = position.prefix.to_owned();
             joined.push_str(&processed_line);
-            joined
+            Cow::Owned(joined)
         };
-        let line_changed = processed_line != current_original_line
-            || position.original_bytes.ends_with('\n') != position.terminated;
-        if line_changed
+        if let Some(sources) = sources
             && (processed_line.contains('\n')
                 || current_original_line.contains('\n')
-                || single_source.as_slice() != [Some(position.input_end - 1)]
+                || sources.as_slice() != [Some(position.input_end - 1)]
                 || processed_line.is_empty() && !position.terminated)
         {
             let old: Vec<_> = position.original_bytes.split_inclusive('\n').collect();
             let input_start = position.input_end - old.len();
             let output_start = position.output_start.unwrap_or(input_start + 1) - 1;
-            let sources = single_source;
-            let mut new_text = processed_line;
+            let mut new_text = processed_line.into_owned();
             if position.terminated {
                 new_text.push('\n');
             }
@@ -1425,8 +1444,8 @@ impl StreamProcessor {
                     } else {
                         ChangeType::Unchanged
                     },
-                    content: processed_line,
-                    old_content: line_changed.then_some(current_original_line),
+                    content: processed_line.into_owned(),
+                    old_content: line_changed.then(|| current_original_line.to_owned()),
                 },
             );
         } else if self.context_size > 0 {

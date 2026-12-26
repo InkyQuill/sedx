@@ -1053,6 +1053,91 @@ fn check_file_contract(mode: &str) {
 }
 
 #[test]
+fn long_streaming_records_keep_bytes_and_provenance_across_cycles() {
+    // Each of the first two records spans multiple reader buffers.
+    let padding = "a".repeat(10_000);
+    let first = format!("foo{padding}foo{padding}foo\r\n");
+    let mut second = vec![b'b'; 20_000];
+    second.extend_from_slice(b"\x00\xff\n");
+    let last = b"foo";
+    let input = [first.as_bytes(), &second, last].concat();
+    let shortened = format!("Z{padding}Z{padding}Z\r\n");
+    let expanded = format!("longer{padding}longer{padding}longer\r\n");
+    let cases = [
+        ("s/absent/Z/g", input.clone(), None),
+        (
+            "s/foo/Z/g",
+            [shortened.as_bytes(), &second, b"Z"].concat(),
+            None,
+        ),
+        (
+            "s/foo/longer/g",
+            [expanded.as_bytes(), &second, b"longer"].concat(),
+            None,
+        ),
+        (r"1N;/\n/D;$s/foo/Z/g", [&second[..], b"Z"].concat(), None),
+        ("1z;1N", [b"\n", &second[..], last].concat(), None),
+        (
+            "1h;2x;3g",
+            [first.as_bytes(), first.as_bytes(), &second].concat(),
+            None,
+        ),
+        (
+            "1n;$s/foo/Z/g;=",
+            [first.as_bytes(), &second, b"Z"].concat(),
+            Some([first.as_bytes(), b"2\n", &second, b"3\nZ"].concat()),
+        ),
+    ];
+    for dialect in ["-B", "-E"] {
+        for (script, expected, numbered) in &cases {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("input");
+            fs::write(&path, &input).unwrap();
+            if let Some(gnu) = gnu_text_output(
+                dir.path(),
+                "C",
+                dialect,
+                &["-e", script],
+                b"",
+                Some("input"),
+            ) {
+                assert!(gnu.status.success() && gnu.stderr.is_empty(), "{script}");
+                assert!(
+                    gnu.stdout == *numbered.as_ref().unwrap_or(expected),
+                    "{script}"
+                );
+            }
+
+            let args = [
+                "--streaming",
+                "--no-context",
+                "--no-backup",
+                "--force",
+                "--json",
+                dialect,
+                "-e",
+                script,
+                "input",
+            ];
+            let preview = contract_command(dir.path(), &[&["--dry-run"][..], &args].concat());
+            assert!(fs::read(&path).unwrap() == input, "{script}");
+            let apply = contract_command(dir.path(), &args);
+            let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+            assert_eq!(report["files"][0]["is_streaming"], true, "{script}");
+            assert_eq!(preview.stdout, apply.stdout, "{script}");
+            assert!(fs::read(&path).unwrap() == *expected, "{script}");
+            if numbered.is_some() {
+                assert_eq!(report["files"][0]["printed_lines"], json!(["2", "3"]));
+                assert_eq!(report["files"][0]["changes"][0]["line_number"], 3);
+            }
+            if script == &"s/absent/Z/g" {
+                assert_eq!(report["files"][0]["changes"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
 fn streaming_file_contract() {
     check_file_contract("--streaming");
 }

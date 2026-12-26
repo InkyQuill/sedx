@@ -1843,7 +1843,7 @@ impl FileProcessor {
         output_kinds: &mut Vec<CycleOutput>,
         blocked_output: Option<&str>,
     ) -> Result<CycleResult> {
-        let (result, matched) = self.sub_engine.apply_with_origins(
+        let result = self.sub_engine.apply_with_origins(
             &state.pattern_space,
             pattern,
             replacement,
@@ -1851,7 +1851,7 @@ impl FileProcessor {
             &mut state.pattern_origins,
         )?;
 
-        if matched {
+        if let Some(result) = result {
             state.pattern_space = result;
             state.substitution_made = true;
             if flags.print {
