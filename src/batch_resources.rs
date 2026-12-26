@@ -271,6 +271,9 @@ struct Reservation {
 
 impl Reservation {
     fn grow(&mut self, amount: u64) -> io::Result<()> {
+        if amount == 0 {
+            return Ok(());
+        }
         let mut volumes = self.volumes.lock().expect("scratch budget lock");
         let volume = volumes
             .get_mut(&self.key)
@@ -281,6 +284,9 @@ impl Reservation {
     }
 
     fn release(&mut self, amount: u64) {
+        if amount == 0 {
+            return;
+        }
         let mut volumes = self.volumes.lock().expect("scratch budget lock");
         volumes
             .get_mut(&self.key)
@@ -304,6 +310,9 @@ pub(crate) struct ScratchFile<P = path_policy::ScratchPath> {
     reservation: Reservation,
     block: u64,
     length: u64,
+    // The creation handle starts at zero and is owned by this wrapper.
+    // Recover the OS cursor after an operation that may have failed to track it.
+    position: Option<u64>,
 }
 
 /// The stdio writer keeps the scratch inode open. Keep only the verified
@@ -421,6 +430,7 @@ impl<P> ScratchFile<P> {
             reservation,
             block,
             length: 0,
+            position: Some(0),
         })
     }
 
@@ -434,6 +444,7 @@ impl<P> ScratchFile<P> {
         let new = self.allocation(length);
         self.reservation.grow(new.saturating_sub(old))?;
         if let Err(error) = self.file.set_len(length) {
+            self.position = None;
             self.reservation.release(new.saturating_sub(old));
             return Err(error);
         }
@@ -445,27 +456,64 @@ impl<P> ScratchFile<P> {
 
 impl<P> Read for ScratchFile<P> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.file.read(bytes)
+        let result = self.file.read(bytes);
+        self.position = self
+            .position
+            .zip(result.as_ref().ok())
+            .map(|(position, read)| position + *read as u64);
+        result
     }
 }
 
 impl<P> Seek for ScratchFile<P> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.file.seek(position)
+        let result = self.file.seek(position);
+        self.position = result.as_ref().ok().copied();
+        result
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        if let Some(position) = self.position {
+            return Ok(position);
+        }
+        let result = self.file.stream_position();
+        self.position = result.as_ref().ok().copied();
+        result
     }
 }
 
 impl<P> Write for ScratchFile<P> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let position = self.file.stream_position()?;
+        self.write_with(bytes, File::write)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl<P> ScratchFile<P> {
+    fn write_with(
+        &mut self,
+        bytes: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let position = self.stream_position()?;
         let old = self.allocation(self.length);
         let planned = self.allocation(self.length.max(position.saturating_add(bytes.len() as u64)));
         self.reservation.grow(planned - old)?;
-        let result = self.file.write(bytes);
+        let result = write(&mut self.file, bytes);
+        self.position = result
+            .as_ref()
+            .ok()
+            .map(|written| position + *written as u64);
         if let Ok(written) = result
             && written > 0
         {
-            self.length = self.length.max(position.saturating_add(written as u64));
+            self.length = self.length.max(position + written as u64);
         }
         self.reservation
             .release(planned - self.allocation(self.length));
@@ -480,10 +528,6 @@ impl<P> Write for ScratchFile<P> {
                 error
             }
         })
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
     }
 }
 
@@ -601,6 +645,199 @@ mod tests {
         drop(first);
         second.write_all(&vec![2; 2 * block as usize]).unwrap();
         assert!(second.write_all(&[3]).is_err());
+    }
+
+    #[test]
+    fn scratch_cursor_and_reservation_follow_actual_io() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = ScratchBudget::default();
+        let mut file = ScratchFile::new(dir.path(), &budget)?;
+        let block = file.block;
+        let data = vec![42; block as usize + 1];
+
+        // Plan two blocks but write exactly one, releasing the unused block.
+        assert_eq!(
+            file.write_with(&data, |file, bytes| file.write(&bytes[..bytes.len() - 1]))?,
+            block as usize
+        );
+        assert_eq!(file.reservation.bytes, 2 * block);
+        assert_eq!(file.stream_position()?, block);
+        assert_eq!(file.write_with(&[1], |_, _| Ok(0))?, 0);
+        assert_eq!(file.reservation.bytes, 2 * block);
+        assert_eq!(file.stream_position()?, block);
+
+        file.seek(SeekFrom::Start(block - 2))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        assert_eq!(byte, [42]);
+        file.write_all(&[1])?;
+        assert_eq!(file.length, block);
+        assert_eq!(file.reservation.bytes, 2 * block);
+        file.write_all(&[2])?;
+        assert_eq!(file.length, block + 1);
+        assert_eq!(file.reservation.bytes, 3 * block);
+
+        file.seek(SeekFrom::End(block as i64))?;
+        let past_end = 2 * block + 1;
+        assert_eq!(file.write(&[])?, 0);
+        assert_eq!(file.stream_position()?, past_end);
+        assert_eq!(file.reservation.bytes, 3 * block);
+        file.set_len(block - 1)?;
+        assert_eq!(file.stream_position()?, past_end);
+        assert_eq!(file.reservation.bytes, 2 * block);
+        file.set_len(block + 1)?;
+        assert_eq!(file.stream_position()?, past_end);
+        assert_eq!(file.reservation.bytes, 3 * block);
+        file.write_all(&[3])?;
+        assert_eq!(file.length, past_end + 1);
+        assert_eq!(file.reservation.bytes, 4 * block);
+        let sealed = file.seal()?;
+        let mut reopened = sealed.open()?;
+        reopened.seek(SeekFrom::Start(past_end - 1))?;
+        let mut tail = [0; 2];
+        reopened.read_exact(&mut tail)?;
+        assert_eq!(tail, [0, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_write_releases_growth_and_resynchronizes_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = ScratchBudget::default();
+        let mut file = ScratchFile::new(dir.path(), &budget)?;
+        let block = file.block;
+        let error = file
+            .write_with(&[42], |inner, _| {
+                inner.seek(SeekFrom::Start(block))?;
+                Err(io::Error::other("injected write failure"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected write failure");
+        assert_eq!(file.length, 0);
+        assert_eq!(file.reservation.bytes, block);
+        file.write_all(&[1])?;
+        assert_eq!(file.length, block + 1);
+        assert_eq!(file.reservation.bytes, 3 * block);
+
+        // A read-only reopen gives a real set_len failure.
+        file.file = file.path.reopen(false)?;
+        assert!(file.set_len(3 * block).is_err());
+        assert_eq!(file.length, block + 1);
+        assert_eq!(file.reservation.bytes, 3 * block);
+        assert_eq!(file.stream_position()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_scratch_writes_respect_exact_residual_budget_on_each_volume() -> Result<()> {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir()?;
+        let budget = ScratchBudget::default();
+        // Inject different volume keys and block sizes without filling any disk.
+        let keys = [PathBuf::from("first"), PathBuf::from("second")];
+        for (key, block) in keys.iter().zip([16, 32]) {
+            budget.volumes.lock().unwrap().insert(
+                key.clone(),
+                Volume {
+                    limit: 3 * block,
+                    used: 0,
+                    block,
+                },
+            );
+        }
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::new();
+            for key in keys.iter().flat_map(|key| [key, key]) {
+                let mut file =
+                    ScratchFile::create_reserved(&budget, key.clone(), dir.path(), || {
+                        Ok((tempfile::tempfile_in(dir.path())?, ()))
+                    })?;
+                let start = &start;
+                workers.push(scope.spawn(move || {
+                    start.wait();
+                    let wrote = file.write(&[42]);
+                    (file, wrote)
+                }));
+            }
+            let mut files = workers.into_iter().map(|worker| worker.join().unwrap());
+            for key in &keys {
+                let (mut failed, successful) = match (files.next().unwrap(), files.next().unwrap())
+                {
+                    ((file, Err(_)), (success, Ok(1))) | ((success, Ok(1)), (file, Err(_))) => {
+                        (file, success)
+                    }
+                    _ => panic!("exactly one worker must get the last block on {key:?}"),
+                };
+                assert_eq!(failed.file.metadata()?.len(), 0);
+                assert_eq!(failed.stream_position()?, 0);
+                let block = failed.block;
+                assert_eq!(budget.volumes.lock().unwrap()[key].used, 3 * block);
+                drop(successful);
+                budget.volumes.lock().unwrap().get_mut(key).unwrap().limit = 2 * block - 1;
+                let error = failed.write(&[42]).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("{} bytes available", block - 1))
+                );
+                budget.volumes.lock().unwrap().get_mut(key).unwrap().limit += 1;
+                failed.write_all(&[42])?;
+                assert_eq!(budget.volumes.lock().unwrap()[key].used, 2 * block);
+                drop(failed);
+                assert_eq!(budget.volumes.lock().unwrap()[key].used, 0);
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires three distinct filesystems supplied in SEDX_TEST_VOLUMES"]
+    fn rewrite_budget_follows_the_actual_storage_volume() -> Result<()> {
+        let roots = std::env::var_os("SEDX_TEST_VOLUMES").context("Missing test volumes")?;
+        let dirs: Vec<_> = std::env::split_paths(&roots)
+            .map(tempfile::tempdir_in)
+            .collect::<io::Result<_>>()?;
+        assert_eq!(dirs.len(), 3);
+        let keys: std::collections::HashSet<_> = dirs
+            .iter()
+            .map(|dir| volume_key(dir.path()))
+            .collect::<io::Result<_>>()?;
+        assert_eq!(keys.len(), 3);
+
+        let budget = ScratchBudget::default();
+        let open = |index: usize| {
+            let input = dirs[index].path().join("input");
+            let parent = path_policy::open_output_parent(&input)?;
+            budget.rewrite_files(&input, FileIdentity::of(&parent)?)
+        };
+        let (first, _) = open(0)?;
+        let (mut second, _) = open(1)?;
+        let (mut third, _) = open(2)?;
+        assert_eq!(first.reservation.key, third.reservation.key);
+        assert_ne!(second.reservation.key, third.reservation.key);
+        for file in [&mut third, &mut second] {
+            let mut volumes = budget.volumes.lock().unwrap();
+            let volume = volumes.get_mut(&file.reservation.key).unwrap();
+            volume.limit = volume.used + volume.block - 1;
+            drop(volumes);
+            assert!(file.write(&[42]).is_err());
+            budget
+                .volumes
+                .lock()
+                .unwrap()
+                .get_mut(&file.reservation.key)
+                .unwrap()
+                .limit += 1;
+            file.write_all(&[42])?;
+            let volumes = budget.volumes.lock().unwrap();
+            let volume = &volumes[&file.reservation.key];
+            assert_eq!(volume.used, volume.limit);
+            assert_eq!(volumes.len(), 2);
+        }
+        Ok(())
     }
 
     #[test]
