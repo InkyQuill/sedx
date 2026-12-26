@@ -53,10 +53,10 @@ install_bash() {
         local guard="(\[\[[[:blank:]]+${file_test}[[:blank:]]+\]\]|\[[[:blank:]]+${file_test}[[:blank:]]+\]|test[[:blank:]]+$file_test)"
         local load_completion="(source|\.)[[:blank:]]+(--[[:blank:]]+)?$source_path"
         local direct_load="(${guard}[[:blank:]]*&&[[:blank:]]*)?$load_completion"
-        # A load can share a line with then, fi, or both.
+        # A load can follow then and end at a shell command separator.
         local then_prefix="(if[[:blank:]]+${guard}[[:blank:]]*;[[:blank:]]*)?then[[:blank:]]+"
-        local fi_suffix='[[:blank:]]*;([[:blank:]]*fi)?'
-        local source_pattern="^[[:blank:]]*($direct_load|${then_prefix}$load_completion)($fi_suffix)?([[:blank:]]+#.*)?[[:blank:]]*$"
+        local command_end='([[:blank:]]*(;|&&|\|\|)|[[:blank:]]+#|[[:blank:]]*$)'
+        local source_pattern="^[[:blank:]]*($direct_load|${then_prefix}$load_completion)$command_end"
 
         if ! grep -Eq "$source_pattern" "$BASHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
@@ -93,8 +93,9 @@ install_zsh() {
         local home_var='(\$HOME|\$\{HOME\})'
         local fpath_entry="((~|$home_var|\"$home_var\")$path_suffix|\"$home_var$path_suffix\")"
 
-        # Scan entries across lines, including assignments after typeset -U fpath.
-        local fpath_start='^[[:blank:]]*(typeset[[:blank:]]+-U[[:blank:]]+fpath[[:blank:]]*;[[:blank:]]*)?fpath\+?=\('
+        # Array attributes may be grouped or passed as separate typeset options.
+        local fpath_declaration='typeset([[:blank:]]+-[aUg]+)+[[:blank:]]+fpath[[:blank:]]*;[[:blank:]]*'
+        local fpath_start="^[[:blank:]]*($fpath_declaration)?fpath\+?=\("
         if ! SEDX_FPATH_START="$fpath_start" SEDX_FPATH_ENTRY="^$fpath_entry$" awk '
             $0 ~ ENVIRON["SEDX_FPATH_START"] {
                 in_fpath = 1
