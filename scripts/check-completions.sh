@@ -117,7 +117,7 @@ check_registration bash --noprofile --norc -c '. "$HOME/.bashrc" && complete -p 
 check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}" = _sedx'
 check_registration fish --no-config -c 'source "$HOME/.config/fish/completions/sedx.fish"; and test (count (complete -c sedx)) -gt 0'
 
-for profile in active alternate guarded multiline commented; do
+for profile in active alternate guarded multiline inline inline_multiline commented; do
     user_home="$scratch/$profile home"
     mkdir -p "$user_home"
     if [[ "$profile" == active ]]; then
@@ -136,9 +136,19 @@ for profile in active alternate guarded multiline commented; do
         printf '%s\n' 'fpath+=(' '  # ~/.zsh/completions' '  "$HOME/other completions"' \
             '  "${HOME}/.zsh/completions/" # Existing completion' ')' \
             'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == inline ]]; then
+        printf '%s\n' 'if [[ -r "$HOME/.local/share/bash-completion/completions/sedx" ]]; then source "$HOME/.local/share/bash-completion/completions/sedx"; fi' > "$user_home/.bashrc"
+        printf '%s\n' 'typeset -U fpath; fpath=("$HOME/.zsh/completions" $fpath)' \
+            'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == inline_multiline ]]; then
+        printf '%s\n' 'if [ -r "${HOME}/.local/share/bash-completion/completions/sedx" ]; then . "${HOME}/.local/share/bash-completion/completions/sedx"; fi # Existing completion' > "$user_home/.bashrc"
+        printf '%s\n' 'typeset -U fpath; fpath+=(' '  "${HOME}/.zsh/completions/"' ')' \
+            'autoload -U compinit && compinit' > "$user_home/.zshrc"
     else
         printf '%s\n' '# source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
+        printf '%s\n' '# if [[ -r "$HOME/.local/share/bash-completion/completions/sedx" ]]; then source "$HOME/.local/share/bash-completion/completions/sedx"; fi' >> "$user_home/.bashrc"
         printf '%s\n' '  # fpath=("$HOME/.zsh/completions" $fpath)' \
+            '  # typeset -U fpath; fpath=("$HOME/.zsh/completions" $fpath)' \
             'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' \
             'fpath+=(' '  # "$HOME/.zsh/completions"' ')' > "$user_home/.zshrc"
     fi

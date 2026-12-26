@@ -51,7 +51,10 @@ install_bash() {
         local source_path="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
         local read_test="-r[[:blank:]]+${source_path}[[:blank:]]+"
         local guard="(\[\[[[:blank:]]+$read_test\]\]|\[[[:blank:]]+$read_test\])"
-        local source_pattern="^[[:blank:]]*(${guard}[[:blank:]]*&&[[:blank:]]*)?(source|\.)[[:blank:]]+$source_path([[:blank:]]+#.*)?[[:blank:]]*$"
+        local load_completion="(source|\.)[[:blank:]]+$source_path"
+        local direct_load="(${guard}[[:blank:]]*&&[[:blank:]]*)?$load_completion"
+        local conditional_load="if[[:blank:]]+${guard}[[:blank:]]*;[[:blank:]]*then[[:blank:]]+${load_completion}[[:blank:]]*;[[:blank:]]*fi"
+        local source_pattern="^[[:blank:]]*($direct_load|$conditional_load)([[:blank:]]+#.*)?[[:blank:]]*$"
 
         if ! grep -Eq "$source_pattern" "$BASHRC" 2>/dev/null; then
             printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
@@ -88,11 +91,12 @@ install_zsh() {
         local home_var='(\$HOME|\$\{HOME\})'
         local fpath_entry="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
 
-        # Scan entries across lines without sourcing the user's profile.
-        if ! SEDX_FPATH_ENTRY="^$fpath_entry$" awk '
-            /^[[:blank:]]*fpath\+?=\(/ {
+        # Scan entries across lines, including assignments after typeset -U fpath.
+        local fpath_start='^[[:blank:]]*(typeset[[:blank:]]+-U[[:blank:]]+fpath[[:blank:]]*;[[:blank:]]*)?fpath\+?=\('
+        if ! SEDX_FPATH_START="$fpath_start" SEDX_FPATH_ENTRY="^$fpath_entry$" awk '
+            $0 ~ ENVIRON["SEDX_FPATH_START"] {
                 in_fpath = 1
-                sub(/^[[:blank:]]*fpath\+?=\(/, "")
+                sub(ENVIRON["SEDX_FPATH_START"], "")
             }
             in_fpath {
                 while (1) {
