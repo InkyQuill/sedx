@@ -1,15 +1,16 @@
 Name:           sedx
-Version:        0.2.6_alpha
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        A safe, modern replacement for GNU sed with automatic backups and rollback
 
 License:        MIT
 URL:            https://github.com/InkyQuill/sedx
-Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 # Build dependencies
-BuildRequires:  cargo
-BuildRequires:  rust
+BuildRequires:  coreutils
+BuildRequires:  cargo >= 1.88
+BuildRequires:  rust >= 1.88
 BuildRequires:  gcc
 
 # Runtime dependencies
@@ -29,10 +30,11 @@ Key features:
 - Streaming mode for large files (constant memory usage)
 
 %prep
+printf '%%s  %%s\n' 'abf53630c9d0a96e6b3da536b991b419f3f277a1b44b1ba17838497e4c0418e7' "%{SOURCE0}" | sha256sum --check --strict
 %autosetup -n %{name}-%{version}
 
 %build
-cargo build --release
+cargo build --release --locked
 
 %install
 # Install binary
@@ -41,26 +43,13 @@ install -Dm755 target/release/sedx %{buildroot}%{_bindir}/sedx
 # Install man page
 install -Dm644 man/sedx.1 %{buildroot}%{_mandir}/man1/sedx.1
 
-# Install bash completion
-mkdir -p %{buildroot}%{_datadir}/bash-completion/completions
-./target/release/sedx --completions bash > %{buildroot}%{_datadir}/bash-completion/completions/sedx
-
-# Install zsh completion
-mkdir -p %{buildroot}%{_datadir}/zsh/site-functions
-./target/release/sedx --completions zsh > %{buildroot}%{_datadir}/zsh/site-functions/_sedx
-
-# Install fish completion
-mkdir -p %{buildroot}%{_datadir}/fish/vendor_completions.d
-./target/release/sedx --completions fish > %{buildroot}%{_datadir}/fish/vendor_completions.d/sedx.fish
-
-# Install license
-install -Dm644 LICENSE %{buildroot}%{_licensedir}/LICENSE
-
-# Install documentation
-install -Dm644 README.md %{buildroot}%{_docdir}/%{name}/README.md
+# Install shell completions
+install -Dm644 completions/sedx.bash %{buildroot}%{_datadir}/bash-completion/completions/sedx
+install -Dm644 completions/sedx.zsh %{buildroot}%{_datadir}/zsh/site-functions/_sedx
+install -Dm644 completions/sedx.fish %{buildroot}%{_datadir}/fish/vendor_completions.d/sedx.fish
 
 %check
-cargo test --release
+cargo test --release --locked
 
 %files
 %license LICENSE
@@ -72,5 +61,5 @@ cargo test --release
 %{_datadir}/fish/vendor_completions.d/sedx.fish
 
 %changelog
-* %(date "+%%a %%b %%d %%Y") InkyQuill <inkyquill@users.noreply.github.com> - 0.2.6_alpha-1
-- Initial package release
+* Sat Dec 26 2026 InkyQuill <inkyquill@users.noreply.github.com> - 1.2.0-1
+- Build from the verified SedX 1.2.0 source archive.
