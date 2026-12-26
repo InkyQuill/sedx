@@ -49,9 +49,9 @@ install_bash() {
         local path_suffix='/\.local/share/bash-completion/completions/sedx'
         local home_var='(\$HOME|\$\{HOME\})'
         local source_path="((~|$home_var|\"$home_var\")$path_suffix|\"$home_var$path_suffix\")"
-        local read_test="-r[[:blank:]]+$source_path"
-        local guard="(\[\[[[:blank:]]+${read_test}[[:blank:]]+\]\]|\[[[:blank:]]+${read_test}[[:blank:]]+\]|test[[:blank:]]+$read_test)"
-        local load_completion="(source|\.)[[:blank:]]+$source_path"
+        local file_test="-[efr][[:blank:]]+$source_path"
+        local guard="(\[\[[[:blank:]]+${file_test}[[:blank:]]+\]\]|\[[[:blank:]]+${file_test}[[:blank:]]+\]|test[[:blank:]]+$file_test)"
+        local load_completion="(source|\.)[[:blank:]]+(--[[:blank:]]+)?$source_path"
         local direct_load="(${guard}[[:blank:]]*&&[[:blank:]]*)?$load_completion"
         # A load can share a line with then, fi, or both.
         local then_prefix="(if[[:blank:]]+${guard}[[:blank:]]*;[[:blank:]]*)?then[[:blank:]]+"
@@ -104,8 +104,8 @@ install_zsh() {
                 while (1) {
                     sub(/^[[:blank:]]+/, "")
                     if ($0 == "" || /^#/) break
-                    # Adjacent quoted and unquoted fragments are one shell word.
-                    if (!match($0, /^([^[:blank:]()"\047#]|"[^"]*"|\047[^\047]*\047)+/)) {
+                    # Quoted and escaped fragments stay in the same shell word.
+                    if (!match($0, /^([^[:blank:]()"\047\\]|\\.|"([^"\\]|\\.)*"|\047[^\047]*\047)+/)) {
                         in_fpath = 0
                         break
                     }
