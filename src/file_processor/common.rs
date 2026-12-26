@@ -313,8 +313,12 @@ pub(super) fn display_text(text: &str, byte_mode: bool) -> String {
 
 pub(super) fn display_changes(changes: &mut [LineChange]) {
     for change in changes {
-        change.content = display_text(&change.content, true);
-        if let Some(old) = &mut change.old_content {
+        if !change.content.is_ascii() {
+            change.content = display_text(&change.content, true);
+        }
+        if let Some(old) = &mut change.old_content
+            && !old.is_ascii()
+        {
             *old = display_text(old, true);
         }
     }
@@ -410,6 +414,10 @@ impl Origins {
                 false
             }
         });
+    }
+
+    pub fn is_single_source(&self, index: usize, text_len: usize) -> bool {
+        matches!(self.0.as_slice(), [(offset, source)] if *source == index && *offset <= text_len)
     }
 
     pub fn sources(&self, text: &str) -> Vec<Option<usize>> {
@@ -667,6 +675,25 @@ pub(super) fn diff_line_changes(
     include_unchanged: bool,
 ) -> Vec<LineChange> {
     use similar::{DiffTag, TextDiff};
+
+    // The fallback diff also splits on bare CR. Keep its tokenization
+    // for those inputs so context rows and line numbers stay identical.
+    if old_text == new_text && !new_text.contains('\r') {
+        return if include_unchanged {
+            new_text
+                .split_terminator('\n')
+                .enumerate()
+                .map(|(index, content)| LineChange {
+                    line_number: index + 1,
+                    change_type: ChangeType::Unchanged,
+                    content: content.to_owned(),
+                    old_content: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
 
     let diff = TextDiff::from_lines(old_text, new_text);
     let old_lines = diff.old_lookup();
