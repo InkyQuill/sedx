@@ -11,7 +11,7 @@ use regex::Regex;
 pub use sed_regex::PreviousRegex;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Preserve mode bits across a caller-supplied rewrite. The processors use their
 /// own open handles directly, so this remains for library callers.
@@ -243,7 +243,28 @@ pub(super) fn deleted_line(line_number: usize, content: String) -> LineChange {
     }
 }
 
-pub(super) fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
+/// Immutable command data shared by processors running the same script.
+#[derive(Clone)]
+pub(crate) struct PreparedScript {
+    pub(super) commands: Arc<[Command]>,
+    pub(super) flavor: RegexFlavor,
+}
+
+impl PreparedScript {
+    pub(crate) fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    pub(crate) fn new(mut commands: Vec<Command>, flavor: RegexFlavor) -> Self {
+        store_literals(&mut commands, flavor);
+        Self {
+            commands: commands.into(),
+            flavor,
+        }
+    }
+}
+
+fn store_literals(commands: &mut [Command], flavor: RegexFlavor) {
     if flavor == RegexFlavor::PCRE {
         return;
     }

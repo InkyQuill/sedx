@@ -26,7 +26,7 @@ use command::Command;
 use config::{config_file_path, load_config};
 use diff_formatter::{DiffFormatter, StreamingReport};
 use file_processor::FileDiff;
-use file_processor::common::PreviousRegex;
+use file_processor::common::{PreparedScript, PreviousRegex};
 use file_processor::in_memory::WriteOutputs;
 use file_processor::streaming::PreparedRewrite;
 use logger::init_debug_logging;
@@ -557,8 +557,7 @@ fn execute_command(
         write_outputs.defer(scratch.clone());
     }
     let preparation = Preparation {
-        commands: &commands,
-        regex_flavor,
+        script: PreparedScript::new(commands, regex_flavor),
         quiet,
         dry_run,
         context,
@@ -618,7 +617,8 @@ fn execute_command(
             .map_or(1, NonZeroUsize::get)
             .min(descriptor_limit)
             .min(thread::available_parallelism().map_or(1, NonZeroUsize::get));
-        let growth = parallel_prepare::ReplacementGrowth::for_commands(&commands);
+        let growth =
+            parallel_prepare::ReplacementGrowth::for_commands(preparation.script.commands());
         let mut last_estimate = None;
         let result = parallel_prepare::prepare_in_order(
             &file_paths,
@@ -775,7 +775,7 @@ fn execute_command(
     }
 
     // Paths can change while the user is reviewing the preview.
-    if let Err(error) = write_outputs.verify_script_parents(&commands) {
+    if let Err(error) = write_outputs.verify_script_parents(preparation.script.commands()) {
         return report_apply_error(error, expression, json, jobs.is_some(), interactive);
     }
     if let Err(error) = write_outputs.verify_staged() {
@@ -881,8 +881,7 @@ struct InputDetails<'a> {
 }
 
 struct Preparation<'a> {
-    commands: &'a [Command],
-    regex_flavor: RegexFlavor,
+    script: PreparedScript,
     quiet: bool,
     dry_run: bool,
     context: usize,
@@ -904,8 +903,7 @@ impl Preparation<'_> {
         write_outputs: &WriteOutputs,
     ) -> Result<FilePreview> {
         let Self {
-            commands,
-            regex_flavor,
+            ref script,
             quiet,
             dry_run,
             context,
@@ -923,17 +921,16 @@ impl Preparation<'_> {
         } = self.inputs[file_path];
         if use_streaming {
             let mut report = StreamingReport::new(scratch, json);
-            let mut sp =
-                file_processor::StreamProcessor::with_regex_flavor(commands.to_vec(), regex_flavor)
-                    .with_scratch_budget(scratch.clone())
-                    .with_previous_regex(previous_regex.clone())
-                    .with_context_size(context)
-                    .with_print_line_to_stdout(false)
-                    .with_escape_preview_prints(preview_header)
-                    .with_no_default_output(quiet)
-                    .with_input_display_name(display_name)
-                    .with_input_binding(binding)
-                    .with_dry_run(dry_run);
+            let mut sp = file_processor::StreamProcessor::with_script(script.clone())
+                .with_scratch_budget(scratch.clone())
+                .with_previous_regex(previous_regex.clone())
+                .with_context_size(context)
+                .with_print_line_to_stdout(false)
+                .with_escape_preview_prints(preview_header)
+                .with_no_default_output(quiet)
+                .with_input_display_name(display_name)
+                .with_input_binding(binding)
+                .with_dry_run(dry_run);
             sp.start_report(&report);
 
             let (diff, changed, prepared) = if !report_changes {
@@ -962,8 +959,7 @@ impl Preparation<'_> {
             sp.finish_report(&mut report);
             Ok((diff, changed, Some(report), prepared))
         } else {
-            let mut fp =
-                file_processor::FileProcessor::with_regex_flavor(commands.to_vec(), regex_flavor);
+            let mut fp = file_processor::FileProcessor::with_script(script.clone());
             fp.set_input_display_name(display_name);
             fp.set_input_binding(binding);
             fp.set_previous_regex(previous_regex.clone());

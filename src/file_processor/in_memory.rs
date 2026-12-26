@@ -1,5 +1,5 @@
 use super::common::{
-    PreviousRegex, display_changes, display_text, list_pattern, sed_regex, store_literals,
+    PreparedScript, PreviousRegex, display_changes, display_text, list_pattern, sed_regex,
 };
 use crate::batch_resources::ScratchBudget;
 use crate::command::{Address, Command, SubstitutionFlags};
@@ -410,7 +410,7 @@ fn diff_around_pattern_edits(
 pub struct FileProcessor {
     input_display_name: Option<String>,
     input_binding: Option<path_policy::OperandBinding>,
-    commands: Vec<Command>,
+    script: PreparedScript,
     printed_lines: Vec<String>,
     listing_wraps: Vec<usize>,
     escape_preview_prints: bool,
@@ -810,14 +810,18 @@ pub(crate) type RewriteBytes = (Vec<u8>, Vec<u8>, path_policy::OperandBinding);
 
 impl FileProcessor {
     pub fn with_regex_flavor(
-        mut commands: Vec<Command>,
+        commands: Vec<Command>,
         regex_flavor: crate::cli::RegexFlavor,
     ) -> Self {
-        store_literals(&mut commands, regex_flavor);
+        Self::with_script(PreparedScript::new(commands, regex_flavor))
+    }
+
+    pub(crate) fn with_script(script: PreparedScript) -> Self {
+        let sub_engine = SubstitutionEngine::new(script.flavor);
         Self {
             input_display_name: None,
             input_binding: None,
-            commands,
+            script,
             printed_lines: Vec::new(),
             listing_wraps: Vec::new(),
             escape_preview_prints: false,
@@ -826,7 +830,7 @@ impl FileProcessor {
             no_default_output: false,
             dry_run: false,
             write_outputs: WriteOutputs::default(),
-            sub_engine: SubstitutionEngine::new(regex_flavor),
+            sub_engine,
         }
     }
 
@@ -931,7 +935,8 @@ impl FileProcessor {
             writer.write_all(&self.output_bytes(new_text))?;
             return Ok((report, None));
         }
-        let preserve_input = effects.preserves_input(self.no_default_output, &self.commands);
+        let preserve_input =
+            effects.preserves_input(self.no_default_output, self.script.commands());
         if preserve_input && !effects.reports_selection(preview_selection) {
             return Ok((report, None));
         }
@@ -985,7 +990,7 @@ impl FileProcessor {
             .count();
         let new_content = render_records(result)?;
         if !self.dry_run
-            && !effects.preserves_input(self.no_default_output, &self.commands)
+            && !effects.preserves_input(self.no_default_output, self.script.commands())
             && *content != new_content
         {
             super::streaming::PreparedRewrite::from_snapshot(
@@ -1036,9 +1041,9 @@ impl FileProcessor {
         &mut self,
         reader: impl Read,
     ) -> Result<(Vec<u8>, Option<u8>)> {
-        self.sub_engine.validate_patterns(&self.commands)?;
+        self.sub_engine.validate_patterns(self.script.commands())?;
         let mut entries = Vec::new();
-        flatten_commands(&self.commands, &mut entries);
+        flatten_commands(self.script.commands(), &mut entries);
         Self::branch_targets(&entries)?;
         let content = Arc::new(self.read_input(reader)?);
         self.apply_stdin_content(&content)
@@ -1099,10 +1104,11 @@ impl FileProcessor {
         input: Option<(&Path, &File)>,
         mut edits: Option<&mut Vec<PatternEdit>>,
     ) -> Result<(Vec<Emission>, FileEffects)> {
-        self.write_outputs.bind_script_if_needed(&self.commands)?;
+        self.write_outputs
+            .bind_script_if_needed(self.script.commands())?;
         self.sub_engine.reset_search();
-        self.sub_engine.validate_patterns(&self.commands)?;
-        let commands = self.commands.clone();
+        self.sub_engine.validate_patterns(self.script.commands())?;
+        let commands = Arc::clone(&self.script.commands);
         let mut entries = Vec::new();
         flatten_commands(&commands, &mut entries);
         let branch_targets = Self::branch_targets(&entries)?;

@@ -17,6 +17,7 @@ KIB = 1024
 MIB = KIB * KIB
 SIZES = {
     "single": [MIB],
+    "tiny": [512] * 256,
     "small": [4 * KIB] * 1000,
     "medium": [MIB] * 100,
     "large": [128 * MIB] * 8,
@@ -46,9 +47,12 @@ def fixtures(directory, sizes, density, profile):
     for index, size in enumerate(sizes):
         path = directory / f"source-{index:04d}.rs"
         with path.open("wb") as stream:
-            for _ in range(size // len(block)):
-                stream.write(block)
-            stream.write(block[:size % len(block)])
+            if size == len(unchanged):
+                stream.write(changed if interval and index % interval == 0 else unchanged)
+            else:
+                for _ in range(size // len(block)):
+                    stream.write(block)
+                stream.write(block[:size % len(block)])
         paths.append(path)
     return paths
 
@@ -123,6 +127,11 @@ def measure(command, env, root, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, default=Path("target/release"))
+    parser.add_argument("--baseline", type=Path, help="directory with the baseline sedx binary")
+    parser.add_argument("--commands", type=int, default=1,
+                        help="total script commands, padding with non-matching substitutions")
+    parser.add_argument("--allocations", action="store_true",
+                        help="count successful allocator calls and requested bytes in separate Linux/glibc trials")
     parser.add_argument("--scratch", type=Path, default=Path.cwd())
     parser.add_argument("--sets", nargs="+", choices=[*SIZES, "tree"], default=["medium"])
     parser.add_argument("--density", nargs="+", choices=OCCURRENCE, default=["dense"])
@@ -139,19 +148,31 @@ def main():
     if args.repeats < 1 or any(jobs < 1 for jobs in args.jobs):
         parser.error("repeats and jobs must be positive")
 
-    target = args.target.resolve()
+    if args.commands < 1:
+        parser.error("commands must be positive")
+
+    targets = [("candidate", args.target.resolve())]
+    if args.baseline:
+        targets.insert(0, ("baseline", args.baseline.resolve()))
     variants = [0, *args.jobs]
     with tempfile.TemporaryDirectory(prefix="sedx-bench-", dir=args.scratch.resolve()) as directory:
         root = Path(directory)
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
+        if args.allocations:
+            probe = root / "allocations.so"
+            source = Path(__file__).with_name("bench-allocations.c")
+            subprocess.run(["cc", "-shared", "-fPIC", "-O2", "-o", probe, source], check=True)
         matrix = itertools.product(args.sets, args.density, args.profile, args.modes, args.processors)
         for dataset, density, profile, mode, processor in matrix:
             if dataset == "tree" and (density, profile) != ("dense", "literal"):
                 continue
-            expected_digest = None
+            expected = None
             for repeat in range(args.repeats):
                 order = variants[repeat % len(variants):] + variants[:repeat % len(variants)]
-                for jobs in order:
+                binaries = targets if repeat % 2 == 0 else targets[::-1]
+                for jobs, (version, target), instrumented in itertools.product(
+                    order, binaries, (False, True) if args.allocations else (False,)
+                ):
                     run = root / "trial"
                     run.mkdir()
                     try:
@@ -171,6 +192,10 @@ def main():
                         else:
                             files = fixtures(run / "inputs", SIZES[dataset], density, profile)
                             script = SCRIPTS[profile]
+                        # Equal lengths avoid triggering the batch growth limit.
+                        script += "\ns/absent_identifier/unused_identifier/g" * (args.commands - 1)
+                        script_path = run / "script.sed"
+                        script_path.write_text(script + "\n", encoding="ascii")
                         input_bytes = sum(path.stat().st_size for path in files)
                         command = [target / "sedx", "-B", *processors[processor], "--json", "--context=0"]
                         if jobs:
@@ -181,16 +206,33 @@ def main():
                             command.extend(["--no-backup", "--force"])
                         else:
                             command.extend(["--backup-dir", run / "backup"])
-                        command.append(script)
-                        result = measure(command + files, dict(env, TMPDIR=str(run)), run, files)
-                        digest = result["json_sha256"]
-                        if expected_digest is None:
-                            expected_digest = digest
-                        if digest != expected_digest:
-                            raise RuntimeError(f"JSON differs for {dataset}/{density}/{profile}/{mode} jobs={jobs}")
+                        command.extend(["-f", script_path])
+                        trial_env = dict(env, TMPDIR=str(run), SEDX_HOME=str(run / "home"))
+                        if instrumented:
+                            counts = run / "allocations"
+                            trial_env.update(LD_PRELOAD=str(probe), SEDX_BENCH_ALLOCATIONS=str(counts))
+                        result = measure(command + files, trial_env, run, files)
+                        output_digest = hashlib.sha256()
+                        for path in files:
+                            output_digest.update(hashlib.sha256(path.read_bytes()).digest())
+                        signature = (
+                            result["json_sha256"], output_digest.hexdigest(),
+                            (run / "err").read_bytes(),
+                        )
+                        if expected is None:
+                            expected = signature
+                        if signature != expected:
+                            raise RuntimeError(
+                                f"Output differs for {dataset}/{density}/{profile}/{mode} {version} jobs={jobs}"
+                            )
+                        if instrumented:
+                            calls, requested = map(int, counts.read_text().split())
+                            result = dict(allocations=calls, allocated_bytes=requested)
                         print(json.dumps(dict(dataset=dataset, density=density, profile=profile,
                                               mode=mode, processor=processor, jobs=jobs, repeat=repeat,
-                                              input_bytes=input_bytes, **result)), flush=True)
+                                              version=version, commands=args.commands,
+                                              input_bytes=input_bytes, output_sha256=signature[1],
+                                              **result)), flush=True)
                     finally:
                         shutil.rmtree(run)
 
