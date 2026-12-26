@@ -540,12 +540,21 @@ impl ClosedScratch {
             )
         };
         let mut reader = HashingReader::new(self.path.reopen(false).with_context(context)?);
-        let result = consume(&mut reader)?;
+        // The destination is budgeted for the sealed length even if the
+        // source grows after the batch's preliminary verification.
+        let result = consume(&mut reader.by_ref().take(self.length))?;
         ensure!(
             reader.bytes == self.length && reader.hash.finalize() == self.hash,
             "{}: Temporary file content changed",
             context()
         );
+        // EOF from Take only marks the end of the sealed prefix. Probe the
+        // underlying file without passing any extra bytes to the consumer.
+        match reader.inner.read_exact(&mut [0]) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(error).with_context(context),
+            Ok(()) => anyhow::bail!("{}: Temporary file content changed", context()),
+        }
         Ok(result)
     }
 
@@ -729,6 +738,65 @@ mod tests {
         let mut actual = Vec::new();
         rewritten.read_verified(|reader| Ok(reader.read_to_end(&mut actual)?))?;
         assert_eq!(actual, b"abXYe");
+        Ok(())
+    }
+
+    #[test]
+    fn verified_read_bounds_writes_and_rejects_growth_before_or_during_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = ScratchBudget::default();
+        for original in [b"sealed".as_slice(), b""] {
+            for grow_during_copy in [false, true] {
+                let mut scratch = ScratchFile::new(dir.path(), &budget)?;
+                scratch.write_all(original)?;
+                let scratch = scratch.seal()?;
+                let grow = || {
+                    File::options()
+                        .append(true)
+                        .open(&scratch.path)?
+                        .write_all(b"unexpected data")
+                };
+                if !grow_during_copy {
+                    grow()?;
+                }
+
+                let mut copied = Vec::new();
+                let error = scratch
+                    .read_verified(|source| {
+                        if grow_during_copy {
+                            let mut prefix = [0];
+                            if !original.is_empty() {
+                                source.read_exact(&mut prefix)?;
+                                copied.extend_from_slice(&prefix);
+                            }
+                            grow()?;
+                        }
+                        io::copy(source, &mut copied)?;
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert!(error.to_string().contains("Temporary file content changed"));
+                assert_eq!(copied, original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_read_rejects_truncation_and_same_length_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let budget = ScratchBudget::default();
+        for modified in [b"seale".as_slice(), b"SEALED"] {
+            let mut scratch = ScratchFile::new(dir.path(), &budget)?;
+            scratch.write_all(b"sealed")?;
+            let scratch = scratch.seal()?;
+            fs::write(&scratch.path, modified)?;
+
+            let error = scratch
+                .read_verified(|source| Ok(io::copy(source, &mut io::sink())?))
+                .unwrap_err();
+            assert!(error.to_string().contains("Temporary file content changed"));
+        }
         Ok(())
     }
 
