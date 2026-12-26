@@ -12,16 +12,50 @@ fi
 
 TEMP_DIR=
 child_pid=
+signal_status=0
+signal_count=0
+defer_signal=0
+
+interrupt() {
+    signal_count=$((signal_count + 1))
+    if (( signal_status == 0 )); then
+        signal_status=$1
+    fi
+    if (( ! defer_signal )); then
+        exit "$signal_status"
+    fi
+}
+
 cleanup() {
-    local status=$?
-    trap '' INT TERM HUP
+    local status=$1 cleanup_status=0 signals_before_rm
     if [[ -n $child_pid ]]; then
         kill -TERM "$child_pid" 2>/dev/null || true
-        wait "$child_pid" 2>/dev/null || true
+        # A further signal can interrupt wait before the child has exited.
+        while kill -0 "$child_pid" 2>/dev/null; do
+            wait "$child_pid" 2>/dev/null || true
+        done
     fi
-    if [[ -n $TEMP_DIR ]] && ! rm -rf -- "$TEMP_DIR"; then
-        echo "Could not remove benchmark directory: $TEMP_DIR" >&2
-        if (( status == 0 )); then
+    # Finish removing owned files even when the signal targets the whole group.
+    if [[ -n $TEMP_DIR ]]; then
+        while :; do
+            signals_before_rm=$signal_count
+            cleanup_status=0
+            (
+                trap '' INT TERM HUP
+                exec rm -rf -- "$TEMP_DIR"
+            ) || cleanup_status=$?
+            # A group signal can reach the subshell before it installs its traps.
+            if (( signal_count == signals_before_rm || cleanup_status <= 128 )); then
+                break
+            fi
+        done
+        if (( cleanup_status != 0 )); then
+            echo "Could not remove benchmark directory: $TEMP_DIR" >&2
+        fi
+    fi
+    if (( status == 0 )); then
+        status=$signal_status
+        if (( status == 0 && cleanup_status != 0 )); then
             status=1
         fi
     fi
@@ -33,22 +67,30 @@ cleanup() {
 
 # Bash can handle signals during wait even if a benchmark command is still running.
 run() {
+    # Record interruptions until the PID is available to the EXIT trap.
+    defer_signal=1
     "$@" &
     child_pid=$!
+    defer_signal=0
+    (( signal_status == 0 )) || exit "$signal_status"
     local status=0
     wait "$child_pid" || status=$?
     child_pid=
     return "$status"
 }
 
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'status=$? defer_signal=1; cleanup "$status"' EXIT
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+trap 'interrupt 129' HUP
+temp_root=${TMPDIR:-/tmp}
+if [[ $temp_root != /* ]]; then
+    temp_root=$PWD/$temp_root
+fi
 # Keep allocation alive until Bash has assigned the path and can run cleanup.
 TEMP_DIR=$(
     trap '' INT TERM HUP
-    exec mktemp -d -- "${TMPDIR:-/tmp}/sedx-benchmark.XXXXXXXX"
+    exec mktemp -d -- "$temp_root/sedx-benchmark.XXXXXXXX"
 )
 export TMPDIR="$TEMP_DIR"
 export SEDX_HOME="$TEMP_DIR/home"
