@@ -24,34 +24,29 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
           submodules: recursive
-      - name: Install cargo-dist
-        # we specify bash to get pipefail; it guards against the `curl` command
-        # failing. otherwise `sh` won't catch that `curl` returned non-0
+      - name: Install verified cargo-dist
+        id: install-dist
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.22.1/cargo-dist-installer.sh | sh"
-      - name: Cache cargo-dist
-        uses: actions/upload-artifact@v5
-        with:
-          name: cargo-dist-cache
-          path: ~/.cargo/bin/cargo-dist
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/install-cargo-dist.py
       - id: plan
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
+          CARGO_DIST: ${{ steps.install-dist.outputs.executable }}
         run: |
           args=()
           if [[ -n "$RELEASE_TAG" ]]; then
             args+=(--tag "$RELEASE_TAG")
           fi
-          cargo dist plan "${args[@]}" --output-format=json > plan-dist-manifest.json
+          "$CARGO_DIST" dist plan "${args[@]}" --output-format=json > plan-dist-manifest.json
           echo "manifest=$(jq -c . plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
@@ -59,53 +54,55 @@ jobs:
   # Build and packages all the platform-specific things
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
-    # Let the initial task tell us to not run (currently very blunt)
+    # Pull requests only calculate the plan.
     needs:
       - plan
-    if: ${{ inputs.tag != '' }}
+    if: ${{ inputs.tag != '' && inputs.sha != '' }}
     strategy:
       fail-fast: false
-      # Target platforms/runners are computed by cargo-dist in create-release.
+      # Target platforms and runners come from the verified cargo-dist plan.
       # Each member of the matrix has the following arguments:
       #
       # - runner: the github runner
-      # - dist-args: cli flags to pass to cargo dist
-      # - install-dist: expression to run to install cargo-dist on the runner
-      #
-      # Typically there will be:
-      # - 1 "global" task that builds universal installers
-      # - N "local" tasks that build each platform's binaries and platform-specific installers
+      # - targets: target triples to build on that runner
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
     steps:
-      - name: enable windows longpaths
+      - name: Enable Windows long paths
+        if: runner.os == 'Windows'
         run: |
           git config --global core.longpaths true
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
           submodules: recursive
-      - name: Install cargo-dist
-        run: ${{ matrix.install_dist }}
+      - name: Install verified cargo-dist
+        id: install-dist
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/install-cargo-dist.py
       # Get the dist-manifest
       - name: Fetch local artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
-      - name: Install dependencies
-        run: |
-          ${{ matrix.packages_install }}
       - name: Build artifacts
         shell: bash
+        env:
+          CARGO_DIST: ${{ steps.install-dist.outputs.executable }}
+          DIST_TARGETS: ${{ join(matrix.targets, ' ') }}
         run: |
-          # Actually do builds and make zips and whatnot
-          cargo dist build --tag "$RELEASE_TAG" --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
+          read -r -a targets <<< "$DIST_TARGETS"
+          args=()
+          for target in "${targets[@]}"; do
+            args+=(--target "$target")
+          done
+          "$CARGO_DIST" dist build --tag "$RELEASE_TAG" --print=linkage --output-format=json --artifacts=local "${args[@]}" > dist-manifest.json
           echo "cargo dist ran successfully"
       - id: cargo-dist
         name: Post-build
@@ -123,7 +120,7 @@ jobs:
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
       - name: "Upload artifacts"
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: artifacts-build-local-${{ join(matrix.targets, '_') }}
           path: |
@@ -140,28 +137,28 @@ jobs:
       RELEASE_TAG: ${{ inputs.tag }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
           submodules: recursive
-      - name: Install cached cargo-dist
-        uses: actions/download-artifact@v5
-        with:
-          name: cargo-dist-cache
-          path: ~/.cargo/bin/
-      - run: chmod +x ~/.cargo/bin/cargo-dist
+      - name: Install verified cargo-dist
+        id: install-dist
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/install-cargo-dist.py
       # Get all the local artifacts for the global tasks to use (for e.g. checksums)
       - name: Fetch local artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
       - id: cargo-dist
         shell: bash
+        env:
+          CARGO_DIST: ${{ steps.install-dist.outputs.executable }}
         run: |
-          cargo dist build --tag "$RELEASE_TAG" --output-format=json "--artifacts=global" > dist-manifest.json
+          "$CARGO_DIST" dist build --tag "$RELEASE_TAG" --output-format=json "--artifacts=global" > dist-manifest.json
           python3 scripts/add-backup-schedule-to-installers.py target/distrib
           echo "cargo dist ran successfully"
 
@@ -174,7 +171,7 @@ jobs:
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
       - name: "Upload artifacts"
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: artifacts-build-global
           path: |
@@ -186,7 +183,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: artifacts-build-*
           path: artifacts
@@ -205,12 +202,11 @@ jobs:
     if: ${{ inputs.tag != '' && !fromJSON(needs.plan.outputs.val).announcement_is_prerelease }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked
+        run: cargo +stable publish --locked

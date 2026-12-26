@@ -6,7 +6,11 @@ on:
   pull_request:
     branches: [main, neo, develop]
 
+permissions:
+  contents: read
+
 env:
+  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -28,31 +32,17 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ matrix.rust }}
-          components: clippy, rustfmt
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Cache cargo index
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Cache cargo build
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-cargo-build-target-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
+        shell: bash
+        env:
+          RUST_TOOLCHAIN: ${{ matrix.rust }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update --component clippy --component rustfmt
+          rustup override set "$RUST_TOOLCHAIN"
 
       - name: Prepare regex test locales
         if: matrix.os == 'ubuntu-latest'
@@ -66,6 +56,7 @@ jobs:
 
       - name: Run unit tests and verify backup refusal on Windows
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
           cargo test --locked --all-features --lib --bins -- --skip backup_manager::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -116,15 +107,14 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run cargo audit
-        uses: rustsec/audit-check@v1
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Audit the committed Cargo.lock
+        run: |
+          cargo +stable install --locked --version 0.22.2 cargo-audit
+          cargo +stable audit
 
   # Check documentation builds
   docs:
@@ -133,11 +123,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Build documentation
-        run: cargo doc --locked --no-deps --all-features
+        run: cargo +stable doc --locked --no-deps --all-features
 
