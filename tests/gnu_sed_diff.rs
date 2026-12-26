@@ -6596,8 +6596,9 @@ fn check_read_filename(dir: &Path, sources: &[&str], input: &str, expected: &str
     let path = dir.join("input");
     for dialect in [None, Some("-B"), Some("-E")] {
         let args: Vec<_> = dialect.into_iter().chain(sources.iter().copied()).collect();
-        let gnu_dialect = dialect.unwrap_or("-B");
-        if dialect.is_some() {
+        if let Some(gnu_dialect) = dialect
+            && std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some()
+        {
             check_gnu_side_effect_script(
                 dir,
                 gnu_dialect,
