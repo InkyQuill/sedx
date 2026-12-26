@@ -48,9 +48,9 @@ install_bash() {
         SOURCE_LINE='source "$HOME/.local/share/bash-completion/completions/sedx"'
         local path_suffix='/\.local/share/bash-completion/completions/sedx'
         local home_var='(\$HOME|\$\{HOME\})'
-        local source_path="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
-        local read_test="-r[[:blank:]]+${source_path}[[:blank:]]+"
-        local guard="(\[\[[[:blank:]]+$read_test\]\]|\[[[:blank:]]+$read_test\])"
+        local source_path="((~|$home_var|\"$home_var\")$path_suffix|\"$home_var$path_suffix\")"
+        local read_test="-r[[:blank:]]+$source_path"
+        local guard="(\[\[[[:blank:]]+${read_test}[[:blank:]]+\]\]|\[[[:blank:]]+${read_test}[[:blank:]]+\]|test[[:blank:]]+$read_test)"
         local load_completion="(source|\.)[[:blank:]]+$source_path"
         local direct_load="(${guard}[[:blank:]]*&&[[:blank:]]*)?$load_completion"
         # A load can share a line with then, fi, or both.
@@ -91,7 +91,7 @@ install_zsh() {
         FPATH_LINE='fpath=("$HOME/.zsh/completions" $fpath)'
         local path_suffix='/\.zsh/completions/?'
         local home_var='(\$HOME|\$\{HOME\})'
-        local fpath_entry="((~|$home_var)$path_suffix|\"$home_var$path_suffix\")"
+        local fpath_entry="((~|$home_var|\"$home_var\")$path_suffix|\"$home_var$path_suffix\")"
 
         # Scan entries across lines, including assignments after typeset -U fpath.
         local fpath_start='^[[:blank:]]*(typeset[[:blank:]]+-U[[:blank:]]+fpath[[:blank:]]*;[[:blank:]]*)?fpath\+?=\('
@@ -104,7 +104,8 @@ install_zsh() {
                 while (1) {
                     sub(/^[[:blank:]]+/, "")
                     if ($0 == "" || /^#/) break
-                    if (!match($0, /^([^[:blank:]()"\047#]+|"[^"]*"|\047[^\047]*\047)/)) {
+                    # Adjacent quoted and unquoted fragments are one shell word.
+                    if (!match($0, /^([^[:blank:]()"\047#]|"[^"]*"|\047[^\047]*\047)+/)) {
                         in_fpath = 0
                         break
                     }

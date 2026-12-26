@@ -128,7 +128,8 @@ check_registration zsh -f -c 'source "$ZDOTDIR/.zshrc" && test "${_comps[sedx]}"
 check_fish_registration
 
 for profile in active alternate guarded multiline inline inline_multiline \
-    bash_split_before_fi bash_split_after_then bash_split_before_then bash_block bash_continued_guard commented; do
+    bash_split_before_fi bash_split_after_then bash_split_before_then bash_block bash_continued_guard \
+    bash_test_guard quoted_home quoted_home_guard commented; do
     user_home="$scratch/$profile home"
     mkdir -p "$user_home"
     if [[ "$profile" == active ]]; then
@@ -155,6 +156,18 @@ for profile in active alternate guarded multiline inline inline_multiline \
         printf '%s\n' 'if [ -r "${HOME}/.local/share/bash-completion/completions/sedx" ]; then . "${HOME}/.local/share/bash-completion/completions/sedx"; fi # Existing completion' > "$user_home/.bashrc"
         printf '%s\n' 'typeset -U fpath; fpath+=(' '  "${HOME}/.zsh/completions/"' ')' \
             'autoload -U compinit && compinit' > "$user_home/.zshrc"
+    elif [[ "$profile" == quoted_home || "$profile" == quoted_home_guard ]]; then
+        if [[ "$profile" == quoted_home ]]; then
+            printf '%s\n' 'source "$HOME"/.local/share/bash-completion/completions/sedx' > "$user_home/.bashrc"
+            printf '%s\n' 'fpath=("$HOME"/.zsh/completions $fpath)' \
+                'autoload -U compinit && compinit' > "$user_home/.zshrc"
+        else
+            printf '%s\n' 'if test -r "${HOME}"/.local/share/bash-completion/completions/sedx; then' \
+                '  . "${HOME}"/.local/share/bash-completion/completions/sedx; fi # Existing completion' > "$user_home/.bashrc"
+            printf '%s\n' 'typeset -U fpath; fpath+=(' '  "${HOME}"/other "$HOME/other completions"' \
+                '  "${HOME}"/.zsh/completions/ # Existing completion' ')' \
+                'autoload -U compinit && compinit' > "$user_home/.zshrc"
+        fi
     elif [[ "$profile" == bash_* ]]; then
         bash_path='$HOME/.local/share/bash-completion/completions/sedx'
         case "$profile" in
@@ -173,15 +186,21 @@ for profile in active alternate guarded multiline inline inline_multiline \
             bash_continued_guard)
                 printf '%s\n' "[[ -r \"$bash_path\" ]] && \\" "  source \"$bash_path\""
                 ;;
+            bash_test_guard)
+                printf '%s\n' "if test -r \"$bash_path\"; then source \"$bash_path\"; fi"
+                ;;
         esac > "$user_home/.bashrc"
         printf '%s\n' 'fpath=(~/.zsh/completions $fpath)' 'autoload -U compinit && compinit' > "$user_home/.zshrc"
     else
         printf '%s\n' '# source "$HOME/.local/share/bash-completion/completions/sedx"' > "$user_home/.bashrc"
         printf '%s\n' '# if [[ -r "$HOME/.local/share/bash-completion/completions/sedx" ]]; then source "$HOME/.local/share/bash-completion/completions/sedx"; fi' >> "$user_home/.bashrc"
         printf '%s\n' '# then source "$HOME/.local/share/bash-completion/completions/sedx"' \
-            '# . "$HOME/.local/share/bash-completion/completions/sedx"; fi' >> "$user_home/.bashrc"
+            '# . "$HOME/.local/share/bash-completion/completions/sedx"; fi' \
+            '# if test -r "$HOME"/.local/share/bash-completion/completions/sedx; then source "$HOME"/.local/share/bash-completion/completions/sedx; fi' >> "$user_home/.bashrc"
         printf '%s\n' '  # fpath=("$HOME/.zsh/completions" $fpath)' \
             '  # typeset -U fpath; fpath=("$HOME/.zsh/completions" $fpath)' \
+            '  # fpath=("$HOME"/.zsh/completions $fpath)' \
+            'fpath=("$HOME"/.zsh/completions-other $fpath)' \
             'fpath=("$HOME/other $HOME/.zsh/completions archive" $fpath)' \
             'fpath+=(' '  # "$HOME/.zsh/completions"' ')' > "$user_home/.zshrc"
     fi
