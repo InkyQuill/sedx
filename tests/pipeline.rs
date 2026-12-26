@@ -73,6 +73,7 @@ mod live_stdin {
         fn start(home: &Path, args: &[&str]) -> Self {
             let mut child = Command::new(env!("CARGO_BIN_EXE_sedx"))
                 .args(args)
+                .current_dir(home)
                 .env("LC_ALL", "C")
                 .env("SEDX_HOME", home)
                 .stdin(Stdio::piped())
@@ -173,6 +174,21 @@ mod live_stdin {
         pipeline.expect_output(b"X\nX\n");
         pipeline.child.stdin.take();
         pipeline.check_exit(0);
+    }
+
+    #[test]
+    fn publishes_script_output_on_quit_while_writer_remains_open() {
+        let home = tempfile::tempdir().unwrap();
+        let output = super::common::write_file(home.path(), "out", "old\n");
+        let mut pipeline = Pipeline::start(home.path(), &["-B", "-e", "s/a/X/w out", "-e", "2q7"]);
+        pipeline.send(b"a\n");
+        pipeline.expect_output(b"X\n");
+        assert_eq!(std::fs::read(&output).unwrap(), b"old\n");
+
+        pipeline.send(b"a\n");
+        pipeline.expect_output(b"X\n");
+        pipeline.check_exit(7);
+        assert_eq!(std::fs::read(output).unwrap(), b"X\nX\n");
     }
 
     #[test]
@@ -298,5 +314,69 @@ fn stdin_script_writes_preserve_order_quit_and_dry_run() {
                 if dry_run { &b"old"[..] } else { &b"X\nY\n"[..] }
             );
         }
+    }
+}
+
+#[test]
+fn streaming_stdin_read_failure_preserves_existing_and_missing_outputs() {
+    let home = tempfile::tempdir().unwrap();
+    for (input, stdout) in [(&b"\xff\n"[..], &b""[..]), (&b"a\n\xff\n"[..], &b"Y\n"[..])] {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = common::write_file(dir.path(), "existing", "old\n");
+        common::sedx_isolated(home.path())
+            .current_dir(dir.path())
+            .env("LC_ALL", "C")
+            .args(["-e", "s/a/X/w existing", "-e", "s/X/Y/w missing"])
+            .write_stdin(input)
+            .assert()
+            .code(1)
+            .stdout(stdout)
+            .stderr(predicate::str::contains("UTF-8"));
+        assert_eq!(std::fs::read(existing).unwrap(), b"old\n");
+        assert!(!dir.path().join("missing").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn streaming_stdin_io_failure_preserves_outputs_in_bre() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = common::write_file(dir.path(), "out", "old\n");
+    let directory_input = std::fs::File::open(dir.path()).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_sedx"))
+        .current_dir(dir.path())
+        .env("SEDX_HOME", dir.path())
+        .env("LC_ALL", "C")
+        .args(["-B", "s/a/X/w out"])
+        .stdin(directory_input)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Failed to read line"));
+    assert_eq!(std::fs::read(output).unwrap(), b"old\n");
+}
+
+#[test]
+fn streaming_stdin_commits_empty_outputs_on_success() {
+    let home = tempfile::tempdir().unwrap();
+    for input in ["", "b\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = common::write_file(dir.path(), "existing", "old\n");
+        common::sedx_isolated(home.path())
+            .current_dir(dir.path())
+            .env("LC_ALL", "C")
+            .args(["-B", "-e", "s/a/X/w existing", "-e", "s/a/Y/w missing"])
+            .write_stdin(input)
+            .assert()
+            .success()
+            .stdout(input)
+            .stderr("");
+        assert!(std::fs::read(existing).unwrap().is_empty());
+        assert!(
+            std::fs::read(dir.path().join("missing"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

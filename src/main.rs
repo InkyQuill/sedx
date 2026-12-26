@@ -206,12 +206,19 @@ fn execute_stdin(
     let mut outputs = WriteOutputs::default();
     outputs.set_script_parents(path_policy::validate_script(&commands)?);
     let status = if !no_streaming && can_use_streaming(&commands) {
+        // A later stdin read can fail after substitutions have already run.
+        if !dry_run && file_processor::common::contains_external_write(&commands) {
+            outputs.defer(ScratchBudget::default());
+        }
         let status = file_processor::StreamProcessor::with_regex_flavor(commands, regex_flavor)
             .with_no_default_output(quiet)
             .with_dry_run(dry_run)
             .with_write_outputs(outputs.clone())
             .process_stdin(io::stdin().lock(), io::stdout().lock())?;
-        outputs.flush()?;
+        outputs.finish()?;
+        if outputs.has_staged_outputs() {
+            outputs.publish()?;
+        }
         status
     } else {
         let mut processor =
