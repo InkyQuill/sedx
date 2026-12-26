@@ -122,7 +122,6 @@ completions-install:
 clean:
 	@echo "$(COLOR_BLUE)Cleaning build artifacts...$(COLOR_RESET)"
 	$(CARGO) clean
-	@rm -rf $(COMPLETIONS_DIR)
 	@echo "$(COLOR_GREEN)Clean complete$(COLOR_RESET)"
 
 ## fmt: Format code with rustfmt

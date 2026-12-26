@@ -23,6 +23,14 @@ cargo test --test property_tests
 cargo test -- --ignored
 ```
 
+## Completion installer on Linux
+
+Run `bash scripts/check-completions.sh` with Bubblewrap, Cargo, Bash, Zsh, and
+Fish installed. It checks cleanup in a disposable checkout, user and system
+installation, repeat installation, and Makefile installation with `DESTDIR`.
+It uses a PowerShell command stub to check the source copy and profile command
+handoff. The stub does not execute PowerShell profile code.
+
 ## Rewrite and backup I/O on Linux
 
 Run `python3 scripts/measure-rewrite-io.py BASELINE_SEDX CANDIDATE_SEDX` with

@@ -6,7 +6,6 @@ set -e
 
 # Detect the completion directory
 COMPLETION_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(dirname "$COMPLETION_DIR")"
 
 # Colors for output
 RED='\033[0;31m'
@@ -37,21 +36,19 @@ install_bash() {
 
     # Try system-wide installation first
     if [[ -w /usr/share/bash-completion/completions ]]; then
-        sudo cp "$COMPLETION_DIR/bash.sedx" /usr/share/bash-completion/completions/sedx
+        sudo cp "$COMPLETION_DIR/sedx.bash" /usr/share/bash-completion/completions/sedx
         print_info "Installed to /usr/share/bash-completion/completions/sedx"
     else
         # User installation
         mkdir -p "$HOME/.local/share/bash-completion/completions"
-        cp "$COMPLETION_DIR/bash.sedx" "$HOME/.local/share/bash-completion/completions/sedx"
+        cp "$COMPLETION_DIR/sedx.bash" "$HOME/.local/share/bash-completion/completions/sedx"
 
         # Add to .bashrc if not already present
         BASHRC="$HOME/.bashrc"
         SOURCE_LINE='source "$HOME/.local/share/bash-completion/completions/sedx"'
 
-        if ! grep -q "$SOURCE_LINE" "$BASHRC" 2>/dev/null; then
-            echo "" >> "$BASHRC"
-            echo "# SedX completion" >> "$BASHRC"
-            echo "$SOURCE_LINE" >> "$BASHRC"
+        if ! grep -Fxq "$SOURCE_LINE" "$BASHRC" 2>/dev/null; then
+            printf '\n# SedX completion\n%s\n' "$SOURCE_LINE" >> "$BASHRC"
             print_info "Added source line to $BASHRC"
         fi
 
@@ -70,23 +67,20 @@ install_zsh() {
 
     # Try system-wide installation first
     if [[ -w /usr/share/zsh/vendor-completions ]]; then
-        sudo cp "$COMPLETION_DIR/zsh.sedx" /usr/share/zsh/vendor-completions/_sedx
+        sudo cp "$COMPLETION_DIR/sedx.zsh" /usr/share/zsh/vendor-completions/_sedx
         sudo chmod +x /usr/share/zsh/vendor-completions/_sedx
         print_info "Installed to /usr/share/zsh/vendor-completions/_sedx"
     else
         # User installation
         mkdir -p "$HOME/.zsh/completions"
-        cp "$COMPLETION_DIR/zsh.sedx" "$HOME/.zsh/completions/_sedx"
+        cp "$COMPLETION_DIR/sedx.zsh" "$HOME/.zsh/completions/_sedx"
 
         # Add to .zshrc if not already present
         ZSHRC="$HOME/.zshrc"
         FPATH_LINE='fpath=("$HOME/.zsh/completions" $fpath)'
 
-        if ! grep -q '$HOME/.zsh/completions' "$ZSHRC" 2>/dev/null; then
-            echo "" >> "$ZSHRC"
-            echo "# SedX completion" >> "$ZSHRC"
-            echo "$FPATH_LINE" >> "$ZSHRC"
-            echo "autoload -U compinit && compinit" >> "$ZSHRC"
+        if ! grep -Fq '$HOME/.zsh/completions' "$ZSHRC" 2>/dev/null; then
+            printf '\n# SedX completion\n%s\nautoload -U compinit && compinit\n' "$FPATH_LINE" >> "$ZSHRC"
             print_info "Added fpath line to $ZSHRC"
         fi
 
@@ -105,7 +99,7 @@ install_fish() {
 
     # Fish automatically loads completions from ~/.config/fish/completions/
     mkdir -p "$HOME/.config/fish/completions"
-    cp "$COMPLETION_DIR/fish.sedx" "$HOME/.config/fish/completions/sedx.fish"
+    cp "$COMPLETION_DIR/sedx.fish" "$HOME/.config/fish/completions/sedx.fish"
 
     print_info "Installed to ~/.config/fish/completions/sedx.fish"
     print_warn "Restart Fish shell to use completions"
@@ -126,19 +120,23 @@ install_powershell() {
     fi
 
     # Get PowerShell profile path
-    PROFILE_DIR=$($PWSH -NoProfile -Command 'Split-Path -Parent $PROFILE')
-    PROFILE_FILE=$($PWSH -NoProfile -Command '$PROFILE')
+    PROFILE_DIR=$("$PWSH" -NoProfile -Command 'Split-Path -Parent $PROFILE')
 
     mkdir -p "$PROFILE_DIR"
     cp "$COMPLETION_DIR/sedx.ps1" "$PROFILE_DIR/SedxCompletion.ps1"
 
-    # Add import to profile if not already present
-    IMPORT_LINE="Import-Module `$PROFILE_DIR/SedxCompletion.ps1"
+    # Add the completion to the current user's profile once.
+    "$PWSH" -NoProfile -Command '
+        $ErrorActionPreference = "Stop"
+        if (!(Test-Path -LiteralPath $PROFILE) -or
+            !(Select-String -LiteralPath $PROFILE -SimpleMatch "SedxCompletion.ps1" -Quiet)) {
+            Add-Content -LiteralPath $PROFILE -Value @"
 
-    if ! $PWSH -NoProfile -Command "Select-String -Path '$PROFILE_FILE' -Pattern 'SedxCompletion' -Quiet" 2>/dev/null; then
-        $PWSH -NoProfile -Command "Add-Content -Path '$PROFILE_FILE' -Value \"`n# SedX completion`nImport-Module `$PROFILE_DIR/SedxCompletion.ps1\""
-        print_info "Added import to PowerShell profile"
-    fi
+# SedX completion
+. (Join-Path (Split-Path -Parent `$PROFILE) "SedxCompletion.ps1")
+"@
+        }
+    '
 
     print_info "Installed to $PROFILE_DIR/SedxCompletion.ps1"
     print_warn "Restart PowerShell to use completions"
