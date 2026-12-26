@@ -916,8 +916,8 @@ fn legacy_backups_with_edited_timestamps_sort_and_restore() {
 #[test]
 fn legacy_backup_works_alongside_new_backup() {
     let home = TempDir::new().unwrap();
-    // Keep the historical fixture through automatic age-based retention.
-    retention_config(home.path(), "keep_days = 36500");
+    // Cover the entire timestamp range so age pruning cannot remove test data.
+    retention_config(home.path(), &format!("keep_days = {}", u32::MAX));
     let file = write_file(home.path(), "input.txt", "legacy bar\n");
     let legacy_json = include_str!("fixtures/backup-v1.2.0/operation.json");
     let mut legacy: Value = serde_json::from_str(legacy_json).unwrap();
@@ -934,17 +934,22 @@ fn legacy_backup_works_alongside_new_backup() {
     legacy["files"][0]["original_path"] =
         serde_json::to_value(file.canonicalize().unwrap()).unwrap();
     legacy["files"][0]["backup_path"] = serde_json::to_value(&payload).unwrap();
-    std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
+    let legacy_path = legacy_dir.join("operation.json");
+    std::fs::write(&legacy_path, legacy.to_string()).unwrap();
+
+    let new_backup_dir = || {
+        std::fs::read_dir(backups_dir(home.path()))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| *path != legacy_dir && path.is_dir())
+            .unwrap()
+    };
 
     sedx_isolated(home.path())
         .args(["s/bar/baz/", file.to_str().unwrap()])
         .assert()
         .success();
-    let new_dir = std::fs::read_dir(backups_dir(home.path()))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| *path != legacy_dir && path.is_dir())
-        .unwrap();
+    let new_dir = new_backup_dir();
     let new_id = new_dir.file_name().unwrap().to_str().unwrap();
     let new_path = new_dir.join("operation.json");
     let mut new: Value = serde_json::from_str(&read_file(&new_path)).unwrap();
@@ -956,7 +961,8 @@ fn legacy_backup_works_alongside_new_backup() {
     );
 
     // Exercise ordering inside a single second independently of the system clock.
-    new["timestamp"] = serde_json::to_value(legacy_time + SignedDuration::from_nanos(1)).unwrap();
+    let later_time = legacy_time + SignedDuration::from_nanos(1);
+    new["timestamp"] = serde_json::to_value(later_time).unwrap();
     std::fs::write(new_path, new.to_string()).unwrap();
 
     sedx_isolated(home.path())
@@ -991,13 +997,21 @@ fn legacy_backup_works_alongside_new_backup() {
         .assert()
         .success();
     assert_eq!(std::fs::read(&file).unwrap(), b"legacy bar\n");
-    legacy["timestamp"] = Value::from("2099-01-01T00:00:00Z");
-    std::fs::write(legacy_dir.join("operation.json"), legacy.to_string()).unwrap();
+    assert!(!new_dir.exists());
     sedx_isolated(home.path())
         .args(["--streaming", "-B", "s/bar/baz/"])
         .arg(&file)
         .assert()
         .success();
+
+    // Make the legacy backup the latest for the implicit rollback check.
+    let new_path = new_backup_dir().join("operation.json");
+    let mut new: Value = serde_json::from_str(&read_file(&new_path)).unwrap();
+    new["timestamp"] = serde_json::to_value(legacy_time).unwrap();
+    std::fs::write(new_path, new.to_string()).unwrap();
+    legacy["timestamp"] = serde_json::to_value(later_time).unwrap();
+    std::fs::write(legacy_path, legacy.to_string()).unwrap();
+
     let lock = backups_dir(home.path()).join(".lock");
     std::fs::remove_file(&lock).unwrap();
     for args in [
