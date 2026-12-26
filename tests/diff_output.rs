@@ -1297,3 +1297,40 @@ fn restored_crlf_is_neither_rewritten_nor_backed_up() {
         }
     }
 }
+
+#[test]
+fn in_memory_preview_keeps_positions_after_deleting_repeated_text() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path();
+    let input = "a\na\na\na\na";
+    let file = write_file(dir, "repeated.txt", input);
+
+    // GNU sed 4.10 under C: delete input row 2, replace row 4 with b,
+    // and replace the last row with c without appending a newline.
+    // sed '2d;4s/a/b/;$s/a/c/' yields b"a\na\nb\nc".
+    let result = sedx_isolated(dir)
+        .env("LC_ALL", "C")
+        .args([
+            "-B",
+            "--no-streaming",
+            "--dry-run",
+            "--json",
+            "2d;4s/a/b/;$s/a/c/",
+        ])
+        .arg(&file)
+        .assert()
+        .success()
+        .stderr("");
+    let json: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let report = &json["files"][0];
+    assert_eq!(report["is_streaming"], false);
+    assert_eq!(
+        report["changes"],
+        serde_json::json!([
+            {"line_number": 2, "change_type": "deleted", "content": "a", "old_content": null},
+            {"line_number": 3, "change_type": "modified", "content": "b", "old_content": "a"},
+            {"line_number": 4, "change_type": "modified", "content": "c", "old_content": "a"},
+        ])
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), input.as_bytes());
+}

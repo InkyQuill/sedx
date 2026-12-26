@@ -25,6 +25,8 @@ SCRIPTS = {
     "group": "{s/foo/bar/g; s/bar/baz/g;}",
     "long": "s/foo/bar/g",
     "print": "p",
+    "long-match": "s/foo/bar/g",
+    "long-bytes": "s/foo/bar/g",
 }
 PROCESSORS = {"streaming": ["--streaming"], "memory": ["--no-streaming"], "auto": []}
 MODES = {"apply": ["--no-backup", "--force"], "backup": [], "preview": ["--dry-run"]}
@@ -34,6 +36,8 @@ def fixture(workload, size, width, path, short):
     lines = size // width
     # Lowercase markers occur only at the start of marked records.
     template = b"INFO 2026-01-01 READ COMPLETED OFFSET 1234567890 "
+    if workload == "long-bytes":
+        template = b"\x00\xff" + template
     filler = template * (width // len(template) + 1)
     keep = b"-\n" if short else b"--- " + filler[:width - 5] + b"\n"
     marker, changed = (b"a", b"c" if workload == "group" else b"b") if short else (
@@ -46,7 +50,7 @@ def fixture(workload, size, width, path, short):
     }.get(workload, changed + hit[len(marker):])
     interval = {
         "miss": 0, "rare": 100_000, "dense": 1, "delete": 8, "group": 8, "long": 0,
-        "print": 1,
+        "print": 1, "long-match": 1, "long-bytes": 1,
     }[workload]
     per_block = max(1, 1_000_000 // width)
     original, expected = hashlib.sha256(), hashlib.sha256()
@@ -153,7 +157,9 @@ def measure(command, env, root, source, max_as_mib, capture_report):
 
 
 def run_case(args, size, workload, processor, mode, report, repeat):
-    width = args.line_bytes if workload == "long" else (2 if args.short else 1000)
+    long_records = workload.startswith("long")
+    short = args.short and not long_records
+    width = args.line_bytes if long_records else (2 if short else 1000)
     if size <= 0 or size % width:
         raise ValueError(f"{size} bytes must be a positive multiple of {width}")
     scratch = args.scratch
@@ -165,9 +171,9 @@ def run_case(args, size, workload, processor, mode, report, repeat):
         root = Path(directory)
         source = root / "input.txt"
         env = dict(os.environ, LC_ALL="C", SEDX_HOME=str(root / "home"), TMPDIR=str(root))
-        original, expected, output_size, matches = fixture(workload, size, width, source, args.short)
+        original, expected, output_size, matches = fixture(workload, size, width, source, short)
         script = SCRIPTS[workload]
-        if args.short and workload != "long" and workload != "print":
+        if short and workload != "print":
             script = script.replace("foo", "a").replace("bar", "b").replace("baz", "c")
         quiet = ["-n"] if workload == "print" else []
         sedx = [str(args.binary), "-B", *quiet, *PROCESSORS[processor]]
@@ -228,8 +234,8 @@ def main():
     context = parser.add_mutually_exclusive_group()
     context.add_argument("--no-context", action="store_true", help="omit unchanged report context")
     context.add_argument("--context", type=int, help="override the default context size")
-    parser.add_argument("--short", action="store_true", help="use two-byte records outside the long workload")
-    parser.add_argument("--line-bytes", type=int, default=100_000, help="record width for long only")
+    parser.add_argument("--short", action="store_true", help="use two-byte records outside long-record workloads")
+    parser.add_argument("--line-bytes", type=int, default=100_000, help="record width for long-record workloads")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-as-mib", type=int, default=4096, help="child address-space cap; 0 disables")
     parser.add_argument("--gnu", action="store_true", help="compare generated expectation to GNU sed")

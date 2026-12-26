@@ -472,14 +472,10 @@ impl DiffFormatter {
             writeln!(output, "{path}").expect("writing to a Vec cannot fail");
         }
 
-        // Check if this is streaming mode (all_lines is empty)
-        let lines_to_show = if diff.is_streaming && diff.all_lines.is_empty() {
-            // Streaming mode: use changes directly without context
-            Self::format_changes_streaming(&diff.changes, context_size)
-        } else {
-            // In-memory mode: use all_lines with context
-            Self::filter_lines_with_context(&diff.all_lines, context_size)
-        };
+        let streaming = diff.is_streaming && diff.all_lines.is_empty();
+        let lines_to_show = Self::filter_lines_with_context(&diff.all_lines, context_size).chain(
+            Self::format_changes_streaming(if streaming { &diff.changes } else { &[] }),
+        );
 
         for (line_num, content, change_type) in lines_to_show {
             // Special handling for "..." placeholder
@@ -492,7 +488,7 @@ impl DiffFormatter {
                 continue;
             }
 
-            Self::write_row(&mut output, line_num, &content, &change_type, use_color)
+            Self::write_row(&mut output, line_num, content, &change_type, use_color)
                 .expect("writing to a Vec cannot fail");
         }
         let mut summary = ChangeSummary::default();
@@ -601,100 +597,59 @@ impl DiffFormatter {
         Ok(())
     }
 
-    /// Filter lines to show only changed lines with context, grouping close changes
+    /// Merge overlapping context ranges and borrow the rows they cover.
     fn filter_lines_with_context(
         lines: &[(usize, String, ChangeType)],
         context_size: usize,
-    ) -> Vec<(usize, String, ChangeType)> {
-        if context_size == 0 {
-            // Show only changed lines
-            return lines
-                .iter()
-                .filter(|(_, _, ct)| *ct != ChangeType::Unchanged)
-                .cloned()
-                .collect();
-        }
-
-        // Find indices of all changed lines
-        let changed_indices: Vec<usize> = lines
+    ) -> impl Iterator<Item = (usize, &str, ChangeType)> {
+        let mut changed = lines
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, ct))| *ct != ChangeType::Unchanged)
-            .map(|(i, _)| i)
-            .collect();
-
-        if changed_indices.is_empty() {
-            return Vec::new();
-        }
-
-        // Group changes that are close to each other
-        // Two changes are in the same group if they're within (context_size * 2 + 1) lines
-        let group_threshold = context_size * 2 + 1;
-        let mut groups: Vec<Vec<usize>> = vec![vec![changed_indices[0]]];
-
-        for &idx in &changed_indices[1..] {
-            // SAFETY: groups is always non-empty because we return early above if changed_indices is empty,
-            // and we initialize groups with vec![changed_indices[0]].
-            // Each group is also always non-empty because we only push non-empty vectors.
-            let last_group = groups.last_mut().unwrap();
-            let last_idx = *last_group.last().unwrap();
-
-            // If this change is close to the last change in the group, add to the same group
-            if idx.saturating_sub(last_idx) <= group_threshold {
-                last_group.push(idx);
-            } else {
-                // Otherwise start a new group
-                groups.push(vec![idx]);
+            .filter(|(_, (_, _, kind))| *kind != ChangeType::Unchanged)
+            .map(|(index, _)| index)
+            .peekable();
+        let mut previous_end = None;
+        std::iter::from_fn(move || {
+            let first = changed.next()?;
+            let start = first.saturating_sub(context_size);
+            let end_for = |index: usize| {
+                index
+                    .saturating_add(context_size)
+                    .saturating_add(1)
+                    .min(lines.len())
+            };
+            let mut end = end_for(first);
+            while let Some(&next) = changed
+                .peek()
+                .filter(|&&next| next.saturating_sub(context_size) <= end)
+            {
+                changed.next();
+                end = end_for(next);
             }
-        }
-
-        // Build the result by including context around each group
-        let mut result = Vec::new();
-        let mut last_included_end = None;
-
-        for group in groups.iter() {
-            // SAFETY: Each group is always non-empty (created as vec![idx] or via push)
-            let group_start = *group.first().unwrap();
-            let group_end = *group.last().unwrap();
-
-            // Calculate the range to include (with context)
-            let start = group_start.saturating_sub(context_size);
-            let end = (group_end + context_size + 1).min(lines.len());
-
-            // Add "..." between distant groups (but not before the first group)
-            if let Some(last_end) = last_included_end {
-                // If there's a gap between groups and it's more than context_size lines
-                if start > last_end + context_size {
-                    // Insert a placeholder for "..."
-                    result.push((0, "...".to_string(), ChangeType::Unchanged));
-                }
-            }
-
-            // Add all lines in this group's range
-            for i in start..end {
-                if let Some(line) = lines.get(i) {
-                    result.push(line.clone());
-                }
-            }
-
-            last_included_end = Some(end);
-        }
-
-        result
+            let ellipsis = context_size != 0
+                && previous_end
+                    .is_some_and(|last_end: usize| start > last_end.saturating_add(context_size));
+            previous_end = Some(end);
+            Some(
+                ellipsis
+                    .then_some((0, "...", ChangeType::Unchanged))
+                    .into_iter()
+                    .chain(
+                        lines[start..end].iter().map(|(number, content, kind)| {
+                            (*number, content.as_str(), kind.clone())
+                        }),
+                    ),
+            )
+        })
+        .flatten()
     }
 
-    /// Format changes in streaming mode (without storing all lines)
-    /// For Chunk 6: Simple diff showing only changed lines without context
     fn format_changes_streaming(
         changes: &[crate::file_processor::LineChange],
-        _context_size: usize,
-    ) -> Vec<(usize, String, ChangeType)> {
-        // In streaming mode (Chunk 6), we show only changed lines without context
-        // This saves memory for large files
+    ) -> impl Iterator<Item = (usize, &str, ChangeType)> {
         changes
             .iter()
-            .map(|c| (c.line_number, c.content.clone(), c.change_type.clone()))
-            .collect()
+            .map(|c| (c.line_number, c.content.as_str(), c.change_type.clone()))
     }
 
     /// Format operation history
@@ -1087,7 +1042,7 @@ mod tests {
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
 
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 0);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 0).collect::<Vec<_>>();
 
         // Should only return changed lines
         assert_eq!(result.len(), 1);
@@ -1099,7 +1054,7 @@ mod tests {
     #[test]
     fn test_filter_lines_with_context_empty_input() {
         let all_lines = vec![];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -1111,7 +1066,7 @@ mod tests {
             (2, "line 2".to_string(), ChangeType::Unchanged),
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 2).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -1125,7 +1080,7 @@ mod tests {
             (4, "modified 2".to_string(), ChangeType::Modified),
             (5, "line 5".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // With context_size=1, threshold is 1*2+1=3
         // Changes at indices 1 and 3 are within threshold (3-1=2 <= 3)
@@ -1143,10 +1098,10 @@ mod tests {
             (5, "line 5".to_string(), ChangeType::Unchanged),
             (6, "line 6".to_string(), ChangeType::Modified),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should contain "..." for distant groups
-        let has_ellipsis = result.iter().any(|(_, content, _)| content == "...");
+        let has_ellipsis = result.iter().any(|(_, content, _)| *content == "...");
         assert!(
             has_ellipsis,
             "Expected '...' placeholder in result for distant groups"
@@ -1169,7 +1124,7 @@ mod tests {
                 old_content: None,
             },
         ];
-        let result = DiffFormatter::format_changes_streaming(&changes, 2);
+        let result = DiffFormatter::format_changes_streaming(&changes).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].0, 1);
@@ -1183,7 +1138,7 @@ mod tests {
     #[test]
     fn test_format_changes_streaming_empty() {
         let changes = vec![];
-        let result = DiffFormatter::format_changes_streaming(&changes, 2);
+        let result = DiffFormatter::format_changes_streaming(&changes).collect::<Vec<_>>();
 
         assert_eq!(result.len(), 0);
     }
@@ -1315,7 +1270,7 @@ mod tests {
             (3, "line 3".to_string(), ChangeType::Unchanged),
             (4, "last modified".to_string(), ChangeType::Modified),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should handle boundaries correctly
         assert!(!result.is_empty());
@@ -1332,13 +1287,13 @@ mod tests {
             (2, "modified".to_string(), ChangeType::Modified),
             (3, "line 3".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 1).collect::<Vec<_>>();
 
         // Should include the change and context
         assert!(!result.is_empty());
         let has_modified = result
             .iter()
-            .any(|(_, content, ct)| content == "modified" && *ct == ChangeType::Modified);
+            .any(|(_, content, ct)| *content == "modified" && *ct == ChangeType::Modified);
         assert!(has_modified);
     }
 
@@ -1351,7 +1306,7 @@ mod tests {
             (4, "line 4".to_string(), ChangeType::Unchanged),
             (5, "line 5".to_string(), ChangeType::Unchanged),
         ];
-        let result = DiffFormatter::filter_lines_with_context(&all_lines, 10);
+        let result = DiffFormatter::filter_lines_with_context(&all_lines, 10).collect::<Vec<_>>();
 
         // With large context, should include most/all lines
         assert!(result.len() >= 3); // At minimum: the change and some context

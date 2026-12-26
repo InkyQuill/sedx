@@ -1053,6 +1053,91 @@ fn check_file_contract(mode: &str) {
 }
 
 #[test]
+fn long_streaming_records_keep_bytes_and_provenance_across_cycles() {
+    // Each of the first two records spans multiple reader buffers.
+    let padding = "a".repeat(10_000);
+    let first = format!("foo{padding}foo{padding}foo\r\n");
+    let mut second = vec![b'b'; 20_000];
+    second.extend_from_slice(b"\x00\xff\n");
+    let last = b"foo";
+    let input = [first.as_bytes(), &second, last].concat();
+    let shortened = format!("Z{padding}Z{padding}Z\r\n");
+    let expanded = format!("longer{padding}longer{padding}longer\r\n");
+    let cases = [
+        ("s/absent/Z/g", input.clone(), None),
+        (
+            "s/foo/Z/g",
+            [shortened.as_bytes(), &second, b"Z"].concat(),
+            None,
+        ),
+        (
+            "s/foo/longer/g",
+            [expanded.as_bytes(), &second, b"longer"].concat(),
+            None,
+        ),
+        (r"1N;/\n/D;$s/foo/Z/g", [&second[..], b"Z"].concat(), None),
+        ("1z;1N", [b"\n", &second[..], last].concat(), None),
+        (
+            "1h;2x;3g",
+            [first.as_bytes(), first.as_bytes(), &second].concat(),
+            None,
+        ),
+        (
+            "1n;$s/foo/Z/g;=",
+            [first.as_bytes(), &second, b"Z"].concat(),
+            Some([first.as_bytes(), b"2\n", &second, b"3\nZ"].concat()),
+        ),
+    ];
+    for dialect in ["-B", "-E"] {
+        for (script, expected, numbered) in &cases {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("input");
+            fs::write(&path, &input).unwrap();
+            if let Some(gnu) = gnu_text_output(
+                dir.path(),
+                "C",
+                dialect,
+                &["-e", script],
+                b"",
+                Some("input"),
+            ) {
+                assert!(gnu.status.success() && gnu.stderr.is_empty(), "{script}");
+                assert!(
+                    gnu.stdout == *numbered.as_ref().unwrap_or(expected),
+                    "{script}"
+                );
+            }
+
+            let args = [
+                "--streaming",
+                "--no-context",
+                "--no-backup",
+                "--force",
+                "--json",
+                dialect,
+                "-e",
+                script,
+                "input",
+            ];
+            let preview = contract_command(dir.path(), &[&["--dry-run"][..], &args].concat());
+            assert!(fs::read(&path).unwrap() == input, "{script}");
+            let apply = contract_command(dir.path(), &args);
+            let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+            assert_eq!(report["files"][0]["is_streaming"], true, "{script}");
+            assert_eq!(preview.stdout, apply.stdout, "{script}");
+            assert!(fs::read(&path).unwrap() == *expected, "{script}");
+            if numbered.is_some() {
+                assert_eq!(report["files"][0]["printed_lines"], json!(["2", "3"]));
+                assert_eq!(report["files"][0]["changes"][0]["line_number"], 3);
+            }
+            if script == &"s/absent/Z/g" {
+                assert_eq!(report["files"][0]["changes"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
 fn streaming_file_contract() {
     check_file_contract("--streaming");
 }
@@ -5692,6 +5777,137 @@ fn quit_defers_reading_positional_inputs_until_reached() {
     }
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::read(unreadable).unwrap(), b"keep\n");
+}
+
+#[cfg(unix)]
+fn run_with_closing_stdout(
+    mut command: std::process::Command,
+    dir: &Path,
+    input: &[u8],
+    prefix_len: usize,
+) -> Output {
+    use std::io::{Read, Seek, Write, pipe};
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut stdin = tempfile::tempfile_in(dir).unwrap();
+    stdin.write_all(input).unwrap();
+    stdin.rewind().unwrap();
+    let (mut reader, writer) = pipe().unwrap();
+    let consumer = if prefix_len == 0 {
+        drop(reader);
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let mut prefix = vec![0; prefix_len];
+            reader.read_exact(&mut prefix)?;
+            Ok::<_, std::io::Error>(prefix)
+        }))
+    };
+    let child = command
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("SEDX_HOME", dir.join("state"))
+        .env_remove("POSIXLY_CORRECT")
+        .stdin(stdin)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn();
+    drop(command);
+    let mut child = child.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => break false,
+        }
+    };
+    if !finished {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output();
+    let consumed = consumer.map(|reader| reader.join().unwrap());
+    let mut output = output.unwrap();
+    assert!(finished, "producer did not finish in time: {output:?}");
+    if let Some(prefix) = consumed {
+        output.stdout = prefix.unwrap();
+    }
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn stdin_filter_exits_by_sigpipe_when_the_reader_closes() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = tempdir().unwrap();
+    let lines = b"a\n".repeat(500_000);
+    let mut unterminated = lines.clone();
+    unterminated.push(b'a');
+    type PipeCase<'a> = (&'static [&'static str], &'a [u8], &'static [u8]);
+    let cases: &[PipeCase<'_>] = &[
+        (&["p"], &lines, b"a\n"),
+        (&["-n", "p"], &lines, b"a\n"),
+        (&[""], &unterminated, b"a\n"),
+        (&[""], b"a", b""),
+    ];
+    for dialect in [Dialect::Bre, Dialect::Ere] {
+        for &(args, input, prefix) in cases {
+            let check = |command| {
+                let output = run_with_closing_stdout(command, dir.path(), input, prefix.len());
+                assert_eq!(
+                    output.status.signal(),
+                    Some(libc::SIGPIPE),
+                    "{dialect:?} {args:?}: {output:?}"
+                );
+                assert_eq!(output.stdout, prefix);
+                assert!(output.stderr.is_empty(), "{output:?}");
+            };
+            if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
+                let mut gnu =
+                    Command::new(std::env::var_os("SEDX_GNU_SED").unwrap_or_else(|| "sed".into()));
+                gnu.args(dialect.gnu_flag()).args(args);
+                check(gnu);
+            }
+            let mut sedx = Command::new(env!("CARGO_BIN_EXE_sedx"));
+            sedx.arg(dialect.sedx_flag()).args(args);
+            check(sedx);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_file_report_pipe_keeps_write_failure_and_backup_contract() {
+    use std::process::Command;
+
+    for mode in ["--streaming", "--no-streaming"] {
+        for json in [false, true] {
+            for preview in [false, true] {
+                let dir = tempdir().unwrap();
+                let input = dir.path().join("input");
+                fs::write(&input, b"a\nb\n").unwrap();
+                let mut sedx = Command::new(env!("CARGO_BIN_EXE_sedx"));
+                sedx.args([mode, "-B", "s/a/A/", "input"])
+                    .args(json.then_some("--json"))
+                    .args(preview.then_some("--dry-run"));
+                let output = run_with_closing_stdout(sedx, dir.path(), b"", 0);
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("Broken pipe"),
+                    "{output:?}"
+                );
+                assert_eq!(
+                    fs::read(&input).unwrap(),
+                    if preview { b"a\nb\n" } else { b"A\nb\n" }
+                );
+                let backups = dir.path().join("state/.sedx/backups");
+                assert_eq!(backups.exists(), !preview);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
