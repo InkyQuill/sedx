@@ -5,6 +5,7 @@ use crate::batch_resources::{ApplySpace, ClosedScratch, ScratchBudget, ScratchFi
 use crate::cli::RegexFlavor;
 use crate::command::{Command, CommandAddress};
 use crate::diff_formatter::{ChangeRecords, ReportPrints, StreamingReport};
+use crate::file_processor::common::spool::{read_edit, write_edit};
 use crate::file_processor::common::{
     AddressContext, ChangeType, FileDiff, FileEffects, FileReport, LineChange, Origins,
     PatternEdit, RangeMatch, RangeState, Record, SelectedPrefix, SubstitutionEngine,
@@ -53,8 +54,13 @@ impl PreparedRewrite {
         })
     }
 
+    #[allow(dead_code, reason = "public library entry point")]
     pub fn original_for_backup(&self) -> Result<File> {
         self.original.open()
+    }
+
+    pub(crate) fn backup_source(&self) -> crate::backup_manager::BackupSource<'_> {
+        crate::backup_manager::BackupSource::Scratch(&self.original)
     }
 
     fn open_target(&self, directory: &File, path: &Path) -> Result<File> {
@@ -183,7 +189,7 @@ fn persist_rewrite(
     stage: path_policy::ScratchPath,
     path: &Path,
     input_binding: path_policy::OperandBinding,
-    original: &mut impl BufRead,
+    original: &mut (impl BufRead + Seek),
 ) -> Result<()> {
     let directory = path_policy::open_output_parent(path)?;
     let target = path_policy::open_edit_target_in(&directory, path)?;
@@ -199,6 +205,7 @@ fn persist_rewrite(
         path,
         |_| Ok(()),
         |target| {
+            original.rewind()?;
             anyhow::ensure!(
                 same_bytes(original, &mut BufReader::new(target))?,
                 "{} changed while processing. Run sedx again.",
@@ -344,7 +351,7 @@ fn record_selected_pattern(
         writer.next_line,
         &mut writer.selected_prefixes,
     ) {
-        serde_json::to_writer(
+        write_edit(
             spool,
             &PatternEdit {
                 input,
@@ -726,8 +733,12 @@ impl StreamProcessor {
                 edits.rewind()?;
             }
             let edit_records = edits.iter_mut().flat_map(|edits| {
-                serde_json::Deserializer::from_reader(BufReader::new(edits.get_mut()))
-                    .into_iter::<PatternEdit>()
+                let mut reader = BufReader::new(edits.get_mut());
+                std::iter::from_fn(move || match read_edit(&mut reader) {
+                    Ok(Some(edit)) => Some(Ok(edit)),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(error)),
+                })
             });
             compare_rewrite_lines(
                 reader,
@@ -1307,7 +1318,7 @@ impl StreamProcessor {
                     && let (Some(edits), Some(start), Some(end)) =
                         (&mut self.pattern_edits, output_start, writer.next_line)
                 {
-                    serde_json::to_writer(
+                    write_edit(
                         edits,
                         &PatternEdit {
                             input: input_start - 1..line_num,
@@ -1393,7 +1404,7 @@ impl StreamProcessor {
                 if track_edits
                     && let (Some(edits), Some(output)) = (&mut self.pattern_edits, writer.next_line)
                 {
-                    serde_json::to_writer(
+                    write_edit(
                         edits,
                         &PatternEdit {
                             input: line_num..line_num,
@@ -1625,7 +1636,7 @@ impl StreamProcessor {
 fn compare_rewrite_lines(
     mut input: impl BufRead,
     mut output: impl BufRead,
-    mut edits: impl Iterator<Item = serde_json::Result<PatternEdit>>,
+    mut edits: impl Iterator<Item = io::Result<PatternEdit>>,
     mut on_change: Option<&mut dyn FnMut(LineChange) -> Result<()>>,
     discard_unread_input: bool,
 ) -> Result<bool> {

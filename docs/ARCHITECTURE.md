@@ -327,7 +327,7 @@ show_warnings = true             # Show compatibility warnings
 
 [processing]
 context_lines = 2                # Diff context (max: 10)
-max_memory_mb = 100              # Streaming threshold
+max_memory_mb = 100              # Streaming threshold and buffered stdin limit
 streaming = true                 # Request streaming even below the threshold
 ```
 

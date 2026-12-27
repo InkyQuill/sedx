@@ -1,4 +1,4 @@
-use crate::batch_resources::HashingReader;
+use crate::batch_resources::{ClosedScratch, HashingReader};
 use crate::metadata_limits::{MetadataLimit, check_bytes, read_open_file};
 use crate::path_policy::{self, FileIdentity, reject_parent_traversal};
 use crate::terminal_text::{visible, visible_lines, visible_path};
@@ -157,8 +157,8 @@ fn payload_hasher(binding: &[u8]) -> blake3::Hasher {
     hasher
 }
 
-fn copy_and_hash(
-    reader: &mut impl Read,
+fn copy_and_hash<R: Read + ?Sized>(
+    reader: &mut R,
     writer: &mut impl Write,
     hash: &mut blake3::Hasher,
 ) -> Result<u64> {
@@ -220,8 +220,24 @@ impl<W: Write> Write for HashingOutput<W> {
     }
 }
 
+pub(crate) enum BackupSource<'a> {
+    File(BufReader<fs::File>),
+    Scratch(&'a ClosedScratch),
+}
+
+impl BackupSource<'_> {
+    fn copy_and_hash(self, writer: &mut impl Write, hash: &mut blake3::Hasher) -> Result<u64> {
+        match self {
+            Self::File(mut reader) => copy_and_hash(&mut reader, writer, hash),
+            Self::Scratch(scratch) => {
+                scratch.read_verified(|reader| copy_and_hash(reader, writer, hash))
+            }
+        }
+    }
+}
+
 fn zstd_copy(
-    reader: &mut impl Read,
+    source: BackupSource<'_>,
     dest: fs::File,
     binding: &[u8],
     remaining: u64,
@@ -237,7 +253,7 @@ fn zstd_copy(
         1,
     )?;
     let mut original = payload_hasher(binding);
-    let original_size = copy_and_hash(reader, &mut encoder, &mut original)?;
+    let original_size = source.copy_and_hash(&mut encoder, &mut original)?;
     let output = encoder.finish()?;
     let compressed_size = remaining - output.remaining;
     let compressed_blake3 = output.inner.hash.finalize().to_hex().to_string();
@@ -611,6 +627,11 @@ impl RestoreEntry {
             .with_file_name(format!(".sedx-restore-{token}-{index}"))
     }
 
+    #[cfg(windows)]
+    fn displaced_path(&self, token: Uuid, index: usize) -> PathBuf {
+        path_policy::displaced_restore_path(&self.staged_path(token, index), &self.destination)
+    }
+
     fn destination_state(
         &self,
         directory: &fs::File,
@@ -932,7 +953,10 @@ impl BackupManager {
             &lock,
             expression,
             &order,
-            |path| path_policy::open_bound_input(path, sources.get(path).copied()),
+            |path| {
+                path_policy::open_bound_input(path, sources.get(path).copied())
+                    .map(|file| BackupSource::File(BufReader::new(file)))
+            },
             |archive, path, id| {
                 let metadata = Self::read_archive_metadata_in(archive, path, id)?;
                 for file in metadata.files {
@@ -977,10 +1001,10 @@ impl BackupManager {
             expression,
             paths,
             |path| {
-                rewrites
+                let rewrite = rewrites
                     .get(path)
-                    .context("Missing prepared file rewrite")?
-                    .original_for_backup()
+                    .context("Missing prepared file rewrite")?;
+                Ok(rewrite.backup_source())
             },
             |_, _, _| {
                 let mut space = crate::batch_resources::ApplySpace::default();
@@ -1000,12 +1024,12 @@ impl BackupManager {
         Ok(id)
     }
 
-    fn publish_snapshot<'a>(
+    fn publish_snapshot<'a, 'b>(
         &self,
         lock: &LockedStore,
         expression: &str,
         sources: impl IntoIterator<Item = &'a PathBuf>,
-        open_source: impl Fn(&PathBuf) -> Result<fs::File>,
+        open_source: impl Fn(&PathBuf) -> Result<BackupSource<'b>>,
         verify_sources: impl FnOnce(&fs::File, &Path, &str) -> Result<()>,
     ) -> Result<(String, StoreInventory)> {
         let directory = &lock.directory;
@@ -1105,13 +1129,13 @@ impl BackupManager {
         Ok((id, outcome?))
     }
 
-    fn write_archive(
+    fn write_archive<'a, 'b>(
         id: &str,
         expression: &str,
         directory: &fs::File,
         backup_dir: &Path,
-        original_paths: Vec<(PathBuf, &PathBuf)>,
-        open_source: impl Fn(&PathBuf) -> Result<fs::File>,
+        original_paths: Vec<(PathBuf, &'a PathBuf)>,
+        open_source: impl Fn(&PathBuf) -> Result<BackupSource<'b>>,
         mut remaining: u64,
     ) -> Result<BackupMetadata> {
         let payloads =
@@ -1128,7 +1152,7 @@ impl BackupManager {
             let dest =
                 path_policy::create_restore_file_in(&payloads, &backup_dir.join(&backup_path))?;
             let integrity = zstd_copy(
-                &mut BufReader::new(source),
+                source,
                 dest,
                 &binding(id, &backup_path, &original_path)?,
                 remaining.min(path_policy::directory_available_space(directory)?),
@@ -1636,12 +1660,45 @@ impl BackupManager {
             let directory = restore_directory(destination, store)?;
             journal.verify_parent(index, &directory, destination)?;
             let stage = if let Some(file) = path_policy::open_restore_stage(&directory, &stage)? {
-                ensure!(
-                    RestoreFileState::read_open_file(&file)?.matches(&target.after, false, 0),
-                    "Prepared restore file changed: {}",
-                    visible_path(&stage)
-                );
-                Some(stage)
+                let actual = RestoreFileState::read_open_file(&file)?;
+                if actual.matches(&target.after, false, 0) {
+                    Some(stage)
+                } else {
+                    let before_unlinks = target
+                        .before
+                        .as_ref()
+                        .and_then(RestoreFileState::inode_key)
+                        .and_then(|key| unlinks.get(&key).copied())
+                        .unwrap_or(0);
+                    let exchanged = recovering
+                        && target
+                            .before
+                            .as_ref()
+                            .is_some_and(|before| actual.matches(before, true, before_unlinks));
+                    ensure!(
+                        exchanged,
+                        "Prepared restore file changed: {}",
+                        visible_path(&stage)
+                    );
+                    ensure!(
+                        restore_state_matches(
+                            entry.destination_state(&directory, false)?.as_ref(),
+                            Some(&target.after),
+                            true,
+                            0,
+                        ),
+                        "Rollback conflict: destination changed: {}. Backup {} retained.",
+                        visible_path(destination),
+                        journal.id
+                    );
+                    drop(file);
+                    path_policy::clean_restore_stage(&directory, &stage)?;
+                    if let Some(key) = target.before.as_ref().and_then(RestoreFileState::inode_key)
+                    {
+                        *unlinks.entry(key).or_insert(0) += 1;
+                    }
+                    None
+                }
             } else {
                 ensure!(
                     restore_state_matches(
@@ -1654,6 +1711,26 @@ impl BackupManager {
                     visible_path(destination),
                     journal.id
                 );
+                #[cfg(windows)]
+                if let Some(displaced) = path_policy::open_restore_stage(
+                    &directory,
+                    &entry.displaced_path(journal.token, index),
+                )? {
+                    let expected = target
+                        .before
+                        .as_ref()
+                        .context("Displaced restore target has no previous state")?;
+                    ensure!(
+                        RestoreFileState::read_open_file(&displaced)?.matches(expected, true, 0),
+                        "Displaced restore target changed: {}",
+                        visible_path(destination)
+                    );
+                    drop(displaced);
+                    path_policy::clean_restore_stage(
+                        &directory,
+                        &entry.displaced_path(journal.token, index),
+                    )?;
+                }
                 if let Some(key) = target.before.as_ref().and_then(RestoreFileState::inode_key) {
                     *unlinks.entry(key).or_insert(0) += 1;
                 }
@@ -1729,13 +1806,27 @@ impl BackupManager {
                 visible_path(destination),
                 journal.id
             );
-            path_policy::publish_restore_file(
-                &directory,
-                &file,
-                &stage,
-                destination,
-                target.before.is_some(),
-            )
+            if let Some(expected) = &target.before {
+                let unlinked = key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0);
+                path_policy::publish_restore_file_checked(
+                    &directory,
+                    &file,
+                    &stage,
+                    destination,
+                    |displaced| {
+                        let actual = RestoreFileState::read_open_file(displaced)?;
+                        ensure!(
+                            actual.matches(expected, true, unlinked),
+                            "Rollback conflict: destination changed: {}. Backup {} retained.",
+                            visible_path(destination),
+                            journal.id
+                        );
+                        Ok(())
+                    },
+                )
+            } else {
+                path_policy::publish_restore_file(&directory, &file, &stage, destination, false)
+            }
             .with_context(|| format!("Failed to restore file: {}", visible_path(destination)))?;
             if let Some(key) = key {
                 *unlinks.entry(key).or_insert(0) += 1;
@@ -2368,7 +2459,10 @@ mod tests {
                 &lock,
                 "",
                 std::slice::from_ref(&input),
-                |path| path_policy::open_input(path),
+                |path| {
+                    path_policy::open_input(path)
+                        .map(|file| BackupSource::File(BufReader::new(file)))
+                },
                 |_, _, _| Ok(()),
             )?;
             let fresh = manager.inventory_in(&lock.directory)?;
@@ -2655,7 +2749,9 @@ mod tests {
             &lock,
             "test",
             &[input],
-            |path| path_policy::open_input(path),
+            |path| {
+                path_policy::open_input(path).map(|file| BackupSource::File(BufReader::new(file)))
+            },
             |_, _, _| Ok(()),
         )?;
         let archive = original.join(id);

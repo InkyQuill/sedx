@@ -87,7 +87,7 @@ fn write_json_change(writer: &mut impl Write, change: &LineChange) -> io::Result
     Ok(())
 }
 
-/// Internal spool records omit the field names repeated by public JSON.
+/// Internal spool records use compact binary encoding; public JSON is unchanged.
 pub(crate) struct ChangeRecords {
     writer: BufWriter<ScratchSpool>,
     has_changes: bool,
@@ -101,17 +101,9 @@ impl ChangeRecords {
         }
     }
 
-    pub(crate) fn push(&mut self, change: LineChange) -> serde_json::Result<()> {
+    pub(crate) fn push(&mut self, change: LineChange) -> io::Result<()> {
         self.has_changes |= change.change_type != ChangeType::Unchanged;
-        serde_json::to_writer(
-            &mut self.writer,
-            &(
-                change.line_number,
-                change.change_type,
-                change.content,
-                change.old_content,
-            ),
-        )
+        crate::file_processor::common::spool::write_change(&mut self.writer, &change)
     }
 
     pub(crate) fn has_changes(&self) -> bool {
@@ -122,23 +114,16 @@ impl ChangeRecords {
         self.writer.flush()
     }
 
-    pub(crate) fn read(
-        &mut self,
-    ) -> io::Result<impl Iterator<Item = serde_json::Result<LineChange>>> {
+    pub(crate) fn read(&mut self) -> io::Result<impl Iterator<Item = io::Result<LineChange>>> {
         self.writer.rewind()?;
-        let reader = io::BufReader::new(self.writer.get_mut());
-        Ok(serde_json::Deserializer::from_reader(reader)
-            .into_iter::<(usize, ChangeType, String, Option<String>)>()
-            .map(|record| {
-                record.map(
-                    |(line_number, change_type, content, old_content)| LineChange {
-                        line_number,
-                        change_type,
-                        content,
-                        old_content,
-                    },
-                )
-            }))
+        let mut reader = io::BufReader::new(self.writer.get_mut());
+        Ok(std::iter::from_fn(
+            move || match crate::file_processor::common::spool::read_change(&mut reader) {
+                Ok(Some(change)) => Some(Ok(change)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            },
+        ))
     }
 }
 
@@ -717,15 +702,25 @@ mod tests {
     fn change_records_reject_invalid_or_truncated_rows() {
         let temp = tempfile::tempdir().unwrap();
         let budget = ScratchBudget::default();
-        for (row, is_eof) in [
-            (br#"[1,"Modified","text""#.as_slice(), true),
-            (br#"[1,"Unknown","text",null]"#.as_slice(), false),
+        let change = LineChange {
+            line_number: 1,
+            change_type: ChangeType::Modified,
+            content: "text".into(),
+            old_content: None,
+        };
+        let mut valid = Vec::new();
+        crate::file_processor::common::spool::write_change(&mut valid, &change).unwrap();
+        let mut invalid = valid.clone();
+        invalid[8] = 99;
+        for (row, expected) in [
+            (&valid[..valid.len() - 1], io::ErrorKind::UnexpectedEof),
+            (invalid.as_slice(), io::ErrorKind::InvalidData),
         ] {
             let spool = ScratchSpool::spool(temp.path(), &budget, None).unwrap();
             let mut records = ChangeRecords::new(spool);
             records.writer.write_all(row).unwrap();
             let error = records.read().unwrap().next().unwrap().unwrap_err();
-            assert_eq!(error.is_eof(), is_eof);
+            assert_eq!(error.kind(), expected);
         }
     }
 

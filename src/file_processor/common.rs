@@ -1,6 +1,7 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) mod locale_regex;
 pub(crate) mod sed_regex;
+pub(crate) mod spool;
 use crate::cli::RegexFlavor;
 use crate::command::{
     Address, AddressPattern, Command, CommandAddress, CommandText, SubstitutionFlags,
@@ -420,54 +421,139 @@ pub fn contains_input_read(commands: &[Command]) -> bool {
 
 /// Byte offsets at which physical input records entered a buffer.
 #[derive(Clone, Default)]
-pub(super) struct Origins(Vec<(usize, usize)>);
+pub(super) struct Origins(OriginAnchors);
+
+#[derive(Clone, Default)]
+enum OriginAnchors {
+    #[default]
+    Empty,
+    Single((usize, usize)),
+    Multiple(Vec<(usize, usize)>),
+}
+
+impl OriginAnchors {
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(anchor) => std::slice::from_ref(anchor),
+            Self::Multiple(anchors) => anchors,
+        }
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum Sources {
+    #[default]
+    Missing,
+    Single(Option<usize>),
+    Multiple(Vec<Option<usize>>),
+}
+
+impl Sources {
+    pub(super) fn as_slice(&self) -> &[Option<usize>] {
+        match self {
+            Self::Missing => &[],
+            Self::Single(source) => std::slice::from_ref(source),
+            Self::Multiple(sources) => sources,
+        }
+    }
+}
 
 impl Origins {
     pub fn input(index: usize) -> Self {
-        Self(vec![(0, index)])
+        Self(OriginAnchors::Single((0, index)))
     }
 
     pub fn append(&mut self, offset: usize, other: &Self) {
-        self.0
-            .extend(other.0.iter().map(|&(at, index)| (offset + at, index)));
+        let other = other.as_slice();
+        if other.is_empty() {
+            return;
+        }
+        match &mut self.0 {
+            OriginAnchors::Empty => {
+                self.0 = if let [anchor] = other {
+                    OriginAnchors::Single((offset + anchor.0, anchor.1))
+                } else {
+                    OriginAnchors::Multiple(
+                        other
+                            .iter()
+                            .map(|&(at, index)| (offset + at, index))
+                            .collect(),
+                    )
+                };
+            }
+            OriginAnchors::Single(anchor) => {
+                let first = *anchor;
+                let mut anchors = Vec::with_capacity(other.len() + 1);
+                anchors.push(first);
+                anchors.extend(other.iter().map(|&(at, index)| (offset + at, index)));
+                self.0 = OriginAnchors::Multiple(anchors);
+            }
+            OriginAnchors::Multiple(anchors) => {
+                anchors.extend(other.iter().map(|&(at, index)| (offset + at, index)));
+            }
+        }
     }
 
     pub fn discard_prefix(&mut self, offset: usize) {
-        self.0.retain_mut(|(at, _)| {
-            if let Some(new_offset) = at.checked_sub(offset) {
-                *at = new_offset;
-                true
-            } else {
-                false
+        match &mut self.0 {
+            OriginAnchors::Empty => {}
+            OriginAnchors::Single(anchor) => {
+                if let Some(new_offset) = anchor.0.checked_sub(offset) {
+                    anchor.0 = new_offset;
+                } else {
+                    self.0 = OriginAnchors::Empty;
+                }
             }
-        });
+            OriginAnchors::Multiple(anchors) => anchors.retain_mut(|(at, _)| {
+                if let Some(new_offset) = at.checked_sub(offset) {
+                    *at = new_offset;
+                    true
+                } else {
+                    false
+                }
+            }),
+        }
     }
 
     pub fn is_single_source(&self, index: usize, text_len: usize) -> bool {
-        matches!(self.0.as_slice(), [(offset, source)] if *source == index && *offset <= text_len)
+        matches!(self.as_slice(), [(offset, source)] if *source == index && *offset <= text_len)
     }
 
-    pub fn sources(&self, text: &str) -> Vec<Option<usize>> {
-        let mut anchors = self.0.iter().peekable();
+    fn as_slice(&self) -> &[(usize, usize)] {
+        self.0.as_slice()
+    }
+
+    pub fn sources(&self, text: &str) -> Sources {
+        let mut anchors = self.as_slice().iter().peekable();
         let mut offset = 0;
-        text.split('\n')
-            .map(|line| {
-                let end = offset + line.len();
-                let mut source = None;
-                while let Some(&(_, index)) = anchors.next_if(|&&(at, _)| at <= end) {
-                    source.get_or_insert(index);
-                }
-                offset = end + 1;
-                source
-            })
-            .collect()
+        let mut next_source = |line: &str| {
+            let end = offset + line.len();
+            let mut source = None;
+            while let Some(&(_, index)) = anchors.next_if(|&&(at, _)| at <= end) {
+                source.get_or_insert(index);
+            }
+            offset = end + 1;
+            source
+        };
+        let mut lines = text.split('\n');
+        let first = next_source(lines.next().expect("split yields one record"));
+        let Some(second) = lines.next() else {
+            return Sources::Single(first);
+        };
+        let mut sources = Vec::with_capacity(2 + lines.size_hint().0);
+        sources.push(first);
+        sources.push(next_source(second));
+        sources.extend(lines.map(next_source));
+        Sources::Multiple(sources)
     }
 
     fn substitute(&mut self, edits: &[(std::ops::Range<usize>, usize)]) {
         let mut edits = edits.iter().peekable();
         let mut before = 0;
         let mut after = 0;
-        self.0.retain_mut(|(at, _)| {
+        let mut retain = |(at, _): &mut (usize, usize)| {
             while let Some((old, new_len)) = edits.peek()
                 && old.end <= *at
                 // An insertion at an anchor precedes the original text.
@@ -485,14 +571,23 @@ impl Origins {
             }
             *at = after + (*at - before);
             true
-        });
+        };
+        match &mut self.0 {
+            OriginAnchors::Empty => {}
+            OriginAnchors::Single(anchor) => {
+                if !retain(anchor) {
+                    self.0 = OriginAnchors::Empty;
+                }
+            }
+            OriginAnchors::Multiple(anchors) => anchors.retain_mut(retain),
+        }
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SelectedPrefix {
     pub output_start: usize,
-    pub sources: Vec<Option<usize>>,
+    pub sources: Sources,
 }
 
 /// A pattern space can span multiple physical input lines after N.
@@ -527,7 +622,11 @@ impl PatternEdit {
         let mut retained = vec![false; old.len()];
         for prefix in prefixes {
             let start = prefix.output_start - self.output.start;
-            for (slot, origin) in sources.iter_mut().skip(start).zip(&prefix.sources) {
+            for (slot, origin) in sources
+                .iter_mut()
+                .skip(start)
+                .zip(prefix.sources.as_slice())
+            {
                 let Some(index) = origin.and_then(|origin| origin.checked_sub(self.input.start))
                 else {
                     continue;

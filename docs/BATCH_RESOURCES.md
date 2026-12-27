@@ -24,7 +24,8 @@ for confirmation once without holding an open descriptor per input.
   File payloads and rendered reports accumulate on disk. While processing a
   file, the selected processor and formatter still need their single-file
   working memory. `[processing].max_memory_mb` supplies the input-size
-  threshold for automatic processor selection.
+  threshold for automatic processor selection and the byte limit for buffered
+  stdin input.
 - **Temporary disk.** The first scratch allocation on a filesystem sets the
   batch allowance for that filesystem to half its then-available space. Each
   private rewrite directory is charged one allocation block. Each scratch

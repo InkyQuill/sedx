@@ -150,6 +150,12 @@ impl StagedOutputs {
         self.files[index].scratch.reserve_through(length)
     }
 
+    pub(super) fn finish(&mut self) {
+        for file in &mut self.files {
+            file.scratch.finish();
+        }
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         for (path, snapshot, _) in &self.destinations {
             Self::verify_destination(path, snapshot)?;

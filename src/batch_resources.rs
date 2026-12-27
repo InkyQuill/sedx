@@ -83,8 +83,9 @@ impl ScratchBudget {
             path: path.into(),
             bytes: 0,
             block,
+            spare: 0,
         };
-        reservation.grow(block)?;
+        reservation.grow_exact(block)?;
         Ok(reservation)
     }
 }
@@ -270,18 +271,38 @@ struct Reservation {
     path: PathBuf,
     bytes: u64,
     block: u64,
+    spare: u64,
 }
 
 impl Reservation {
-    fn grow(&mut self, amount: u64) -> io::Result<()> {
+    fn grow_exact(&mut self, amount: u64) -> io::Result<()> {
         if amount == 0 {
+            return Ok(());
+        }
+        let mut volumes = self.volumes.lock().expect("scratch budget lock");
+        volumes
+            .get_mut(&self.key)
+            .expect("registered scratch volume")
+            .reserve(amount, &self.path)?;
+        self.bytes += amount;
+        Ok(())
+    }
+
+    fn grow(&mut self, amount: u64) -> io::Result<()> {
+        if amount <= self.spare {
+            self.spare -= amount;
+            self.bytes += amount;
             return Ok(());
         }
         let mut volumes = self.volumes.lock().expect("scratch budget lock");
         let volume = volumes
             .get_mut(&self.key)
             .expect("registered scratch volume");
-        volume.reserve(amount, &self.path)?;
+        let needed = amount - self.spare;
+        let quantum = self.block.saturating_mul(256);
+        let reservation = needed.max(quantum.min(volume.limit / 16));
+        volume.reserve(reservation, &self.path)?;
+        self.spare += reservation - needed;
         self.bytes += amount;
         Ok(())
     }
@@ -290,18 +311,39 @@ impl Reservation {
         if amount == 0 {
             return;
         }
+        self.bytes -= amount;
+        self.spare += amount;
+        let quantum = self.block.saturating_mul(256);
+        if self.spare >= quantum {
+            self.flush_spare();
+        }
+    }
+
+    fn flush_spare(&mut self) {
+        if self.spare == 0 {
+            return;
+        }
         let mut volumes = self.volumes.lock().expect("scratch budget lock");
         volumes
             .get_mut(&self.key)
             .expect("registered scratch volume")
-            .used -= amount;
-        self.bytes -= amount;
+            .used -= self.spare;
+        self.spare = 0;
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.release(self.bytes);
+        let assigned = std::mem::take(&mut self.bytes);
+        if assigned != 0 {
+            self.volumes
+                .lock()
+                .expect("scratch budget lock")
+                .get_mut(&self.key)
+                .expect("registered scratch volume")
+                .used -= assigned;
+        }
+        self.flush_spare();
     }
 }
 
@@ -354,6 +396,10 @@ impl ScratchOutput {
         self.path.reopen(true).map_err(io::Error::other)
     }
 
+    pub(crate) fn finish(&mut self) {
+        self.reservation.flush_spare();
+    }
+
     pub(crate) fn reserve_through(&mut self, length: u64) -> io::Result<()> {
         let length = length.max(self.length);
         let block = self.reservation.block;
@@ -382,6 +428,7 @@ impl ScratchFile {
     }
 
     pub(crate) fn seal(mut self) -> Result<ClosedScratch> {
+        self.reservation.flush_spare();
         let hash = match self.append_hash.take() {
             Some(hash) => hash.finalize(),
             None => hash_file(&mut self.file)?,
@@ -623,7 +670,7 @@ impl ClosedScratch {
         target: File,
         directory: &File,
         path: &Path,
-        verify_original: impl FnOnce(&File) -> Result<()>,
+        verify_original: impl FnMut(&File) -> Result<()>,
     ) -> Result<()> {
         let hash = self.hash;
         self.path.persist(

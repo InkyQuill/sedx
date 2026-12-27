@@ -143,7 +143,7 @@ pub struct CycleState {
     hold_terminated: bool,
     pattern_origins: Origins,
     hold_origins: Origins,
-    output_sources: HashMap<usize, Vec<Option<usize>>>,
+    output_sources: HashMap<usize, super::common::Sources>,
 
     /// Current line number (1-indexed)
     pub line_num: usize,
@@ -260,7 +260,7 @@ fn record_selected_patterns(
     mut output: usize,
     lines: &[String],
     kinds: &[CycleOutput],
-    sources: &HashMap<usize, Vec<Option<usize>>>,
+    sources: &HashMap<usize, super::common::Sources>,
 ) -> bool {
     let mut input_start = input.start;
     let mut event_start = 0;
@@ -421,6 +421,7 @@ pub struct FileProcessor {
     // Phase 5: Flow control support
     // Phase 5: File I/O support
     dry_run: bool,
+    input_limit: Option<u64>,
     write_outputs: WriteOutputs,
     // Substitution engine for centralized escape processing
     sub_engine: SubstitutionEngine,
@@ -587,6 +588,9 @@ impl WriteOutputs {
     #[allow(dead_code, reason = "used by the CLI build of this module")]
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.flush()?;
+        if let Some(staged) = &self.staged {
+            staged.lock().expect("staged outputs lock").finish();
+        }
         // Staged writers keep the scratch inodes open until publication.
         if self.staged.is_none() {
             self.outputs = Arc::default();
@@ -829,6 +833,7 @@ impl FileProcessor {
             hold_terminated: true,
             no_default_output: false,
             dry_run: false,
+            input_limit: None,
             write_outputs: WriteOutputs::default(),
             sub_engine,
         }
@@ -845,12 +850,32 @@ impl FileProcessor {
     }
 
     fn read_input(&self, mut reader: impl Read) -> Result<String> {
+        if let Some(limit) = self.input_limit {
+            let mut reader = reader.take(limit.saturating_add(1));
+            if !self.sub_engine.byte_mode() {
+                let text = std::io::read_to_string(reader)?;
+                self.check_input_size(text.len(), limit)?;
+                return Ok(text);
+            }
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data)?;
+            self.check_input_size(data.len(), limit)?;
+            return Ok(sed_regex::store(&data));
+        }
         if !self.sub_engine.byte_mode() {
             return Ok(std::io::read_to_string(reader)?);
         }
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
         Ok(sed_regex::store(&data))
+    }
+
+    fn check_input_size(&self, bytes: usize, limit: u64) -> Result<()> {
+        anyhow::ensure!(
+            bytes as u64 <= limit,
+            "Buffered stdin exceeds the {limit}-byte processing.max_memory_mb limit. Use a streaming-compatible script, omit --no-streaming, or raise the configured limit."
+        );
+        Ok(())
     }
 
     fn output_bytes(&self, text: String) -> Vec<u8> {
@@ -868,6 +893,10 @@ impl FileProcessor {
 
     pub fn set_dry_run(&mut self, dry_run: bool) {
         self.dry_run = dry_run;
+    }
+
+    pub fn set_input_limit(&mut self, bytes: u64) {
+        self.input_limit = Some(bytes);
     }
 
     pub fn set_no_default_output(&mut self, no_output: bool) {
@@ -2022,5 +2051,21 @@ impl FileProcessor {
             }
         }
         Ok(CycleResult::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_input_limit_is_inclusive_and_checked_before_storage_conversion() {
+        for flavor in [crate::cli::RegexFlavor::PCRE, crate::cli::RegexFlavor::BRE] {
+            let mut processor = FileProcessor::with_regex_flavor(Vec::new(), flavor);
+            processor.set_input_limit(4);
+            assert_eq!(processor.read_input(&b"1234"[..]).unwrap(), "1234");
+            let error = processor.read_input(&b"12345"[..]).unwrap_err();
+            assert!(error.to_string().contains("4-byte"));
+        }
     }
 }

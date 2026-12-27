@@ -1438,10 +1438,14 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                         "fresh",
                         "fresh-independent",
                         "resume",
+                        "exchange",
                         "write",
                         "unlink",
                         "legacy",
                     ] {
+                        if scenario == "exchange" && permissions != 0o600 {
+                            continue;
+                        }
                         let fresh = scenario.starts_with("fresh");
                         if fresh && !matches!(entry, "rollback" | "restore") {
                             continue;
@@ -1569,7 +1573,14 @@ fn restore_replaces_hardlinked_targets_after_a_completed_rename() {
                             ] {
                                 fs::write(store.join(name), data.to_string()).unwrap();
                             }
-                            fs::rename(&stages[0], &paths[0]).unwrap();
+                            if scenario == "exchange" {
+                                let displaced = root.join("displaced-by-exchange");
+                                fs::rename(&paths[0], &displaced).unwrap();
+                                fs::rename(&stages[0], &paths[0]).unwrap();
+                                fs::rename(displaced, &stages[0]).unwrap();
+                            } else {
+                                fs::rename(&stages[0], &paths[0]).unwrap();
+                            }
                             if permissions != 0o600 {
                                 set_mode(&paths[1], permissions);
                             }

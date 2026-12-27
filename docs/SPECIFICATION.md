@@ -48,7 +48,7 @@ Redirecting stdout to a file that the script also writes selects the in-memory p
 
 For streaming stdin, substitution writes to auxiliary files are held in temporary storage until processing reaches EOF or a quit command. If reading stdin fails before then, the destination files keep their original contents. Stdout can already contain completed lines. If writing stdout fails, SedX continues processing the auxiliary writes until EOF or quit and publishes them before reporting the failure. On Unix, a closed stdout pipe terminates the stdin filter with `SIGPIPE`.
 
-`--no-streaming` or a script that requires an unsupported streaming operation, such as branching or reading an auxiliary file, selects the in-memory processor before reading stdin. It waits for EOF and retains the input and result in memory. `--streaming` requests streaming where supported.
+`--no-streaming` or a script that requires an unsupported streaming operation, such as branching or reading an auxiliary file, selects the in-memory processor before reading stdin. It waits for EOF and retains the input and result in memory. Input larger than `processing.max_memory_mb` MiB (100 MiB by default) is rejected before allocation exceeds that byte ceiling; use a streaming-compatible script or raise the configured limit. `--streaming` requests streaming where supported.
 
 For compatible file scripts the choice is:
 
@@ -332,7 +332,7 @@ Configuration reads and edits are limited to 1 MiB, including the edited copy. S
 | `backup.backup_dir` | Unset | Optional storage path for edits and backup management. |
 | `compatibility.show_warnings` | `true` | Enables compatibility warnings for default regex mode. |
 | `processing.context_lines` | `2` | Accepted setting. Use the CLI context flags to override the displayed default. |
-| `processing.max_memory_mb` | `100` | Size threshold used for streaming selection. |
+| `processing.max_memory_mb` | `100` | Size threshold for streaming selection and byte limit for buffered stdin input. |
 | `processing.streaming` | `true` | Requests streaming for compatible scripts, including below the size threshold. |
 | `processing.debug` | `false` | Enables debug logging. |
 

@@ -262,7 +262,7 @@ CONFIGURATION OPTIONS:
 
   [processing]
     context_lines = 2             # Context lines to show (max 10)
-    max_memory_mb = 100           # File size threshold for streaming (MiB)
+    max_memory_mb = 100           # File streaming threshold and buffered stdin limit (MiB)
     streaming = true              # Request streaming even below the size threshold
     debug = false                 # Enable debug logging
 

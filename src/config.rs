@@ -115,7 +115,7 @@ pub struct ProcessingConfig {
     #[serde(default = "default_context_lines")]
     pub context_lines: Option<usize>,
 
-    /// Maximum memory usage for streaming in MB
+    /// File streaming threshold and buffered-stdin byte limit in MiB
     #[serde(default = "default_max_memory_mb")]
     pub max_memory_mb: Option<usize>,
 
@@ -509,6 +509,7 @@ show_warnings = true
 context_lines = 2
 
 # Compatible scripts use streaming at or above this file size in MiB (default: 100).
+# Buffered stdin input is rejected above this many bytes.
 max_memory_mb = 100
 
 # Request streaming below the threshold too (default: true).

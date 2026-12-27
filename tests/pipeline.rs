@@ -550,3 +550,22 @@ fn shell_file_redirection_keeps_filter_output_and_source_separate() {
         assert!(!dir.path().join("state/.sedx/backups").exists());
     }
 }
+
+#[test]
+fn buffered_stdin_rejects_input_beyond_the_configured_memory_budget() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".sedx");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[processing]\nmax_memory_mb = 10\n",
+    )
+    .unwrap();
+    common::sedx_isolated(home.path())
+        .args(["-B", "--no-streaming", "b"])
+        .write_stdin(vec![b'x'; 10 * 1024 * 1024 + 1])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("processing.max_memory_mb limit"));
+}

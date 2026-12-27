@@ -86,10 +86,11 @@ fn run() -> Result<ExitCode> {
                 .with_list_width(list_width)
                 .with_script_sources(&expression, script_boundaries);
             if files.is_empty() {
-                if let Ok(config) = load_config() {
-                    start_debug_logging(&config)?;
-                    emit_compatibility_warnings(&expression, regex_flavor, &config);
-                }
+                let config = load_config()?;
+                start_debug_logging(&config)?;
+                emit_compatibility_warnings(&expression, regex_flavor, &config);
+                let input_limit = (config.processing.max_memory_mb.unwrap_or(100) as u64)
+                    .saturating_mul(1024 * 1024);
                 return execute_stdin(
                     &expression,
                     &parser,
@@ -97,6 +98,7 @@ fn run() -> Result<ExitCode> {
                     quiet,
                     dry_run,
                     no_streaming,
+                    input_limit,
                 );
             } else {
                 let config = match backup_manager::sedx_home()
@@ -198,6 +200,7 @@ fn execute_stdin(
     quiet: bool,
     dry_run: bool,
     no_streaming: bool,
+    input_limit: u64,
 ) -> Result<ExitCode> {
     let commands = parser
         .parse(expression)
@@ -253,6 +256,7 @@ fn execute_stdin(
         processor.set_input_display_name("-");
         processor.set_no_default_output(quiet);
         processor.set_dry_run(dry_run);
+        processor.set_input_limit(input_limit);
         let mut output = Vec::new();
         let status = processor.apply_stdin_reader_with_output(io::stdin().lock(), &mut output);
         if output.is_empty()

@@ -1005,7 +1005,7 @@ impl ScratchPath {
         directory: &File,
         target: &Path,
         verify_stage: impl FnOnce(&mut File) -> Result<()>,
-        verify_original: impl FnOnce(&File) -> Result<()>,
+        verify_original: impl FnMut(&File) -> Result<()>,
     ) -> Result<()> {
         let source = self.open_parent()?;
         #[cfg(unix)]
@@ -1026,6 +1026,7 @@ impl ScratchPath {
             format!("Cannot sync prepared rewrite for {}", visible_path(target))
         })?;
         // Sync can take time. Check the source bytes after it finishes.
+        let mut verify_original = verify_original;
         verify_original(&original)?;
         ensure!(
             FileIdentity::of(&open_in(directory, target, Access::Inspect)?)?
@@ -1033,9 +1034,30 @@ impl ScratchPath {
             "{} changed before publication. Run sedx again.",
             visible_path(target)
         );
-        // Windows may refuse to replace an open destination.
-        drop(original);
-        publish_file_in(&source, directory, &file, &self.path, target, true)
+        #[cfg(unix)]
+        let published = publish_file_checked_in(
+            &source,
+            directory,
+            &file,
+            &self.path,
+            target,
+            || Ok(()),
+            |displaced| {
+                ensure!(
+                    FileIdentity::of(displaced)? == FileIdentity::of(&original)?,
+                    "{} changed before publication. Run sedx again.",
+                    visible_path(target)
+                );
+                verify_original(displaced)
+            },
+        );
+        #[cfg(windows)]
+        let published = {
+            // Windows may refuse to replace an open destination.
+            drop(original);
+            publish_file_in(&source, directory, &file, &self.path, target, true)
+        };
+        published
             .with_context(|| format!("Failed to persist temp file to {}", visible_path(target)))?;
         self.cleanup = false;
         Ok(())
@@ -1517,6 +1539,212 @@ pub(crate) fn publish_restore_file(
     replace: bool,
 ) -> Result<()> {
     publish_file_in(directory, directory, file, stage, target, replace)
+}
+
+pub(crate) fn publish_restore_file_checked(
+    directory: &File,
+    file: &File,
+    stage: &Path,
+    target: &Path,
+    verify_displaced: impl FnOnce(&File) -> Result<()>,
+) -> Result<()> {
+    publish_file_checked_in(
+        directory,
+        directory,
+        file,
+        stage,
+        target,
+        || Ok(()),
+        verify_displaced,
+    )
+}
+
+#[cfg(unix)]
+fn exchange_file_in(source: &File, directory: &File, stage: &Path, target: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = |path| -> Result<_> {
+        Ok(CString::new(
+            literal_file_name(path)
+                .context("Expected a file name")?
+                .as_bytes(),
+        )?)
+    };
+    let stage = name(stage)?;
+    let target = name(target)?;
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            source.as_raw_fd(),
+            stage.as_ptr(),
+            directory.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        ) as libc::c_int
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            source.as_raw_fd(),
+            stage.as_ptr(),
+            directory.as_raw_fd(),
+            target.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let result = {
+        let _ = (source, directory, stage, target);
+        -1
+    };
+    if result < 0 {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn publish_file_checked_in(
+    source: &File,
+    directory: &File,
+    _file: &File,
+    stage: &Path,
+    target: &Path,
+    before_exchange: impl FnOnce() -> Result<()>,
+    verify_displaced: impl FnOnce(&File) -> Result<()>,
+) -> Result<()> {
+    before_exchange()?;
+    exchange_file_in(source, directory, stage, target)?;
+    let result = open_in(source, stage, Access::Read).and_then(|file| verify_displaced(&file));
+    if let Err(error) = result {
+        return match exchange_file_in(source, directory, stage, target) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(error.context(format!(
+                "Cannot restore the displaced target after verification failed: {rollback}"
+            ))),
+        };
+    }
+    let displaced = open_in(source, stage, Access::Edit)?;
+    remove_file_in(source, &displaced, stage)
+}
+
+#[cfg(windows)]
+fn stable_publication_parent(path: &Path, expected: &File) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let parent = path.parent().context("Missing publication parent")?;
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(parent)?;
+    ensure!(
+        directory.metadata()?.is_dir()
+            && FileIdentity::of(&directory)? == FileIdentity::of(expected)?,
+        "Publication parent changed: {}",
+        visible_path(parent)
+    );
+    Ok(directory)
+}
+
+#[cfg(windows)]
+fn replace_file(target: &Path, replacement: &Path, backup: Option<&Path>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let target = wide(target);
+    let replacement = wide(replacement);
+    let backup = backup.map(|path| wide(path));
+    let backup = backup
+        .as_ref()
+        .map_or(std::ptr::null(), |path| path.as_ptr());
+    // The paths and optional backup buffer are live, NUL-terminated UTF-16.
+    if unsafe {
+        ReplaceFileW(
+            target.as_ptr(),
+            replacement.as_ptr(),
+            backup,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn displaced_publication_path(stage: &Path, target: &Path) -> PathBuf {
+    let name = literal_file_name(stage).expect("checked stage name");
+    let name = name.to_string_lossy();
+    let suffix = name
+        .strip_prefix(".sedx-restore-")
+        .or_else(|| name.strip_prefix(".sedx-scratch-"))
+        .unwrap_or(&name);
+    target.with_file_name(format!(".sedx-displaced-{suffix}"))
+}
+
+#[cfg(windows)]
+pub(crate) fn displaced_restore_path(stage: &Path, target: &Path) -> PathBuf {
+    displaced_publication_path(stage, target)
+}
+
+#[cfg(windows)]
+fn publish_file_checked_in(
+    source: &File,
+    directory: &File,
+    _file: &File,
+    stage: &Path,
+    target: &Path,
+    before_exchange: impl FnOnce() -> Result<()>,
+    verify_displaced: impl FnOnce(&File) -> Result<()>,
+) -> Result<()> {
+    before_exchange()?;
+    let stage_path = verified_output_location(source, stage)?;
+    let target_path = verified_output_location(directory, target)?;
+    let _source_parent = stable_publication_parent(&stage_path, source)?;
+    let _target_parent = stable_publication_parent(&target_path, directory)?;
+    let backup = displaced_publication_path(stage, target);
+    let backup_path = verified_output_location(directory, &backup)?;
+    ensure!(
+        inspect_output_in(directory, &backup)?.is_none(),
+        "Displaced target backup already exists: {}",
+        visible_path(&backup)
+    );
+    replace_file(&target_path, &stage_path, Some(&backup_path))?;
+
+    let displaced = open_in(directory, &backup, Access::Read)?;
+    if let Err(error) = verify_displaced(&displaced) {
+        drop(displaced);
+        return match replace_file(&target_path, &backup_path, None) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(error.context(format!(
+                "Cannot restore the displaced target after verification failed: {rollback}. Original preserved at {}",
+                visible_path(&backup)
+            ))),
+        };
+    }
+    drop(displaced);
+    let displaced = open_in(directory, &backup, Access::Delete)?;
+    remove_file_in(directory, &displaced, &backup)
 }
 
 pub(crate) fn open_edit_target_in(directory: &File, path: &Path) -> Result<File> {
@@ -2271,6 +2499,126 @@ mod tests {
         assert!(!output.exists());
         assert_eq!(fs::read(archive.join("record"))?, b"record\n");
         assert_eq!(fs::read(input)?, b"other\n");
+        Ok(())
+    }
+
+    #[test]
+    fn checked_publication_exchanges_back_an_unverified_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let stage = root.join("stage");
+        let target = root.join("target");
+        fs::write(&target, b"original\n")?;
+        let directory = open_output_parent(&target)?;
+        let expected = open_in(&directory, &target, Access::Inspect)?;
+        let mut file = create_restore_file_in(&directory, &stage)?;
+        file.write_all(b"prepared\n")?;
+
+        let result = publish_file_checked_in(
+            &directory,
+            &directory,
+            &file,
+            &stage,
+            &target,
+            || {
+                fs::remove_file(&target)?;
+                fs::write(&target, b"external\n")?;
+                Ok(())
+            },
+            |displaced| {
+                ensure!(
+                    FileIdentity::of(displaced)? == FileIdentity::of(&expected)?,
+                    "target changed"
+                );
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target)?, b"external\n");
+        assert_eq!(fs::read(&stage)?, b"prepared\n");
+
+        let expected = open_in(&directory, &target, Access::Inspect)?;
+        publish_file_checked_in(
+            &directory,
+            &directory,
+            &file,
+            &stage,
+            &target,
+            || Ok(()),
+            |displaced| {
+                ensure!(
+                    FileIdentity::of(displaced)? == FileIdentity::of(&expected)?,
+                    "target changed"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(fs::read(&target)?, b"prepared\n");
+        assert!(!stage.exists());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn checked_publication_restores_an_unverified_target() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let stage = root.join("stage");
+        let target = root.join("target");
+        let backup = displaced_publication_path(&stage, &target);
+        fs::write(&target, b"original\r\n")?;
+        let directory = open_output_parent(&target)?;
+        let expected = open_in(&directory, &target, Access::Inspect)?;
+        let mut file = create_restore_file_in(&directory, &stage)?;
+        file.write_all(b"prepared\r\n")?;
+
+        let result = publish_file_checked_in(
+            &directory,
+            &directory,
+            &file,
+            &stage,
+            &target,
+            || {
+                fs::remove_file(&target)?;
+                fs::write(&target, b"external\r\n")?;
+                Ok(())
+            },
+            |displaced| {
+                ensure!(
+                    FileIdentity::of(displaced)? == FileIdentity::of(&expected)?,
+                    "target changed"
+                );
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target)?, b"external\r\n");
+
+        drop(file);
+        let mut file = create_restore_file_in(&directory, &stage)?;
+        file.write_all(b"prepared\r\n")?;
+        let expected = open_in(&directory, &target, Access::Inspect)?;
+        publish_file_checked_in(
+            &directory,
+            &directory,
+            &file,
+            &stage,
+            &target,
+            || Ok(()),
+            |displaced| {
+                ensure!(
+                    FileIdentity::of(displaced)? == FileIdentity::of(&expected)?,
+                    "target changed"
+                );
+                Ok(())
+            },
+        )?;
+        assert_eq!(fs::read(&target)?, b"prepared\r\n");
+        assert!(!backup.exists());
         Ok(())
     }
 }
