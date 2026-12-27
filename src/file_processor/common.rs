@@ -1305,42 +1305,40 @@ impl SubstitutionEngine {
             );
         }
         let regex = self.select_modern_pattern(pattern, flags.case_insensitive, flags.multiline)?;
-        let mut captures = regex
-            .captures_iter(line)
-            .skip(flags.nth.unwrap_or(1).saturating_sub(1))
-            .peekable();
-        if captures.peek().is_none() {
-            return Ok(None);
+        let mut apply = |prepared: &str| {
+            if prepared.contains('$') {
+                replace_matches(
+                    line,
+                    flags,
+                    origins,
+                    regex.captures_iter(line).map(|captures| {
+                        (
+                            captures
+                                .get(0)
+                                .expect("a capture set includes the whole match"),
+                            captures,
+                        )
+                    }),
+                    |captures, output| captures.expand(prepared, output),
+                )
+            } else {
+                replace_matches(
+                    line,
+                    flags,
+                    origins,
+                    regex.find_iter(line).map(|matched| (matched, ())),
+                    |(), output| output.push_str(prepared),
+                )
+            }
+        };
+        // Plain text needs neither escape decoding nor a cache lookup.
+        if !replacement.contains(['\\', '$']) {
+            return Ok(apply(replacement));
         }
-
         self.replacements.with_cached(
             replacement,
             || Ok(prepare_replacement(replacement)),
-            |replacement| {
-                let mut result = String::with_capacity(line.len());
-                let mut last_end = 0;
-                let mut edits = Vec::new();
-                for captures in captures {
-                    let matched = captures
-                        .get(0)
-                        .expect("a capture set includes the whole match");
-                    result.push_str(&line[last_end..matched.start()]);
-                    let start = result.len();
-                    captures.expand(replacement, &mut result);
-                    if origins.needs_edit(matched.start(), matched.end())
-                        && matched.as_str() != &result[start..]
-                    {
-                        edits.push((matched.range(), result.len() - start));
-                    }
-                    last_end = matched.end();
-                    if !flags.global && flags.nth != Some(0) {
-                        break;
-                    }
-                }
-                result.push_str(&line[last_end..]);
-                origins.substitute(&edits);
-                Some(result)
-            },
+            |prepared| apply(prepared),
         )
     }
 
@@ -1413,6 +1411,39 @@ impl SubstitutionEngine {
     pub fn process_replacement_escapes(&self, replacement: &str) -> String {
         decode_replacement_escapes(replacement, false)
     }
+}
+
+fn replace_matches<'a, T>(
+    line: &'a str,
+    flags: &SubstitutionFlags,
+    origins: &mut Origins,
+    matches: impl Iterator<Item = (regex::Match<'a>, T)>,
+    expand: impl Fn(T, &mut String),
+) -> Option<String> {
+    let mut matches = matches
+        .skip(flags.nth.unwrap_or(1).saturating_sub(1))
+        .peekable();
+    matches.peek()?;
+    let mut result = String::with_capacity(line.len());
+    let mut last_end = 0;
+    let mut edits = Vec::new();
+    for (matched, data) in matches {
+        result.push_str(&line[last_end..matched.start()]);
+        let start = result.len();
+        expand(data, &mut result);
+        if origins.needs_edit(matched.start(), matched.end())
+            && matched.as_str() != &result[start..]
+        {
+            edits.push((matched.range(), result.len() - start));
+        }
+        last_end = matched.end();
+        if !flags.global && flags.nth != Some(0) {
+            break;
+        }
+    }
+    result.push_str(&line[last_end..]);
+    origins.substitute(&edits);
+    Some(result)
 }
 
 pub(crate) fn prepare_replacement(replacement: &str) -> String {

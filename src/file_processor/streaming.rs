@@ -236,22 +236,31 @@ struct PatternPosition<'a> {
     prefix: &'a str,
 }
 
-fn read_source_line(reader: &mut impl BufRead, byte_mode: bool) -> Option<io::Result<String>> {
-    if byte_mode {
-        let mut data = Vec::new();
-        return match reader.read_until(b'\n', &mut data) {
-            Ok(0) => None,
-            Ok(_) if data.is_ascii() => Some(Ok(
-                String::from_utf8(data).expect("ASCII bytes are valid UTF-8")
-            )),
-            Ok(_) => Some(Ok(sed_regex::store(&data))),
-            Err(error) => Some(Err(error)),
-        };
+fn read_source_line(
+    reader: &mut impl BufRead,
+    byte_mode: bool,
+    line: &mut String,
+) -> Option<io::Result<()>> {
+    // Don't retain an unusually large record for the rest of the stream.
+    line.clear();
+    if line.capacity() > 1024 * 1024 {
+        line.shrink_to(64 * 1024);
     }
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
+    let read = if byte_mode {
+        let mut data = std::mem::take(line).into_bytes();
+        let read = reader.read_until(b'\n', &mut data);
+        *line = if data.is_ascii() {
+            String::from_utf8(data).expect("ASCII bytes are valid UTF-8")
+        } else {
+            sed_regex::store(&data)
+        };
+        read
+    } else {
+        reader.read_line(line)
+    };
+    match read {
         Ok(0) => None,
-        Ok(_) => Some(Ok(line)),
+        Ok(_) => Some(Ok(())),
         Err(error) => Some(Err(error)),
     }
 }
@@ -916,12 +925,15 @@ impl StreamProcessor {
         let mut reported_filename = false;
         let mut unchanged_cycles = true;
 
-        'outer: while let Some(line_result) = read_source_line(&mut reader, byte_mode) {
+        let mut original_bytes = String::new();
+        let mut next_line = String::new();
+        'outer: while let Some(line_result) =
+            read_source_line(&mut reader, byte_mode, &mut original_bytes)
+        {
             if collect_changes {
                 self.spool_changes(&mut changes)?;
             }
-            let mut original_bytes =
-                line_result.with_context(|| format!("Failed to read line from {}", source_name))?;
+            line_result.with_context(|| format!("Failed to read line from {}", source_name))?;
 
             line_num += 1;
             self.current_line = line_num;
@@ -1108,9 +1120,9 @@ impl StreamProcessor {
                             )?;
                         }
                         self.effects.input_read = true;
-                        match read_source_line(&mut reader, byte_mode) {
+                        match read_source_line(&mut reader, byte_mode, &mut next_line) {
                             Some(next_result) => {
-                                let next_line = next_result.with_context(|| {
+                                next_result.with_context(|| {
                                     format!("Failed to read line from {}", source_name)
                                 })?;
                                 if collect_changes && !self.no_default_output {
@@ -1139,7 +1151,7 @@ impl StreamProcessor {
                                 self.current_line = line_num;
                                 input_end = None;
                                 drop(processed_line);
-                                original_bytes = next_line;
+                                std::mem::swap(&mut original_bytes, &mut next_line);
                                 pattern_terminated = original_bytes.ends_with('\n');
                                 pattern_origins = Origins::input(line_num - 1);
                                 processed_line =
@@ -1165,9 +1177,9 @@ impl StreamProcessor {
                     }
                     Command::NextAppend { .. } => {
                         self.effects.input_read = true;
-                        match read_source_line(&mut reader, byte_mode) {
+                        match read_source_line(&mut reader, byte_mode, &mut next_line) {
                             Some(next_result) => {
-                                let next_line = next_result.with_context(|| {
+                                next_result.with_context(|| {
                                     format!("Failed to read line from {}", source_name)
                                 })?;
                                 line_num += 1;
@@ -1420,13 +1432,15 @@ impl StreamProcessor {
                         .preserves_input(self.no_default_output, self.script.commands())
                 {
                     self.flush_buffer_to_changes(&mut changes);
-                    while let Some(remaining) = read_source_line(&mut reader, byte_mode) {
-                        let original = remaining
+                    while let Some(remaining) =
+                        read_source_line(&mut reader, byte_mode, &mut next_line)
+                    {
+                        remaining
                             .with_context(|| format!("Failed to read line from {}", source_name))?;
                         line_num += 1;
                         changes.push(deleted_line(
                             line_num,
-                            source_line_content(&original).to_owned(),
+                            source_line_content(&next_line).to_owned(),
                         ));
                         self.spool_changes(&mut changes)?;
                     }
@@ -1762,6 +1776,31 @@ mod tests {
     use crate::parser::Parser;
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn reusable_line_buffer_preserves_bytes_and_final_record() {
+        let mut line = String::with_capacity(2 * 1024 * 1024);
+        for byte_mode in [false, true] {
+            let mut reader = &b"first\n\nlast"[..];
+            for expected in ["first\n", "\n", "last"] {
+                read_source_line(&mut reader, byte_mode, &mut line)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(line, expected);
+                assert!(line.capacity() <= 1024 * 1024);
+            }
+            assert!(read_source_line(&mut reader, byte_mode, &mut line).is_none());
+        }
+        let mut reader = &b"\xff\0\nascii"[..];
+        read_source_line(&mut reader, true, &mut line)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sed_regex::bytes(&line), b"\xff\0\n");
+        read_source_line(&mut reader, true, &mut line)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "ascii");
+    }
 
     #[cfg(unix)]
     fn with_replaced_parent(
