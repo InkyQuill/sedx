@@ -1592,7 +1592,7 @@ fn exchange_file_in(source: &File, directory: &File, stage: &Path, target: &Path
             stage.as_ptr(),
             directory.as_raw_fd(),
             target.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            libc::RENAME_SWAP,
         )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

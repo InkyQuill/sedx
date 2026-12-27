@@ -25,7 +25,7 @@ jobs:
         rust: [stable, beta]
         include:
           - os: ubuntu-latest
-            rust: "1.88"
+            rust: "1.95"
         exclude:
           - os: windows-latest
             rust: beta
@@ -93,11 +93,11 @@ jobs:
         run: echo "::warning::Native backup scheduler integration failed. See the scheduler test log."
 
       - name: Run clippy
-        if: matrix.rust != '1.88'
+        if: matrix.rust != '1.95'
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Check formatting
-        if: matrix.rust != '1.88'
+        if: matrix.rust != '1.95'
         run: cargo fmt --check
 
   # Security audit

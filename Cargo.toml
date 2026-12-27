@@ -19,7 +19,7 @@ include = [
     "man/sedx.1",
     "completions/**/*",
 ]
-rust-version = "1.88"
+rust-version = "1.95"
 
 [[bin]]
 name = "sedx"
