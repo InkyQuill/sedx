@@ -348,6 +348,39 @@ interrupted the session before the full corpus runs and GNU sed comparison could
 be verified. The experiment established neither a confirmed SedX defect nor a
 compatibility result.
 
+## Processing benchmarks
+
+Use Linux with Python 3 and GNU sed. Build the baseline revision first and
+save its binary outside the build directory. After building the candidate,
+run the comparison from the repository root.
+
+```bash
+cargo build --release --locked
+bench_dir=$(mktemp -d)
+cp target/release/sedx "$bench_dir/base"
+# Build the candidate after changing the implementation.
+cargo build --release --locked
+python3 -B tests/tools/processing_profile.py --baseline "$bench_dir/base"
+```
+
+Omit `--baseline` to measure the current release build alone. For a smoke
+test use `--case dense --mode modern --mib 1 --runs 1`. Both filters can
+be repeated. By default each workload uses approximately 2 MiB of stdin
+and runs in modern, BRE and ERE modes. The suite covers one long line,
+short lines without matches, frequent literal replacements, a grouped
+pattern with literal output, ASCII transliteration, previous-pattern reuse
+and scripts with three or 100 different patterns.
+
+The runner uses a private temporary directory and SedX home, fixes
+`LC_ALL=C`, and compares every output byte with GNU sed (BRE for `-B`,
+ERE for `-E` and equivalent modern patterns). A nonzero exit, diagnostics
+or an output mismatch stop the run. After one warm-up per binary it
+alternates execution order and reports median elapsed milliseconds,
+input MiB/s and sampled peak resident MiB over five runs. Timings include
+CLI startup and output to a temporary file. Very short runs may finish
+between memory samples. Use the file profiler below to measure actual
+streaming and in-memory file edits.
+
 ## Shell Tools
 
 Performance and profiling tools live in `tests/tools/`:

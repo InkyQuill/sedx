@@ -14,14 +14,14 @@ import tempfile
 import time
 
 
-def measure(command, env):
+def measure(command, env, *, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL):
     with tempfile.TemporaryFile() as diagnostic:
         start = time.perf_counter()
         with subprocess.Popen(
             command,
             env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdin=stdin,
+            stdout=stdout,
             stderr=diagnostic,
         ) as child:
             status_path = Path(f"/proc/{child.pid}/status")
