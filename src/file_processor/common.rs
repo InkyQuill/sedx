@@ -149,6 +149,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn origin_tracking_stops_at_the_last_anchor_but_keeps_insertions() {
+        let mut origins = Origins::default();
+        assert!(!origins.needs_edit(0, 0));
+        origins = Origins::input(0);
+        assert!(origins.needs_edit(0, 0));
+        assert!(!origins.needs_edit(0, 1));
+        origins.append(4, &Origins::input(1));
+        let edits = [(0..1, 3), (4..4, 1), (4..5, 2), (6..6, 1)];
+        let retained: Vec<_> = edits
+            .into_iter()
+            .filter(|(range, _)| origins.needs_edit(range.start, range.end))
+            .collect();
+        assert_eq!(retained, [(0..1, 3), (4..4, 1)]);
+        origins.substitute(&retained);
+        assert_eq!(origins.as_slice(), &[(0, 0), (7, 1)]);
+    }
+
+    #[test]
     fn line_diff_preserves_types_positions_and_contents() {
         let changes = diff_line_changes(
             "drop\nfirst\nold\nsecond\n",
@@ -547,6 +565,14 @@ impl Origins {
         sources.push(next_source(second));
         sources.extend(lines.map(next_source));
         Sources::Multiple(sources)
+    }
+
+    // Anchors are ordered by input offset. Only insertions can move
+    // an anchor at the exact start of an edit.
+    fn needs_edit(&self, start: usize, end: usize) -> bool {
+        self.as_slice()
+            .last()
+            .is_some_and(|&(at, _)| start < at || (start == at && start == end))
     }
 
     fn substitute(&mut self, edits: &[(std::ops::Range<usize>, usize)]) {
@@ -1301,7 +1327,9 @@ impl SubstitutionEngine {
                     result.push_str(&line[last_end..matched.start()]);
                     let start = result.len();
                     captures.expand(replacement, &mut result);
-                    if matched.as_str() != &result[start..] {
+                    if origins.needs_edit(matched.start(), matched.end())
+                        && matched.as_str() != &result[start..]
+                    {
                         edits.push((matched.range(), result.len() - start));
                     }
                     last_end = matched.end();
@@ -1348,7 +1376,7 @@ impl SubstitutionEngine {
                 } else {
                     replacement.len()
                 };
-                if old_len != new_len {
+                if old_len != new_len && origins.needs_edit(offset, offset + old_len) {
                     edits.push((offset..offset + old_len, new_len));
                 }
                 output.extend_from_slice(replacement);

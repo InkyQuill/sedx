@@ -416,9 +416,10 @@ impl Engine {
             let end = stored_offset + stored_len(&input[whole.clone()]);
             let before = output.len();
             replacement.expand(regex, &mut output, &groups, history.registers, input)?;
-            if output[before..]
-                .chars()
-                .ne(input[whole.clone()].iter().copied().map(char::from))
+            if origins.needs_edit(stored_offset, end)
+                && output[before..]
+                    .chars()
+                    .ne(input[whole.clone()].iter().copied().map(char::from))
             {
                 edits.push((stored_offset..end, output.len() - before));
             }
