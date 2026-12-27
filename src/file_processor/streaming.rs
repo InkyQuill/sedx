@@ -794,6 +794,7 @@ impl StreamProcessor {
         } else {
             original = ScratchSpool::spool(parent_dir, &self.scratch, Some(input_binding.parent))?;
             io::copy(&mut input_file, &mut original)?;
+            drop(input_file);
             original.rewind()?;
             BufReader::new(&mut original)
         };
@@ -1934,10 +1935,9 @@ mod tests {
         let commands = parser.parse("").expect("Failed to parse empty expression");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
-
-        let diff = result.unwrap();
+        let diff = processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
         assert!(
             diff.changes.len() <= 5,
             "Should have at most 5 line changes"
@@ -1969,10 +1969,9 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
-
-        let diff = result.unwrap();
+        let diff = processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
         assert_eq!(diff.changes.len(), 3, "Should have 3 line changes");
 
         let processed_content =
@@ -1999,8 +1998,9 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
+        processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
 
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
@@ -2029,8 +2029,9 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
+        processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
 
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
@@ -2059,8 +2060,9 @@ mod tests {
             .expect("Failed to parse substitution");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
+        processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
 
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
@@ -2087,10 +2089,9 @@ mod tests {
         let commands = parser.parse(r"1,$d").expect("Failed to parse delete");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
-
-        let diff = result.unwrap();
+        let diff = processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
         assert_eq!(diff.changes.len(), 3, "Should track 3 deleted lines");
 
         let processed_content =
@@ -2114,8 +2115,9 @@ mod tests {
         let commands = parser.parse(r"1,$p").expect("Failed to parse print");
         let mut processor = StreamProcessor::new(commands);
 
-        let result = processor.process_streaming_forced(test_file_path);
-        assert!(result.is_ok(), "Processing should succeed");
+        processor
+            .process_streaming_forced(test_file_path)
+            .expect("Processing should succeed");
 
         let processed_content =
             fs::read_to_string(test_file_path).expect("Failed to read processed file");
