@@ -165,6 +165,14 @@ Set `SEDX_GNU_SED` to an absolute executable path if GNU sed 4.10 is
 installed under a different name. The required run fails if the binary or
 UTF-8 locale is unavailable. The regular Cargo suite checks recorded GNU results without invoking sed.
 On glibc Linux, generate en_US.UTF-8 before running the recorded cases.
+
+CI builds GNU sed 4.10 with `./configure --without-included-regex` so
+both executables use the runner's glibc for BRE and ERE. GNU sed's default
+configure probe can select its bundled regex library instead. This affects
+the range from `a` to `é` in the `en_US.utf8` case in `live_regex_matrix`.
+With glibc, `z` falls outside the range. With the bundled library, it
+matches. SedX on glibc follows the former behavior in both dialects.
+
 The live suite repeats all 12 byte-loss cases in both dialects under C and
 available C, English and Russian UTF-8 locales. It checks captures, class
 escapes, multiline flags, previous-pattern reuse and adjacent valid and
