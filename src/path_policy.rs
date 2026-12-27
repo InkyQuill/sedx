@@ -421,13 +421,12 @@ impl ScriptParents {
                 Command::ReadLine { filename, .. } | Command::ReadFile { filename, .. } => {
                     read_source_or_absent(self.capture_file(filename, true))?;
                 }
-                command => {
-                    if let Some(filename) = command.output_filename() {
-                        self.capture_file(filename, false).with_context(|| {
-                            ScriptOutputContext::new("prepare", Path::new(filename))
-                        })?;
-                    }
+                command if let Some(filename) = command.output_filename() => {
+                    self.capture_file(filename, false).with_context(|| {
+                        ScriptOutputContext::new("prepare", Path::new(filename))
+                    })?;
                 }
+                _ => {}
             }
         }
         Ok(())
