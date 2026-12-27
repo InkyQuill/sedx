@@ -1014,7 +1014,7 @@ fn branch_ranges_reject_invalid_addresses_and_undefined_labels_before_editing() 
 #[test]
 fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Result<()> {
     use std::{
-        fs, io,
+        fs,
         os::unix::{fs::PermissionsExt, process::CommandExt},
         process::Command,
     };
@@ -1051,22 +1051,14 @@ fn file_json_stages_many_script_outputs_with_one_descriptor_each() -> anyhow::Re
                         .env("SEDX_HOME", root.join("state"))
                         .env("TMPDIR", root)
                         .args([dialect, mode, "--json", "-f", "outputs.sed", "f"]);
-                    // SAFETY: These calls affect only the forked child before exec.
+                    // SAFETY: umask only affects the forked child.
                     unsafe {
                         command.pre_exec(move || {
                             libc::umask(mask);
-                            let limit = libc::rlimit {
-                                rlim_cur: limit,
-                                rlim_max: limit,
-                            };
-                            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
-                                Ok(())
-                            } else {
-                                Err(io::Error::last_os_error())
-                            }
+                            Ok(())
                         });
                     }
-                    let output = command.output()?;
+                    let output = common::output_with_file_limit(&mut command, limit)?;
                     assert!(
                         output.status.success(),
                         "{count} {mode} {dialect} {existing} umask {mask:04o}: {output:?}"

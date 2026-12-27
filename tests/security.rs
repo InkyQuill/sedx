@@ -1081,22 +1081,7 @@ fn trailing_separator_on_script_read_source_preserves_directory_and_link_rejecti
 fn run_with_open_file_limit(
     program: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: The child hook only calls setrlimit and retrieves errno on failure.
-    unsafe {
-        program.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 64,
-                rlim_max: 64,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
-    program.output()
+    common::output_with_file_limit(program, 64)
 }
 
 #[cfg(target_os = "linux")]

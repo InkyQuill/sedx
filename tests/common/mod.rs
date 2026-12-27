@@ -37,3 +37,53 @@ pub fn write_file(dir: &Path, name: &str, content: &str) -> PathBuf {
 pub fn read_file(path: &Path) -> String {
     std::fs::read_to_string(path).expect("read file")
 }
+
+/// Give descriptor-budget tests a consistent starting point even when run
+/// from a Git hook or jobserver with extra inherited descriptors.
+#[cfg(unix)]
+pub fn output_with_file_limit(
+    command: &mut std::process::Command,
+    limit: libc::rlim_t,
+) -> std::io::Result<std::process::Output> {
+    use std::io;
+    use std::os::unix::process::CommandExt;
+
+    // Enumerate before fork. Mark descriptors close-on-exec only in the
+    // child so the test runner and Rust's exec error pipe stay intact.
+    #[cfg(target_os = "linux")]
+    let mut inherited = Vec::new();
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        if let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>()
+            && fd > libc::STDERR_FILENO
+        {
+            inherited.push(fd);
+        }
+    }
+
+    // SAFETY: Only async-signal-safe descriptor operations and errno reads
+    // run between fork and exec. No allocation or locking in the child.
+    unsafe {
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            for &fd in &inherited {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = io::Error::last_os_error();
+                    // The directory handle or a concurrent test may have closed it.
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            let limit = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output()
+}

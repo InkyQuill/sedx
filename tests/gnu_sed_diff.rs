@@ -2227,7 +2227,7 @@ fn quiet_metadata_is_separate_from_file_selection() {
 #[test]
 #[cfg(unix)]
 fn quit_rewrites_only_the_first_file_with_a_low_descriptor_limit() {
-    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
 
     let dir = tempdir().unwrap();
@@ -2260,21 +2260,7 @@ fn quit_rewrites_only_the_first_file_with_a_low_descriptor_limit() {
                         .args(json.then_some("--json"))
                         .arg(script)
                         .args(inputs.iter().map(|(path, _, _, _)| path));
-                    // SAFETY: The child hook only invokes setrlimit and reports its error.
-                    unsafe {
-                        command.pre_exec(|| {
-                            let limit = libc::rlimit {
-                                rlim_cur: 32,
-                                rlim_max: 32,
-                            };
-                            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
-                                Ok(())
-                            } else {
-                                Err(std::io::Error::last_os_error())
-                            }
-                        });
-                    }
-                    let output = command.output().unwrap();
+                    let output = common::output_with_file_limit(&mut command, 32).unwrap();
                     assert!(output.status.success(), "{command:?}: {output:?}");
                     assert!(output.stderr.is_empty(), "{output:?}");
                     if json {
