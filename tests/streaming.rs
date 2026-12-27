@@ -724,7 +724,7 @@ fn streaming_report_keeps_print_and_context_order() {
     let text = std::str::from_utf8(&result.get_output().stdout).unwrap();
     assert!(text.contains(&format!(
         "{input}{}\nL1: = keep\nL2: ~ bar\n",
-        path.display()
+        path.canonicalize().unwrap().display()
     )));
     assert!(text.ends_with("\nTotal: 1026 changes (1026 modified, 0 added, 0 deleted)\n"));
     assert_eq!(std::fs::read(path).unwrap(), input.as_bytes());

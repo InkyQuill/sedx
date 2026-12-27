@@ -108,7 +108,6 @@ mod tests {
     #[test]
     fn file_error_hints_pass_the_original_paths_to_shell_commands() {
         use std::ffi::OsStr;
-        use std::fs;
         use std::os::unix::ffi::OsStrExt;
         use std::process::Command;
         use tempfile::TempDir;
@@ -122,7 +121,8 @@ mod tests {
             b"invalid-\xff",
         ] {
             let directory = Path::new(OsStr::from_bytes(name));
-            fs::create_dir(home.path().join(directory)).unwrap();
+            // Only decode the shell argument. Filesystems such as APFS
+            // cannot create every byte sequence valid in a Unix argument.
             let file = directory.join("file");
             let missing = not_found_error(&file, "reading");
             let denied = permission_error(&file, "reading");

@@ -219,8 +219,8 @@ fn filenames_are_escaped_in_reports_but_preserved_in_json() {
         assert_eq!(stdout.matches(r"日\n\x1b[2J\r").count(), 2);
 
         let result = print_filename().assert().success();
-        let canonical = path.canonicalize().unwrap();
-        let raw = canonical.as_os_str().as_encoded_bytes();
+        // GNU sed F prints the operand as supplied, even through /var on macOS.
+        let raw = path.as_os_str().as_encoded_bytes();
         assert!(
             result
                 .get_output()

@@ -148,7 +148,10 @@ fn json_dry_run_outputs_machine_readable_diff() {
 
     let json: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(json["expression"], "s/foo/bar/");
-    assert_eq!(json["files"][0]["path"], file.to_string_lossy().as_ref());
+    assert_eq!(
+        json["files"][0]["path"],
+        file.canonicalize().unwrap().to_string_lossy().as_ref()
+    );
     assert_eq!(json["files"][0]["changes"][0]["change_type"], "modified");
     assert_eq!(json["files"][0]["changes"][0]["content"], "bar");
 }

@@ -421,8 +421,8 @@ fn grouped_and_ungrouped_ranges_edit_and_print_across_files() {
             .success()
             .stdout(format!(
                 "{}\nOPEN\nchanged\n{}\nOPEN\nchanged\nCLOSE\n",
-                first.display(),
-                second.display(),
+                first.canonicalize().unwrap().display(),
+                second.canonicalize().unwrap().display(),
             ));
         assert_eq!(read_file(&first), "item\nOPEN\nchanged\n");
         assert_eq!(read_file(&second), "item\nOPEN\nchanged\nCLOSE\nitem\n");
