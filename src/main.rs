@@ -253,7 +253,13 @@ fn execute_stdin(
         processor.set_input_display_name("-");
         processor.set_no_default_output(quiet);
         processor.set_dry_run(dry_run);
-        let (output, status) = processor.apply_stdin_reader_with_status(io::stdin().lock())?;
+        let mut output = Vec::new();
+        let status = processor.apply_stdin_reader_with_output(io::stdin().lock(), &mut output);
+        if output.is_empty()
+            && let Err(error) = status
+        {
+            return Err(error);
+        }
         drop(processor);
         let write_result = {
             let mut stdout = io::stdout().lock();
@@ -263,7 +269,7 @@ fn execute_stdin(
             signal_closed_stdout(error.kind() == io::ErrorKind::BrokenPipe);
         }
         write_result?;
-        status
+        status?
     };
     Ok(ExitCode::from(status.unwrap_or_default()))
 }

@@ -1,4 +1,4 @@
-//! BRE and ERE operate on original bytes, including embedded NUL.
+//! Regex history and byte-oriented BRE and ERE execution.
 use super::Origins;
 use crate::command::{AddressOccurrence, AddressPattern, SubstitutionFlags};
 use anyhow::{Result, ensure};
@@ -10,6 +10,17 @@ use std::sync::{Arc, Mutex};
 use super::locale_regex::LocaleRegex as Backend;
 
 pub(super) type Captures = [Option<Range<usize>>; 10];
+
+#[derive(Debug)]
+pub(crate) struct MissingPreviousRegex;
+
+impl std::fmt::Display for MissingPreviousRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no previous regular expression")
+    }
+}
+
+impl std::error::Error for MissingPreviousRegex {}
 
 // The cycle and origin model stores strings. One scalar per byte makes
 // concatenation and LF splitting lossless even across partial UTF-8 edits.
@@ -129,6 +140,7 @@ pub struct PreviousRegex(Arc<Mutex<History>>);
 #[derive(Default)]
 struct History {
     last: Option<Selected>,
+    modern: Option<Arc<regex::Regex>>,
     prepared_addresses: HashSet<AddressOccurrence>,
     registers: usize,
 }
@@ -199,10 +211,7 @@ impl Patterns {
         extended: bool,
     ) -> Result<(&Compiled, Option<AddressOccurrence>)> {
         if source.is_empty() {
-            let previous = history
-                .last
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no previous regular expression"))?;
+            let previous = history.last.as_ref().ok_or(MissingPreviousRegex)?;
             return Ok((
                 self.compile(&previous.source, previous.flags, extended)?,
                 previous.address,
@@ -252,6 +261,18 @@ impl Engine {
             *self.previous.lock() = History::default();
         }
         state.error = None;
+    }
+
+    pub(super) fn previous_modern_pattern(&self) -> Result<Arc<regex::Regex>> {
+        self.previous
+            .lock()
+            .modern
+            .clone()
+            .ok_or_else(|| MissingPreviousRegex.into())
+    }
+
+    pub(super) fn remember_modern_pattern(&self, regex: Arc<regex::Regex>) {
+        self.previous.lock().modern = Some(regex);
     }
 
     pub(super) fn check(&self) -> Result<()> {

@@ -605,13 +605,192 @@ fn default_replacement_keeps_gnu_case_directives_literal() {
 }
 
 #[test]
+fn previous_regex_matches_gnu_in_every_dialect_and_processor() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    let locale = "C.utf8";
+    for (script, input, expected, diagnostic) in [
+        ("s/猫/X/;s//Y/", "é猫\né\n猫", "éX\né\nX", None),
+        ("/a/s//X/", "aa", "Xa", None),
+        ("s/a/X/;//s/X/Y/", "aa\na", "Ya\nX", None),
+        ("/a/!d;//s//X/", "aa\nb", "Xa\n", None),
+        ("s/a/A/;s/b/B/;s//Y/", "aa", "Aa", None),
+        ("s/a/A/;/b/d;s//Y/", "aa", "Aa", None),
+        ("s/a/X/;2s/b/B/;s//Y/", "aa", "XY", None),
+        ("1s/a/X/;s//Y/", "aa\na", "XY\nY", None),
+        ("1s/^/X/;s//Y/", "a\nb", "YXa\nYb", None),
+        ("s/a/X/I;s//Y/2g", "AaAa", "XaYY", None),
+        (
+            "0,//s/a/X/",
+            "aa",
+            "",
+            Some("no previous regular expression"),
+        ),
+        (
+            "s//Y/;s/a/X/",
+            "a",
+            "",
+            Some("no previous regular expression"),
+        ),
+        ("//p;/a/d", "a", "", Some("no previous regular expression")),
+        (
+            "2s//Y/",
+            "a\nb\n",
+            "a\n",
+            Some("no previous regular expression"),
+        ),
+        (
+            "2{//p;}",
+            "a\nb\n",
+            "a\n",
+            Some("no previous regular expression"),
+        ),
+        (
+            "p;s//Y/",
+            "a\n",
+            "a\n",
+            Some("no previous regular expression"),
+        ),
+        (
+            "p;//d",
+            "a\n",
+            "a\n",
+            Some("no previous regular expression"),
+        ),
+        (
+            "b next;:next;p;s//Y/",
+            "a\n",
+            "a\n",
+            Some("no previous regular expression"),
+        ),
+        ("p;s//Y/", "a", "a", Some("no previous regular expression")),
+        (
+            "a A\np;s//Y/",
+            "a",
+            "a",
+            Some("no previous regular expression"),
+        ),
+        (
+            "a A\nn;s//Y/",
+            "a\nb",
+            "a\nA\n",
+            Some("no previous regular expression"),
+        ),
+        (
+            "i I\np;//d",
+            "a",
+            "I\na",
+            Some("no previous regular expression"),
+        ),
+        ("s//Y/", "", "", None),
+        ("2s//Y/", "a", "a", None),
+        (
+            "s//Y/I",
+            "",
+            "",
+            Some("cannot specify modifiers on empty regexp"),
+        ),
+        (
+            "//Ip",
+            "",
+            "",
+            Some("cannot specify modifiers on empty regexp"),
+        ),
+    ] {
+        for flavor in ["-B", "-E", ""] {
+            let check = |output: &Output, diagnostic: Option<&str>| {
+                assert_eq!(
+                    output.status.code(),
+                    Some(i32::from(diagnostic.is_some())),
+                    "{flavor} {script}: {output:?}"
+                );
+                if let Some(message) = diagnostic {
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains(message),
+                        "{script}: {output:?}"
+                    );
+                } else {
+                    assert!(output.stderr.is_empty(), "{script}: {output:?}");
+                }
+            };
+            let sedx_diagnostic = if script == "//Ip" && flavor.is_empty() {
+                Some("address modifiers require BRE or ERE mode")
+            } else {
+                diagnostic
+            };
+            fs::write(dir.join("input"), input).unwrap();
+            for (file, stdin) in [(None, input.as_bytes()), (Some("input"), b"".as_slice())] {
+                if let Some(gnu) =
+                    gnu_text_output(dir, locale, flavor, &["-e", script], stdin, file)
+                {
+                    check(&gnu, diagnostic);
+                    assert_eq!(gnu.stdout, expected.as_bytes(), "GNU {flavor} {script}");
+                }
+            }
+            for mode in ["--streaming", "--no-streaming"] {
+                let mut cmd = common::sedx_isolated(&dir.join("state"));
+                cmd.args((!flavor.is_empty()).then_some(flavor))
+                    .args([mode, "-e", script]);
+                let output = run(&mut cmd, dir, locale, input.as_bytes()).unwrap();
+                check(&output, sedx_diagnostic);
+                assert_eq!(
+                    output.stdout,
+                    expected.as_bytes(),
+                    "{flavor} {mode} {script}"
+                );
+
+                fs::write(dir.join("input"), input).unwrap();
+                let output = run(
+                    cmd.args(["--force", "--no-backup", "--json", "input"]),
+                    dir,
+                    locale,
+                    b"",
+                )
+                .unwrap();
+                let file_diagnostic = if script == "//Ip" && !flavor.is_empty() {
+                    Some("Invalid regex address //")
+                } else {
+                    sedx_diagnostic
+                };
+                check(&output, file_diagnostic);
+                let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                if diagnostic.is_none() {
+                    assert_eq!(
+                        report["files"][0]["is_streaming"],
+                        mode == "--streaming",
+                        "{flavor} {script}"
+                    );
+                }
+                assert_eq!(
+                    fs::read(dir.join("input")).unwrap(),
+                    if diagnostic.is_some() {
+                        input
+                    } else {
+                        expected
+                    }
+                    .as_bytes(),
+                    "{flavor} {mode} {script}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn previous_regex_survives_file_boundaries() {
     let dir = tempdir().unwrap();
     let dir = dir.path();
+    let config_dir = dir.join("state/.sedx");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[compatibility]\nshow_warnings = false\n",
+    )
+    .unwrap();
     let first = dir.join("first");
     let second = dir.join("second");
     let original = [b"b\na\n".as_slice(), b"A\n".as_slice()];
-    for (flavor, capture) in [("-B", r"\(a\)"), ("-E", "(a)")] {
+    for (flavor, capture) in [("-B", r"\(a\)"), ("-E", "(a)"), ("", "(a)")] {
         let cases = [
             ("2s/a/Y/I;$s//X/".to_owned(), "b\nY\n", "X\n"),
             ("2s/a/Y/I;${//d;}".to_owned(), "b\nY\n", ""),
@@ -627,20 +806,26 @@ fn previous_regex_survives_file_boundaries() {
             ),
         ];
         for (script, first_expected, second_expected) in cases {
+            if flavor.is_empty() && script.ends_with(r"s//\1/") {
+                continue; // GNU capture-register behavior is native-only.
+            }
             for mode in ["--streaming", "--no-streaming"] {
                 fs::write(&first, original[0]).unwrap();
                 fs::write(&second, original[1]).unwrap();
-                let args = [
-                    flavor,
-                    mode,
-                    "--force",
-                    "--no-backup",
-                    "--json",
-                    "-e",
-                    &script,
-                    "first",
-                    "second",
-                ];
+                let args: Vec<_> = (!flavor.is_empty())
+                    .then_some(flavor)
+                    .into_iter()
+                    .chain([
+                        mode,
+                        "--force",
+                        "--no-backup",
+                        "--json",
+                        "-e",
+                        &script,
+                        "first",
+                        "second",
+                    ])
+                    .collect();
                 let preview = contract_command(dir, &[args.as_slice(), &["--dry-run"]].concat());
                 assert_eq!(fs::read(&first).unwrap(), original[0], "{args:?}");
                 assert_eq!(fs::read(&second).unwrap(), original[1], "{args:?}");
