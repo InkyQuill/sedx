@@ -5,7 +5,9 @@ use crate::path_policy;
 use crate::terminal_text::visible_path;
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use tracing_subscriber::{EnvFilter, fmt, prelude::*, registry};
 
 const LOG_NAME: &str = "sedx.log";

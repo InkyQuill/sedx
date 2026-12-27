@@ -156,7 +156,7 @@ pub fn get_disk_space(path: &Path) -> Result<DiskSpaceInfo> {
     if ok == 0 {
         return Err(anyhow::anyhow!(
             "Failed to get disk space for '{}': {}",
-            visible_path(&path),
+            visible_path(path),
             std::io::Error::last_os_error()
         ));
     }

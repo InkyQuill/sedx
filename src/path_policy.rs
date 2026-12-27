@@ -1669,7 +1669,7 @@ fn replace_file(target: &Path, replacement: &Path, backup: Option<&Path>) -> std
     };
     let target = wide(target);
     let replacement = wide(replacement);
-    let backup = backup.map(|path| wide(path));
+    let backup = backup.map(wide);
     let backup = backup
         .as_ref()
         .map_or(std::ptr::null(), |path| path.as_ptr());
@@ -2562,6 +2562,7 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn checked_publication_restores_an_unverified_target() -> Result<()> {

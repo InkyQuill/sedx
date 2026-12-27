@@ -144,120 +144,6 @@ fn validate_command_address_patterns(engine: &SubstitutionEngine, command: &Comm
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cache_preserves_entries_across_index_creation_and_failed_preparation() {
-        let mut cache = ScriptCache::default();
-        for i in 0..12 {
-            let text = i.to_string();
-            assert!(
-                cache
-                    .get_or_prepare(&text, |_| anyhow::bail!("invalid"))
-                    .is_err()
-            );
-            assert_eq!(*cache.get_or_prepare(&text, |_| Ok(i)).unwrap(), i);
-            for j in 0..=i {
-                assert_eq!(
-                    *cache
-                        .get_or_prepare(&j.to_string(), |_| panic!("cache miss"))
-                        .unwrap(),
-                    j
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn origin_tracking_stops_at_the_last_anchor_but_keeps_insertions() {
-        let mut origins = Origins::default();
-        assert!(!origins.needs_edit(0, 0));
-        origins = Origins::input(0);
-        assert!(origins.needs_edit(0, 0));
-        assert!(!origins.needs_edit(0, 1));
-        origins.append(4, &Origins::input(1));
-        let edits = [(0..1, 3), (4..4, 1), (4..5, 2), (6..6, 1)];
-        let retained: Vec<_> = edits
-            .into_iter()
-            .filter(|(range, _)| origins.needs_edit(range.start, range.end))
-            .collect();
-        assert_eq!(retained, [(0..1, 3), (4..4, 1)]);
-        origins.substitute(&retained);
-        assert_eq!(origins.as_slice(), &[(0, 0), (7, 1)]);
-    }
-
-    #[test]
-    fn line_diff_preserves_types_positions_and_contents() {
-        let changes = diff_line_changes(
-            "drop\nfirst\nold\nsecond\n",
-            "first\nnew\nsecond\nappend\n",
-            true,
-        );
-        let rows: Vec<_> = changes
-            .iter()
-            .map(|line| {
-                (
-                    line.line_number,
-                    &line.change_type,
-                    line.content.as_str(),
-                    line.old_content.as_deref(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                (1, &ChangeType::Deleted, "drop", None),
-                (1, &ChangeType::Unchanged, "first", None),
-                (2, &ChangeType::Modified, "new", Some("old")),
-                (3, &ChangeType::Unchanged, "second", None),
-                (4, &ChangeType::Added, "append", None),
-            ]
-        );
-    }
-
-    #[test]
-    fn matches_last_line_from_total_line_count() {
-        let context = AddressContext {
-            line: "last",
-            line_number: 3,
-            total_lines: Some(3),
-            is_last_line: false,
-        };
-
-        assert!(matches_address(&Address::LastLine, &context));
-    }
-
-    #[test]
-    fn matches_last_line_from_streaming_lookahead() {
-        let context = AddressContext {
-            line: "last",
-            line_number: 3,
-            total_lines: None,
-            is_last_line: true,
-        };
-
-        assert!(matches_address(&Address::LastLine, &context));
-    }
-
-    #[test]
-    fn matches_negated_pattern_address() {
-        let context = AddressContext {
-            line: "alpha",
-            line_number: 1,
-            total_lines: Some(1),
-            is_last_line: true,
-        };
-
-        assert!(matches_address(
-            &Address::Negated(Box::new(Address::Pattern("bravo".to_string()))),
-            &context,
-        ));
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ChangeType {
     Unchanged, // Line not modified
@@ -1646,4 +1532,118 @@ pub(crate) fn delimit_replacement_references(mut fragment: &str) -> String {
     }
     out.push_str(fragment);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_preserves_entries_across_index_creation_and_failed_preparation() {
+        let mut cache = ScriptCache::default();
+        for i in 0..12 {
+            let text = i.to_string();
+            assert!(
+                cache
+                    .get_or_prepare(&text, |_| anyhow::bail!("invalid"))
+                    .is_err()
+            );
+            assert_eq!(*cache.get_or_prepare(&text, |_| Ok(i)).unwrap(), i);
+            for j in 0..=i {
+                assert_eq!(
+                    *cache
+                        .get_or_prepare(&j.to_string(), |_| panic!("cache miss"))
+                        .unwrap(),
+                    j
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn origin_tracking_stops_at_the_last_anchor_but_keeps_insertions() {
+        let mut origins = Origins::default();
+        assert!(!origins.needs_edit(0, 0));
+        origins = Origins::input(0);
+        assert!(origins.needs_edit(0, 0));
+        assert!(!origins.needs_edit(0, 1));
+        origins.append(4, &Origins::input(1));
+        let edits = [(0..1, 3), (4..4, 1), (4..5, 2), (6..6, 1)];
+        let retained: Vec<_> = edits
+            .into_iter()
+            .filter(|(range, _)| origins.needs_edit(range.start, range.end))
+            .collect();
+        assert_eq!(retained, [(0..1, 3), (4..4, 1)]);
+        origins.substitute(&retained);
+        assert_eq!(origins.as_slice(), &[(0, 0), (7, 1)]);
+    }
+
+    #[test]
+    fn line_diff_preserves_types_positions_and_contents() {
+        let changes = diff_line_changes(
+            "drop\nfirst\nold\nsecond\n",
+            "first\nnew\nsecond\nappend\n",
+            true,
+        );
+        let rows: Vec<_> = changes
+            .iter()
+            .map(|line| {
+                (
+                    line.line_number,
+                    &line.change_type,
+                    line.content.as_str(),
+                    line.old_content.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, &ChangeType::Deleted, "drop", None),
+                (1, &ChangeType::Unchanged, "first", None),
+                (2, &ChangeType::Modified, "new", Some("old")),
+                (3, &ChangeType::Unchanged, "second", None),
+                (4, &ChangeType::Added, "append", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn matches_last_line_from_total_line_count() {
+        let context = AddressContext {
+            line: "last",
+            line_number: 3,
+            total_lines: Some(3),
+            is_last_line: false,
+        };
+
+        assert!(matches_address(&Address::LastLine, &context));
+    }
+
+    #[test]
+    fn matches_last_line_from_streaming_lookahead() {
+        let context = AddressContext {
+            line: "last",
+            line_number: 3,
+            total_lines: None,
+            is_last_line: true,
+        };
+
+        assert!(matches_address(&Address::LastLine, &context));
+    }
+
+    #[test]
+    fn matches_negated_pattern_address() {
+        let context = AddressContext {
+            line: "alpha",
+            line_number: 1,
+            total_lines: Some(1),
+            is_last_line: true,
+        };
+
+        assert!(matches_address(
+            &Address::Negated(Box::new(Address::Pattern("bravo".to_string()))),
+            &context,
+        ));
+    }
 }
