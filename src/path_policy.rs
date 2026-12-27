@@ -365,17 +365,23 @@ pub(crate) fn validate_store_contents(directory: &File, path: &Path) -> Result<(
     let uid = effective_uid();
     for name in directory_names(directory)? {
         let path = path.join(&name);
+        let symlink_message = || {
+            format!(
+                "Expected a file without symlinks or a directory without symlinks in backup store: {}",
+                visible_path(&path)
+            )
+        };
         let entry = match open_relative(directory, &name, Access::Inspect, None) {
+            // O_NOFOLLOW can reject the link before we can inspect its metadata.
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(error).with_context(symlink_message);
+            }
             // Another SedX process may retire a snapshot before we lock.
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             result => result?,
         };
         let metadata = entry.metadata()?;
-        ensure!(
-            !is_link(&metadata),
-            "Expected a file without symlinks or a directory without symlinks in backup store: {}",
-            path.display()
-        );
+        ensure!(!is_link(&metadata), "{}", symlink_message());
         ensure!(
             metadata.is_dir() || metadata.is_file(),
             "Expected a regular file or directory in backup store: {}",

@@ -621,7 +621,7 @@ fn numbered_global_substitution_has_the_same_text_diff_in_both_modes() {
         let path = write_file(home.path(), "input", "aaa\n");
         let expected = format!(
             "{}\nL1: ~ aXX\n\nTotal: 1 changes (1 modified, 0 added, 0 deleted)\n",
-            path.display()
+            path.canonicalize().unwrap().display()
         );
         sedx_isolated(home.path())
             .args([mode, "--force", "--no-backup", "s/a/X/2g"])
@@ -681,7 +681,10 @@ fn substitution_print_captures_each_command_result_before_later_edits() {
                     .arg(&file)
                     .assert()
                     .success()
-                    .stdout(format!("{}\na[a][a]\na<a]<a]\n", file.display()));
+                    .stdout(format!(
+                        "{}\na[a][a]\na<a]<a]\n",
+                        file.canonicalize().unwrap().display()
+                    ));
                 assert_eq!(std::fs::read(file).unwrap(), expected.as_bytes());
             }
         }
@@ -695,7 +698,7 @@ fn quiet_substitution_preview_reports_each_print_once() {
     let file = write_file(home.path(), "input", "aaa\n");
     let expected = format!(
         "Dry run: {script}\n\n\na[a][a]\n{}\nL1: ~ a[a][a]\n\nTotal: 1 changes (1 modified, 0 added, 0 deleted)\n",
-        file.display()
+        file.canonicalize().unwrap().display()
     );
 
     for mode in ["--streaming", "--no-streaming"] {

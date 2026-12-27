@@ -6643,11 +6643,12 @@ fn inline_comments_preserve_hashes_in_filenames() {
             let scratch = tempdir().unwrap();
             let dir = scratch.path();
             let input = b"a\n";
-            let script = "{r in#r;}\nR in#R \n}\nw out#w\nW out#W\ns/a/b/w out#s\ns/b/c/#w ghost";
+            let script =
+                "{r in#r;}\nR in#R \n}\nw out#w\nW out#first\ns/a/b/w out#s\ns/b/c/#w ghost";
             let args = ["-e", script];
             fs::write(dir.join("in#r;}"), "read\n").unwrap();
             fs::write(dir.join("in#R "), "line\n").unwrap();
-            let outputs = [("out#w", b"a\n"), ("out#W", b"a\n"), ("out#s", b"b\n")];
+            let outputs = [("out#w", b"a\n"), ("out#first", b"a\n"), ("out#s", b"b\n")];
             let expected = b"c\nread\nline\n";
             check_gnu_side_effect_script(dir, dialect, &args, input, expected);
             if std::env::var_os("SEDX_REQUIRE_GNU_SED").is_some() {
