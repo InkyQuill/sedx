@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub fn sedx() -> Command {
     let mut cmd = Command::cargo_bin("sedx").expect("sedx binary built by cargo");
     cmd.env("NO_COLOR", "1");
+    // Keep panic backtraces in the runner, but compare ordinary CLI diagnostics.
+    cmd.env("RUST_LIB_BACKTRACE", "0");
     cmd
 }
 

@@ -3068,7 +3068,10 @@ mod tests {
 
         // Only the existing file should be in the backup
         assert_eq!(metadata.files.len(), 1);
-        assert_eq!(metadata.files[0].original_path, existing_file);
+        assert_eq!(
+            metadata.files[0].original_path,
+            existing_file.canonicalize().unwrap()
+        );
     }
 
     #[test]
