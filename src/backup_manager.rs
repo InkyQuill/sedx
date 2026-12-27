@@ -1810,7 +1810,7 @@ impl BackupManager {
                 let unlinked = key.and_then(|key| unlinks.get(&key).copied()).unwrap_or(0);
                 path_policy::publish_restore_file_checked(
                     &directory,
-                    &file,
+                    file,
                     &stage,
                     destination,
                     |displaced| {

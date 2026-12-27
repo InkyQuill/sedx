@@ -84,6 +84,8 @@ fn open_directory_with(
     create_missing: bool,
     check: impl Fn(&Path, &File, bool) -> Result<()>,
 ) -> Result<File> {
+    #[cfg(target_os = "macos")]
+    let path = resolve_system_directory_alias(path);
     let mut components = path.components().peekable();
     let mut current = PathBuf::new();
     while matches!(
@@ -1038,7 +1040,7 @@ impl ScratchPath {
         let published = publish_file_checked_in(
             &source,
             directory,
-            &file,
+            file,
             &self.path,
             target,
             || Ok(()),
@@ -1543,7 +1545,7 @@ pub(crate) fn publish_restore_file(
 
 pub(crate) fn publish_restore_file_checked(
     directory: &File,
-    file: &File,
+    file: File,
     stage: &Path,
     target: &Path,
     verify_displaced: impl FnOnce(&File) -> Result<()>,
@@ -1613,7 +1615,7 @@ fn exchange_file_in(source: &File, directory: &File, stage: &Path, target: &Path
 fn publish_file_checked_in(
     source: &File,
     directory: &File,
-    _file: &File,
+    _file: File,
     stage: &Path,
     target: &Path,
     before_exchange: impl FnOnce() -> Result<()>,
@@ -1711,7 +1713,7 @@ pub(crate) fn displaced_restore_path(stage: &Path, target: &Path) -> PathBuf {
 fn publish_file_checked_in(
     source: &File,
     directory: &File,
-    _file: &File,
+    file: File,
     stage: &Path,
     target: &Path,
     before_exchange: impl FnOnce() -> Result<()>,
@@ -1729,6 +1731,8 @@ fn publish_file_checked_in(
         "Displaced target backup already exists: {}",
         visible_path(&backup)
     );
+    // ReplaceFileW opens the replacement exclusively.
+    drop(file);
     replace_file(&target_path, &stage_path, Some(&backup_path))?;
 
     let displaced = open_in(directory, &backup, Access::Read)?;
@@ -1826,8 +1830,12 @@ fn publish_file_in(
     replace: bool,
 ) -> Result<()> {
     use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfo, SetFileInformationByHandle,
+    use windows_sys::{
+        Wdk::Storage::FileSystem::{
+            FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileRenameInformation,
+            NtSetInformationFile,
+        },
+        Win32::{Foundation::RtlNtStatusToDosError, System::IO::IO_STATUS_BLOCK},
     };
 
     let name: Vec<_> = literal_file_name(target)
@@ -1840,13 +1848,15 @@ fn publish_file_in(
             .all(|unit| unit != 0 && unit != u16::from(b':')),
         "Invalid restore file name"
     );
-    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let offset = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     let name_bytes = std::mem::size_of_val(name.as_slice());
-    let size = (offset + name_bytes).max(size_of::<FILE_RENAME_INFO>());
+    let size = (offset + name_bytes).max(size_of::<FILE_RENAME_INFORMATION>());
     // Allocate an aligned buffer for the header and variable-length name.
-    let mut buffer =
-        vec![FILE_RENAME_INFO::default(); size.div_ceil(size_of::<FILE_RENAME_INFO>())];
-    buffer[0].Anonymous = FILE_RENAME_INFO_0 {
+    let mut buffer = vec![
+        FILE_RENAME_INFORMATION::default();
+        size.div_ceil(size_of::<FILE_RENAME_INFORMATION>())
+    ];
+    buffer[0].Anonymous = FILE_RENAME_INFORMATION_0 {
         Flags: u32::from(replace),
     };
     buffer[0].RootDirectory = directory.as_raw_handle();
@@ -1859,14 +1869,19 @@ fn publish_file_in(
             .add(offset)
             .cast::<u16>()
             .copy_from_nonoverlapping(name.as_ptr(), name.len());
-        if SetFileInformationByHandle(
+        // Use the NT interface for a name relative to the bound directory.
+        let mut io_status = IO_STATUS_BLOCK::default();
+        let status = NtSetInformationFile(
             file.as_raw_handle(),
-            FileRenameInfo,
+            &mut io_status,
             buffer.as_ptr().cast(),
             u32::try_from(size)?,
-        ) == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
+            FileRenameInformation,
+        );
+        if status < 0 {
+            return Err(
+                std::io::Error::from_raw_os_error(RtlNtStatusToDosError(status) as i32).into(),
+            );
         }
     }
     Ok(())
@@ -2517,7 +2532,7 @@ mod tests {
         let result = publish_file_checked_in(
             &directory,
             &directory,
-            &file,
+            file.try_clone()?,
             &stage,
             &target,
             || {
@@ -2541,7 +2556,7 @@ mod tests {
         publish_file_checked_in(
             &directory,
             &directory,
-            &file,
+            file,
             &stage,
             &target,
             || Ok(()),
@@ -2580,11 +2595,11 @@ mod windows_tests {
         let result = publish_file_checked_in(
             &directory,
             &directory,
-            &file,
+            file,
             &stage,
             &target,
             || {
-                fs::remove_file(&target)?;
+                fs::rename(&target, root.join("original"))?;
                 fs::write(&target, b"external\r\n")?;
                 Ok(())
             },
@@ -2596,17 +2611,20 @@ mod windows_tests {
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        let failure = result.unwrap_err();
+        assert!(
+            format!("{failure:#}").contains("target changed"),
+            "{failure:#}"
+        );
         assert_eq!(fs::read(&target)?, b"external\r\n");
 
-        drop(file);
         let mut file = create_restore_file_in(&directory, &stage)?;
         file.write_all(b"prepared\r\n")?;
         let expected = open_in(&directory, &target, Access::Inspect)?;
         publish_file_checked_in(
             &directory,
             &directory,
-            &file,
+            file,
             &stage,
             &target,
             || Ok(()),
@@ -2618,6 +2636,8 @@ mod windows_tests {
                 Ok(())
             },
         )?;
+        // Windows completes deletion after the last handle to the displaced file closes.
+        drop(expected);
         assert_eq!(fs::read(&target)?, b"prepared\r\n");
         assert!(!backup.exists());
         Ok(())
