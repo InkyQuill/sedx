@@ -329,6 +329,30 @@ fn regex_suggestions_escape_pattern_controls_without_breaking_diagnostic_layout(
     }
 }
 
+// Integration tests call the public library in the test runner's terminal.
+// Keep each logical line intact, including any embedded listing wraps.
+fn expected_print_report(path: &str, lines: &[&str]) -> String {
+    use colored::Colorize;
+    use std::io::IsTerminal;
+
+    let color = std::io::stdout().is_terminal() && std::env::var("NO_COLOR").is_err();
+    let mut expected = if color {
+        path.bold().cyan().to_string()
+    } else {
+        path.to_owned()
+    };
+    expected.push('\n');
+    for line in lines {
+        if color {
+            expected.push_str(&line.white().to_string());
+        } else {
+            expected.push_str(line);
+        }
+        expected.push('\n');
+    }
+    expected
+}
+
 #[cfg(unix)]
 #[test]
 fn public_file_formatter_preserves_listing_wraps_and_escapes_user_line_breaks() {
@@ -362,13 +386,13 @@ fn public_file_formatter_preserves_listing_wraps_and_escapes_user_line_breaks() 
         let text = DiffFormatter::format_file_report(&file_report, 0);
         assert_eq!(
             text,
-            format!("{path}\n{}\n{listed}\n{path}\n", r"abcd\\nefgh$")
+            expected_print_report(&path, &[r"abcd\\nefgh$", listed, &path])
         );
         let legacy = DiffFormatter::format_diff_with_context(file_report.diff(), 0, script);
         let escaped_listing = listed.replace('\n', r"\n");
         assert_eq!(
             legacy,
-            format!("{path}\n{}\n{escaped_listing}\n{path}\n", r"abcd\\nefgh$")
+            expected_print_report(&path, &[r"abcd\\nefgh$", &escaped_listing, &path])
         );
     }
 }
@@ -387,7 +411,7 @@ fn existing_file_diff_literal_still_formats() {
     };
     assert_eq!(
         DiffFormatter::format_diff_with_context(&diff, 0, ""),
-        "input\nexample\\nnext\n"
+        expected_print_report("input", &[r"example\nnext"])
     );
 }
 
