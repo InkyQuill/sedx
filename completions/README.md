@@ -4,9 +4,9 @@ This directory contains shell completion scripts for SedX, providing tab complet
 
 ## Supported Shells
 
-- **Bash** - `bash.sedx`
-- **Zsh** - `zsh.sedx`
-- **Fish** - `fish.sedx`
+- **Bash** - `sedx.bash`
+- **Zsh** - `sedx.zsh`
+- **Fish** - `sedx.fish`
 - **PowerShell** - `sedx.ps1`
 
 ## Installation
@@ -15,7 +15,7 @@ This directory contains shell completion scripts for SedX, providing tab complet
 
 #### System-wide installation (requires root)
 ```bash
-sudo cp completions/bash.sedx /usr/share/bash-completion/completions/sedx
+sudo cp completions/sedx.bash /usr/share/bash-completion/completions/sedx
 ```
 
 #### User installation
@@ -24,7 +24,7 @@ sudo cp completions/bash.sedx /usr/share/bash-completion/completions/sedx
 mkdir -p ~/.local/share/bash-completion/completions
 
 # Copy completion script
-cp completions/bash.sedx ~/.local/share/bash-completion/completions/sedx
+cp completions/sedx.bash ~/.local/share/bash-completion/completions/sedx
 
 # Source it in your ~/.bashrc (add this line)
 # source ~/.local/share/bash-completion/completions/sedx
@@ -32,14 +32,14 @@ cp completions/bash.sedx ~/.local/share/bash-completion/completions/sedx
 
 #### Temporary testing
 ```bash
-source completions/bash.sedx
+source completions/sedx.bash
 ```
 
 ### Zsh
 
 #### System-wide installation (requires root)
 ```bash
-sudo cp completions/zsh.sedx /usr/share/zsh/vendor-completions/_sedx
+sudo cp completions/sedx.zsh /usr/share/zsh/vendor-completions/_sedx
 sudo chmod +x /usr/share/zsh/vendor-completions/_sedx
 ```
 
@@ -49,7 +49,7 @@ sudo chmod +x /usr/share/zsh/vendor-completions/_sedx
 mkdir -p ~/.zsh/completions
 
 # Copy completion script
-cp completions/zsh.sedx ~/.zsh/completions/_sedx
+cp completions/sedx.zsh ~/.zsh/completions/_sedx
 
 # Add to ~/.zshrc (if not already present)
 # fpath=(~/.zsh/completions $fpath)
@@ -58,7 +58,7 @@ cp completions/zsh.sedx ~/.zsh/completions/_sedx
 
 #### Temporary testing
 ```bash
-source completions/zsh.sedx
+source completions/sedx.zsh
 ```
 
 ### Fish
@@ -69,7 +69,7 @@ source completions/zsh.sedx
 mkdir -p ~/.config/fish/completions
 
 # Copy completion script
-cp completions/fish.sedx ~/.config/fish/completions/sedx.fish
+cp completions/sedx.fish ~/.config/fish/completions/sedx.fish
 ```
 
 Fish automatically loads completions from `~/.config/fish/completions/` on startup.
@@ -162,7 +162,7 @@ sedx backup <Tab>    # Show backup subcommands
 3. Run `rm -f ~/.zcompdump* && exec zsh` to rebuild completion cache
 
 ### Fish: Completions not working
-1. Ensure the file is named `sedx.fish` (not `fish.sedx`)
+1. Ensure the file is named `sedx.fish`
 2. Run `fish_update_completions` to regenerate completions
 3. Restart Fish shell
 
