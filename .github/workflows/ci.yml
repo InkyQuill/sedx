@@ -72,7 +72,8 @@ jobs:
           echo 'b8e72182b2ec96a3574e2998c47b7aaa64cc20ce000d8e9ac313cc07cecf28c7  sed-4.10.tar.xz' | sha256sum --check
           tar -xf sed-4.10.tar.xz
           cd sed-4.10
-          ./configure
+          # Match SedX's glibc BRE/ERE backend for locale-sensitive ranges.
+          ./configure --without-included-regex
           make -j2
 
       - name: Compare with GNU sed 4.10
