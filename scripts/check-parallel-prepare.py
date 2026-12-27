@@ -219,10 +219,14 @@ def check(target, jobs):
             invalid = run(*common, "--json", invalid_script, *inputs)
             assert invalid.returncode == 1 and invalid.stderr and paths(invalid.stdout) == []
             expect(BEFORE)
+            backup_entries = set(backup.rglob("*"))
             bad_backup = run(*common, "--json", "--backup-dir", inputs[0], SCRIPT, *inputs)
-            assert bad_backup.returncode == 1 and bad_backup.stderr
-            assert paths(bad_backup.stdout) == [] if jobs else not bad_backup.stdout
+            assert bad_backup.returncode == 1, bad_backup
+            assert b"Expected a directory" in bad_backup.stderr, bad_backup
+            assert os.fsencode(inputs[0]) in bad_backup.stderr, bad_backup
+            assert json.loads(bad_backup.stdout) == {"expression": SCRIPT, "files": []}, bad_backup
             expect(BEFORE)
+            assert set(backup.rglob("*")) == backup_entries
             if os.geteuid() != 0:
                 try:
                     inputs[1].chmod(0)
@@ -247,9 +251,14 @@ def check(target, jobs):
             hardlink = root / "hardlink"
             symlink.symlink_to(inputs[0])
             hardlink.hardlink_to(inputs[0])
+            backup_entries = set(backup.rglob("*"))
             denied = run(*common, "--json", "--dry-run", SCRIPT, inputs[0], symlink)
-            assert denied.returncode == 1 and denied.stderr
-            assert paths(denied.stdout) == [] if jobs else not denied.stdout
+            assert denied.returncode == 1, denied
+            assert b"Cannot open input: " + os.fsencode(symlink) in denied.stderr, denied
+            assert json.loads(denied.stdout) == {"expression": SCRIPT, "files": []}, denied
+            expect(expected)
+            assert symlink.readlink() == inputs[0]
+            assert set(backup.rglob("*")) == backup_entries
             allowed = run(*common, "--json", "--dry-run", SCRIPT, inputs[0], hardlink)
             assert allowed.returncode == 0 and paths(allowed.stdout) == list(map(str, (inputs[0], hardlink)))
             expect(expected)
