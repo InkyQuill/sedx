@@ -4,12 +4,21 @@ use crate::file_processor::common::sed_regex::{TextKind, normalize};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// A compiled positional character mapping.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranslationTable {
     multibyte: bool,
     pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    #[serde(skip)]
+    ascii: OnceLock<Option<Box<[u8; 128]>>>,
+}
+
+impl PartialEq for TranslationTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.multibyte == other.multibyte && self.pairs == other.pairs
+    }
 }
 
 impl TranslationTable {
@@ -49,7 +58,28 @@ impl TranslationTable {
         Ok(Self {
             multibyte,
             pairs: pairs.into_iter().collect(),
+            ascii: OnceLock::new(),
         })
+    }
+
+    // Use the canonical pairs so duplicate precedence and deserialization
+    // behave exactly like the general character lookup.
+    pub(crate) fn ascii_map(&self) -> Option<&[u8; 128]> {
+        self.ascii
+            .get_or_init(|| {
+                let mut map = std::array::from_fn(|i| i as u8);
+                for (from, to) in &self.pairs {
+                    let ([source], [target]) = (from.as_slice(), to.as_slice()) else {
+                        return None;
+                    };
+                    if !source.is_ascii() || !target.is_ascii() {
+                        return None;
+                    }
+                    map[*source as usize] = *target;
+                }
+                Some(Box::new(map))
+            })
+            .as_deref()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -109,4 +139,31 @@ fn multibyte_locale() -> bool {
             let value = value.to_ascii_lowercase();
             value.contains("utf-8") || value.contains("utf8")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_lookup_preserves_duplicate_rules_and_serialization() {
+        for (multibyte, expected) in [(false, b'2'), (true, b'1')] {
+            let table = TranslationTable::compile(b"aa", b"12", multibyte).unwrap();
+            let encoded = serde_json::to_string(&table).unwrap();
+            assert_eq!(table.ascii_map().unwrap()[b'a' as usize], expected);
+            assert_eq!(table.ascii_map().unwrap()[0], 0);
+            assert_eq!(serde_json::to_string(&table).unwrap(), encoded);
+            let restored: TranslationTable = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(restored, table);
+            assert_eq!(restored.ascii_map(), table.ascii_map());
+        }
+        for (from, to) in [(b"\xff", b"a"), (b"a", b"\xff")] {
+            assert!(
+                TranslationTable::compile(from, to, false)
+                    .unwrap()
+                    .ascii_map()
+                    .is_none()
+            );
+        }
+    }
 }

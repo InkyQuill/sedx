@@ -1,8 +1,8 @@
 //! Regex history and byte-oriented BRE and ERE execution.
-use super::Origins;
+use super::{Origins, ScriptCache};
 use crate::command::{AddressOccurrence, AddressPattern, SubstitutionFlags};
 use anyhow::{Result, ensure};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -162,7 +162,7 @@ impl PreviousRegex {
 #[derive(Default)]
 struct State {
     patterns: Patterns,
-    replacements: HashMap<String, Replacement>,
+    replacements: ScriptCache<Replacement>,
     input: Vec<u8>,
     error: Option<anyhow::Error>,
 }
@@ -180,26 +180,20 @@ struct PatternFlags {
 }
 
 #[derive(Default)]
-struct Patterns([HashMap<Arc<str>, Compiled>; 4]);
+struct Patterns([ScriptCache<Compiled>; 4]);
 
 impl Patterns {
     fn compile(&mut self, source: &str, flags: PatternFlags, extended: bool) -> Result<&Compiled> {
         let index = usize::from(flags.insensitive) + 2 * usize::from(flags.multiline);
-        let cache = &mut self.0[index];
-        if !cache.contains_key(source) {
+        self.0[index].get_or_prepare(source, |key| {
             let pattern = normalize(source, TextKind::Pattern)?;
             let regex = Backend::new(&pattern, extended, flags.insensitive, flags.multiline)?;
-            let source: Arc<str> = Arc::from(source);
-            cache.insert(
-                source.clone(),
-                Compiled {
-                    source,
-                    regex,
-                    anchor_only: matches!(pattern.as_slice(), b"^" | b"$"),
-                },
-            );
-        }
-        Ok(&cache[source])
+            Ok(Compiled {
+                source: Arc::clone(key),
+                regex,
+                anchor_only: matches!(pattern.as_slice(), b"^" | b"$"),
+            })
+        })
     }
 
     fn select(
@@ -218,6 +212,14 @@ impl Patterns {
             ));
         }
         let compiled = self.compile(source, flags, extended);
+        // Each compiled source belongs to one flag combination. Reuse its
+        // allocation, but always record the current address occurrence.
+        if let (Ok(current), Some(last)) = (&compiled, &mut history.last)
+            && Arc::ptr_eq(&last.source, &current.source)
+        {
+            last.address = address;
+            return Ok((current, address));
+        }
         history.last = Some(Selected {
             source: compiled
                 .as_ref()
@@ -230,14 +232,12 @@ impl Patterns {
 }
 
 fn cached_replacement<'a>(
-    cache: &'a mut HashMap<String, Replacement>,
+    cache: &'a mut ScriptCache<Replacement>,
     text: &str,
 ) -> Result<&'a Replacement> {
-    if !cache.contains_key(text) {
-        let replacement = Replacement::parse(&normalize(text, TextKind::Replacement)?);
-        cache.insert(text.to_owned(), replacement);
-    }
-    Ok(&cache[text])
+    cache.get_or_prepare(text, |_| {
+        Ok(Replacement::parse(&normalize(text, TextKind::Replacement)?))
+    })
 }
 
 impl Engine {
@@ -271,8 +271,15 @@ impl Engine {
             .ok_or_else(|| MissingPreviousRegex.into())
     }
 
-    pub(super) fn remember_modern_pattern(&self, regex: Arc<regex::Regex>) {
-        self.previous.lock().modern = Some(regex);
+    pub(super) fn remember_modern_pattern(&self, regex: &Arc<regex::Regex>) {
+        let mut history = self.previous.lock();
+        if !history
+            .modern
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, regex))
+        {
+            history.modern = Some(Arc::clone(regex));
+        }
     }
 
     pub(super) fn check(&self) -> Result<()> {

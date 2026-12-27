@@ -149,6 +149,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_preserves_entries_across_index_creation_and_failed_preparation() {
+        let mut cache = ScriptCache::default();
+        for i in 0..12 {
+            let text = i.to_string();
+            assert!(
+                cache
+                    .get_or_prepare(&text, |_| anyhow::bail!("invalid"))
+                    .is_err()
+            );
+            assert_eq!(*cache.get_or_prepare(&text, |_| Ok(i)).unwrap(), i);
+            for j in 0..=i {
+                assert_eq!(
+                    *cache
+                        .get_or_prepare(&j.to_string(), |_| panic!("cache miss"))
+                        .unwrap(),
+                    j
+                );
+            }
+        }
+    }
+
+    #[test]
     fn origin_tracking_stops_at_the_last_anchor_but_keeps_insertions() {
         let mut origins = Origins::default();
         assert!(!origins.needs_edit(0, 0));
@@ -1067,7 +1089,60 @@ impl RangeState {
     }
 }
 
-struct TextCache<T>(Mutex<HashMap<String, T>>);
+// Most scripts have only one or two expressions. Scan a few contiguous
+// entries directly, then index larger scripts by position so lookups take one hash probe.
+struct ScriptCache<T> {
+    entries: Vec<(Arc<str>, T)>,
+    index: HashMap<Arc<str>, usize>,
+}
+
+impl<T> Default for ScriptCache<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+}
+
+impl<T> ScriptCache<T> {
+    fn get_or_prepare(
+        &mut self,
+        text: &str,
+        prepare: impl FnOnce(&Arc<str>) -> Result<T>,
+    ) -> Result<&T> {
+        const DIRECT_LIMIT: usize = 4;
+        let found = if self.index.is_empty() {
+            self.entries
+                .iter()
+                .position(|(key, _)| key.as_ref() == text)
+        } else {
+            self.index.get(text).copied()
+        };
+        if let Some(i) = found {
+            return Ok(&self.entries[i].1);
+        }
+
+        let key = Arc::from(text);
+        let value = prepare(&key)?;
+        let i = self.entries.len();
+        if i == DIRECT_LIMIT {
+            self.index.extend(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, _))| (Arc::clone(key), i)),
+            );
+        }
+        if i >= DIRECT_LIMIT {
+            self.index.insert(Arc::clone(&key), i);
+        }
+        self.entries.push((key, value));
+        Ok(&self.entries[i].1)
+    }
+}
+
+struct TextCache<T>(Mutex<ScriptCache<T>>);
 
 impl<T> Default for TextCache<T> {
     fn default() -> Self {
@@ -1086,13 +1161,7 @@ impl<T> TextCache<T> {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(value) = cache.get(text) {
-            return Ok(use_value(value));
-        }
-        let value = prepare()?;
-        let result = use_value(&value);
-        cache.insert(text.to_owned(), value);
-        Ok(result)
+        cache.get_or_prepare(text, |_| prepare()).map(use_value)
     }
 }
 
@@ -1171,7 +1240,7 @@ impl SubstitutionEngine {
             return self.sed.previous_modern_pattern();
         }
         let regex = self.compile_modern_pattern(pattern, insensitive)?;
-        self.sed.remember_modern_pattern(Arc::clone(&regex));
+        self.sed.remember_modern_pattern(&regex);
         Ok(regex)
     }
 
@@ -1349,6 +1418,17 @@ impl SubstitutionEngine {
         origins: &mut Origins,
     ) -> Result<()> {
         if table.is_empty() {
+            return Ok(());
+        }
+        // Each mapped byte stays ASCII, so all source offsets stay valid.
+        if let Some(map) = table.ascii_map()
+            && text.is_ascii()
+        {
+            let mut bytes = std::mem::take(text).into_bytes();
+            for byte in &mut bytes {
+                *byte = map[*byte as usize];
+            }
+            *text = String::from_utf8(bytes).expect("ASCII mapping preserves UTF-8");
             return Ok(());
         }
         let stored;
