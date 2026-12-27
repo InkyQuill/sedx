@@ -421,12 +421,13 @@ impl ScriptParents {
                 Command::ReadLine { filename, .. } | Command::ReadFile { filename, .. } => {
                     read_source_or_absent(self.capture_file(filename, true))?;
                 }
-                command if let Some(filename) = command.output_filename() => {
-                    self.capture_file(filename, false).with_context(|| {
-                        ScriptOutputContext::new("prepare", Path::new(filename))
-                    })?;
+                command => {
+                    if let Some(filename) = command.output_filename() {
+                        self.capture_file(filename, false).with_context(|| {
+                            ScriptOutputContext::new("prepare", Path::new(filename))
+                        })?;
+                    }
                 }
-                _ => {}
             }
         }
         Ok(())
@@ -1592,7 +1593,7 @@ fn exchange_file_in(source: &File, directory: &File, stage: &Path, target: &Path
             stage.as_ptr(),
             directory.as_raw_fd(),
             target.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            libc::RENAME_SWAP,
         )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]

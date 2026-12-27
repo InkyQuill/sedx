@@ -165,10 +165,7 @@ pub(crate) fn worker_descriptor_limit(commands: &[crate::command::Command]) -> R
                 Command::ReadLine { filename, .. } => {
                     reads.insert(filename);
                 }
-                command if let Some(filename) = command.output_filename() => {
-                    writes.insert(filename);
-                }
-                _ => {}
+                command => writes.extend(command.output_filename()),
             }
         }
     }
