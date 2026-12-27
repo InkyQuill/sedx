@@ -67,6 +67,7 @@ mod live_stdin {
     struct Pipeline {
         child: Child,
         stdout: Receiver<u8>,
+        stderr: Receiver<Vec<u8>>,
     }
 
     impl Pipeline {
@@ -90,9 +91,19 @@ mod live_stdin {
                     }
                 }
             });
+            // A diagnostic with a backtrace can fill the pipe before exit.
+            // Drain it while stdin stays open, just as we do for stdout.
+            let mut errors = child.stderr.take().unwrap();
+            let (send_errors, stderr) = mpsc::channel();
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                errors.read_to_end(&mut bytes).unwrap();
+                let _ = send_errors.send(bytes);
+            });
             Self {
                 child,
                 stdout: receive,
+                stderr,
             }
         }
 
@@ -123,13 +134,7 @@ mod live_stdin {
                 self.stdout.recv_timeout(TIMEOUT),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             );
-            let mut errors = Vec::new();
-            self.child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_end(&mut errors)
-                .unwrap();
+            let errors = self.stderr.recv_timeout(TIMEOUT).unwrap();
             assert!(errors.is_empty(), "{errors:?}");
         }
     }
@@ -238,14 +243,7 @@ mod live_stdin {
         let home = tempfile::tempdir().unwrap();
         let mut pipeline = Pipeline::start(home.path(), &["-B", "b missing"]);
         assert_eq!(pipeline.wait().code(), Some(1));
-        let mut error = String::new();
-        pipeline
-            .child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut error)
-            .unwrap();
+        let error = String::from_utf8(pipeline.stderr.recv_timeout(TIMEOUT).unwrap()).unwrap();
         assert!(error.contains("Undefined label: missing"), "{error}");
     }
 }
